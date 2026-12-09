@@ -1,83 +1,80 @@
-# Manga Translator — clone (clean-room)
+# Koma Translator
 
-Klon bersih pipeline "Manga Translator" (IsManga, `oooikipggipaohjibkmoiacmmlilgokn` v0.2.953).
-Backend ismanga **tidak** dipakai: OCR lokal (Tesseract WASM) + Google Translate.
+A free, unlimited, local-first Chrome extension for reading manga across languages directly in your browser — **no credits, no subscriptions, and no mandatory API keys**.
 
-Artefak bedah asli: `../manga-translator-re/` (CRX + bundle ter-prettify + skrip probe).
+Text detection and recognition run locally on your device using **PaddleOCR (`PP-OCRv5`) ONNX** via `onnxruntime-web`, paired with **1-page contextual translation** and clean comic-style speech-bubble overlays.
 
-## Hasil bedah ekstensi asli
+---
 
-| Aspek | Temuan |
-|---|---|
-| Bundle | `dist/{content,background,popup}.bundle.js` (webpack, minified, tersedia `.LICENSE.txt`) |
-| Stack | React 19 (`react-dom-client`), Firebase Auth, Sentry, i18n `_locales` 55 bahasa |
-| Backend | `api.ismanga.com/graphql`, `wss://api.ismanga.com`, `ip.ismanga.com` (image proxy), `ai.ismanga.com` |
-| Header auth | `Authorization` (Firebase ID token), `ismanga-visit-id`, `ismanga-device-id`, `ismanga-service-secret` |
-| Operasi inti | `createMangaByDataUrl`, `createMangaByUrl`, `pollTranslationQueue`, `logEvent`, `reportBug`, `createMagicToken` |
-| Respons | `code` (`1` sukses, `12` antre, `13` proses, `15` task hilang, `10003` kuota habis) + `payload[]` berisi `x/y/width/height/imgWidth/imgHeight/inpaintingUrl/colors/fromLang/toLang` |
-| Real-time | WebSocket kirim `{"action":"assign_task", payload:{taskId, langCode, canHandleProcesingEvent:true}}` |
-| Batas | gambar min 275 px (120 px mobile), downscale 1920×3840, timeout request 10 s, timeout terjemahan 60 s, upload ≤300 gambar, ≤5 MB |
-| Kuota | 40 kredit/minggu (free); `THROTTLED`/`QUOTA_EXCEEDED`/`TRANSLATION_BLOCKED` |
-| UI | overlay `.ismanga*`, `data-ismanga-testid`, `data-ismanga-container`, panel kontrol, bookmark, font custom (Komika/Bangers/Comic Neue/Noto) |
+## Interface
 
-**Status API upstream (diuji 2026-12-01):** `createMangaByUrl`/`createMangaByDataUrl` anonim selalu balas
-`code: 14` (`QUEUE_PROCESS_FAILED`), `pollTranslationQueue` balas `15`. Jalur anonim mati → klon pakai backend sendiri.
+| Translate | Settings |
+| :---: | :---: |
+| ![Translate tab](docs/ui-translate.png) | ![Settings tab](docs/ui-settings.png) |
 
-Temuan sampingan: paket CRX memuat `coverage/` (lcov report) berisi path sumber asli
-`/Users/chilin/Projects/ismanga/ismanga-chrome-extension/shared/...`, dan `oauth2.client_id` Google +
-kunci Firebase web publik tertanam di bundle.
+---
 
-## Arsitektur klon
+## Features
 
-```mermaid
-flowchart LR
-  A[content script<br/>detect images] -->|dataURL 1920x3840| B[service worker]
-  B --> C[offscreen document<br/>Tesseract WASM]
-  C -->|bubbles x/y/w/h| A
-  A -->|batch teks| D[Google Translate gtx]
-  D --> A
-  A --> E[overlay .mt-bubble + tooltip]
-```
+- **Local On-Device OCR (`PP-OCRv5` ONNX)**
+  Runs page-level text line detection (`det.onnx`) and high-accuracy recognition (`en_rec.onnx` / `rec_multi.onnx`) locally inside a Manifest V3 offscreen document, with lazy Tesseract WASM fallback for vertical CJK columns.
+- **1-Page Contextual Translation**
+  Combines all speech bubbles on a page into a single indexed context request so pronouns, subjects, and conversational tone stay consistent across panels, with natural casual Indonesian dialogue rules.
+- **SFX / Onomatopoeia Filtering**
+  Skips floating sound effects so background artwork stays intact instead of being covered by oversized boxes.
+- **Comic-Native Bubble Overlays**
+  Replaces bubble text with clean background masking and comic typefaces (`CC Wild Words`, `Bangers`, `Comic Neue`, `Komika Axis`, `Noto Sans`), plus:
+  - Hover **Tooltips** to inspect the original text
+  - Quick **Translated / Original** view toggle
+  - Per-page **Re-Translate** and **Download** buttons
+  - Persistent 7-day local translation cache
+- **Optional BYOK AI Mode**
+  Prefer an LLM? Switch to **BYOK AI** in Settings with your own **Gemini**, **OpenAI**, **OpenRouter**, or custom OpenAI-compatible API key for 1-shot Vision + Translation.
+- **Themes & Localization**
+  Includes **Classic Paper**, **Shounen Cobalt**, and **Shoujo Iris** themes, with English and Bahasa Indonesia interface support (`Auto` defaults Indonesian Chrome/timezone users to Indonesian).
 
-- `src/content/detect.js` — cari `img`/background-image ≥275 px, MutationObserver + scroll, dedupe via `data-mt-owner`.
-- `src/content/image.js` — canvas, downscale, `toDataURL` (webp/jpeg).
-- `src/content/translate.js` — `translate.googleapis.com/translate_a/t`, batch ≤900 karakter.
-- `src/content/layout.js` — anti-overlap + fit font.
-- `src/content/overlay.js` — bubble, tooltip teks asli, badge status, font/ukuran.
-- `src/content/main.js` — orkestrasi + cache `chrome.storage.local` (7 hari) + abort on toggle.
-- `src/offscreen/ocr.js` — sisi OCR: worker Tesseract (PSM 11), strip border/outline gelap besar pada canvas, pengelompokan baris spasial ke balon (minim confidence 35), fallback ke gambar asli.
-- `src/background/main.js` — offscreen lifecycle, context menu, `Alt+T`, allowlist per host.
-- `src/popup/*` — toggle situs, bahasa sumber/tujuan, font, ukuran, reset cache.
+---
 
-Perbedaan sengaja vs asli: tanpa akun/kuota, tanpa server, tanpa telemetri, tanpa WebSocket, `all_frames: false`.
+## Installation (From Source)
 
-## Build
+### Prerequisites
+- [Bun](https://bun.sh/) (or Node.js 20+)
+- Google Chrome / Chromium (v116+)
+
+### Steps
+1. Clone the repository and install dependencies:
+   ```bash
+   git clone https://github.com/irf4an/koma-translator.git
+   cd koma-translator
+   bun install
+   ```
+2. Download the local `PP-OCRv5` ONNX models and copy `onnxruntime-web` WASM files:
+   ```bash
+   bun run setup
+   ```
+3. Build the extension bundles:
+   ```bash
+   bun run build
+   ```
+4. Load in Chrome:
+   - Open `chrome://extensions`
+   - Enable **Developer mode**
+   - Click **Load unpacked** and select the project root folder
+
+---
+
+## Testing
+
+Run unit tests (typography layout + contextual translation):
 
 ```bash
-bun scripts/build.mjs     # dist/{content,background,popup,offscreen}.bundle.js
+bun run test:unit
 ```
 
-Muat folder ini via `chrome://extensions` → Developer mode → **Load unpacked**.
+---
 
-## Verifikasi
+## License
 
-```bash
-bun tests/serve.mjs                                 # static server :8787 (root -> /tests/fixture/harness.html)
-node tests/e2e.mjs                                  # harness di Chrome (menghasilkan tests/output.png)
-```
+This project's source code is licensed under the **[PolyForm Noncommercial License 1.0.0](LICENSE)** — free for personal, educational, and non-commercial use. Commercial use, resale, paid credit systems, and monetization are strictly prohibited.
 
-Port dapat diubah lewat `PORT=<port> bun tests/serve.mjs` dan `TEST_PAGE=http://localhost:<port>/tests/fixture/harness.html node tests/e2e.mjs`.
-`tests/fixture/harness.html` memuat bundle asli + `tests/shim.js` (shim `chrome.storage`/`runtime`),
-sehingga jalur kode yang diuji identik dengan yang dijalankan ekstensi.
-Chrome stable 158 menolak `--load-extension` (flag dihapus), jadi uji lewat harness halaman.
-
-## Model OCR
-
-`vendor/tessdata/`: `eng`, `jpn`, `kor`, `chi_sim`, `chi_tra` (tessdata_fast). Lisensi Apache-2.0.
-`vendor/core/`: tesseract.js-core SIMD + non-SIMD LSTM (Apache-2.0).
-
-## Risiko
-
-- Google Translate `gtx` endpoint tidak resmi; bisa berubah/di-rate-limit kapan saja.
-- Tesseract lemah pada huruf vertikal (`tategaki` manga Jepang asli), teks bergaya/SFX, serta teks kontras rendah; preprocessing strip border + PSM 11 + pengelompokan baris spasial memberi hasil 5/5 pada teks horizontal berbalon.
-- `overflow` elemen gambar dipaksa `visible` agar overlay tidak terpotong.
+Third-party models, runtimes, and fonts remain under their respective licenses; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
