@@ -1,0 +1,16 @@
+{
+  "name": "manga-translator",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Local-first manga translator extension: PaddleOCR ONNX + contextual translation overlays",
+  "scripts": {
+    "setup": "node scripts/fetch-models.mjs",
+    "build": "bun scripts/build.mjs",
+    "test": "node tests/typography.test.mjs && node tests/translate.test.mjs && node tests/e2e.mjs",
+    "test:unit": "node tests/typography.test.mjs && node tests/translate.test.mjs",
+    "eval:visual": "node tests/visual-eval.mjs"
+  },
+  "dependencies": {
+    "onnxruntime-web": "^1.31.1"
+  }
+}

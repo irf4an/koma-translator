@@ -1,0 +1,33 @@
+import { build } from "bun";
+import { rm, mkdir } from "node:fs/promises";
+import path from "node:path";
+
+const root = path.resolve(import.meta.dir, "..");
+const outdir = path.join(root, "dist");
+
+const entries = [
+  ["content", "src/content/main.js"],
+  ["background", "src/background/main.js"],
+  ["popup", "src/popup/main.js"],
+  ["offscreen", "src/offscreen/ocr.js"],
+];
+
+await rm(outdir, { recursive: true, force: true });
+await mkdir(outdir, { recursive: true });
+
+for (const [name, entry] of entries) {
+  const result = await build({
+    entrypoints: [path.join(root, entry)],
+    outdir,
+    naming: `${name}.bundle.js`,
+    target: "browser",
+    format: "iife",
+    minify: true,
+    sourcemap: "none",
+  });
+  if (!result.success) {
+    for (const log of result.logs) console.error(log);
+    process.exit(1);
+  }
+  console.log(`built ${name}.bundle.js`);
+}

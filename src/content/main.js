@@ -1,0 +1,870 @@
+// Content-script orchestrator: detect -> OCR -> translate -> overlay.
+import {
+  MESSAGE,
+  PREFERENCE_KEY,
+  STATUS,
+  MIN_LENGTH_OF_IMAGE,
+  MIN_LENGTH_OF_IMAGE_MOBILE,
+} from "../shared/consts.js";
+import { hostOf, isAllowed, getSettings, setSettings } from "../shared/storage.js";
+import { setUiLang, t } from "../shared/i18n.js";
+import {
+  collectAllTargets,
+  observeViewportChanges,
+  markTarget,
+  isTargetReady,
+  targetSignature,
+} from "./detect.js";
+import { elementToCanvas, downscale, toDataUrl } from "./image.js";
+import { refineByokBubblesAndInpaint } from "./byok-inpaint.js";
+import {
+  injectStyles,
+  ensureRoot,
+  setTheme,
+  applyFontSettings,
+  applyViewMode,
+  resolveFontFamily,
+  createImageLayer,
+  createImageActions,
+  createSideDrawer,
+  buildBubbles,
+  fitBubbleFonts,
+  renderTranslatedImageBlob,
+  attachTooltip,
+  createBadge,
+  statusText,
+} from "./overlay.js";
+import { translateTexts, isRtl } from "./translate.js";
+
+const OWNER_ID = `mt-${Math.random().toString(36).slice(2, 10)}`;
+const CACHE_PREFIX = "mt-cache-v20:";
+const ANY_CACHE_PREFIX = /^mt-cache-v\d+:/;
+const MAX_CACHE_ENTRIES = 30;
+const LOOKAHEAD_PAGES = 3;
+
+const state = {
+  active: false,
+  settings: null,
+  root: null,
+  badge: null,
+  drawer: null,
+  viewMode: "translated",
+  overlays: new Map(),
+  inFlight: new Set(),
+  abort: null,
+  pumping: false,
+  repumpRequested: false,
+  retryTimer: null,
+  pendingCount: 0,
+  lastHref: location.href,
+  stopObserver: null,
+};
+
+function log(...args) {
+  if (globalThis.__MT_DEBUG__) console.debug("[manga-translator]", ...args);
+}
+
+function cacheKey(url, from, to, size, engineTag = "local") {
+  return `${CACHE_PREFIX}${engineTag}|${from}|${to}|${size}|${url}`;
+}
+
+// Downscale + JPEG-compress manga image for BYOK Vision to minimize vision token usage
+// while keeping speech-bubble lettering sharp.
+function toCompactByokJpeg(canvas) {
+  const maxW = 1024;
+  const maxH = 1440;
+  const scale = Math.min(1, maxW / Math.max(1, canvas.width), maxH / Math.max(1, canvas.height));
+  if (scale >= 0.99) {
+    return canvas.toDataURL("image/jpeg", 0.78);
+  }
+  const tmp = document.createElement("canvas");
+  tmp.width = Math.max(1, Math.round(canvas.width * scale));
+  tmp.height = Math.max(1, Math.round(canvas.height * scale));
+  const ctx = tmp.getContext("2d");
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, tmp.width, tmp.height);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(canvas, 0, 0, tmp.width, tmp.height);
+  return tmp.toDataURL("image/jpeg", 0.78);
+}
+
+async function readCache(key) {
+  try {
+    const stored = await chrome.storage.local.get(key);
+    return stored[key] || null;
+  } catch (error) {
+    console.warn("[manga-translator] cache read failed:", error);
+    return null;
+  }
+}
+
+async function pruneCache({ evictFraction = 0 } = {}) {
+  try {
+    const all = await chrome.storage.local.get(null);
+    const staleKeys = [];
+    const currentEntries = [];
+    for (const [k, v] of Object.entries(all)) {
+      if (!ANY_CACHE_PREFIX.test(k)) continue;
+      if (!k.startsWith(CACHE_PREFIX)) {
+        staleKeys.push(k);
+      } else {
+        currentEntries.push([k, Number(v?.ts) || 0]);
+      }
+    }
+    const toRemove = [...staleKeys];
+    if (currentEntries.length > MAX_CACHE_ENTRIES || evictFraction > 0) {
+      currentEntries.sort((a, b) => a[1] - b[1]);
+      const keepLimit = evictFraction > 0
+        ? Math.floor(currentEntries.length * (1 - evictFraction))
+        : MAX_CACHE_ENTRIES;
+      const dropCount = Math.max(0, currentEntries.length - keepLimit);
+      for (let i = 0; i < dropCount; i++) toRemove.push(currentEntries[i][0]);
+    }
+    if (toRemove.length) await chrome.storage.local.remove(toRemove);
+  } catch (error) {
+    console.warn("[manga-translator] cache prune failed:", error);
+  }
+}
+
+async function writeCache(key, value) {
+  const stamped = { ...value, ts: Date.now() };
+  try {
+    await chrome.storage.local.set({ [key]: stamped });
+  } catch (error) {
+    // Handle chrome.storage.local QUOTA_BYTES (10MB) exceeded without failing page translation.
+    console.warn("[manga-translator] cache write failed, pruning old entries:", error?.message || error);
+    await pruneCache({ evictFraction: 0.6 });
+    try {
+      await chrome.storage.local.set({ [key]: stamped });
+    } catch {
+      // Retry lightweight entry without inpaintDataUrl, or skip caching silently.
+      try {
+        await chrome.storage.local.set({ [key]: { ...stamped, inpaintDataUrl: null } });
+      } catch (inner) {
+        console.warn("[manga-translator] cache skipped:", inner?.message || inner);
+      }
+    }
+  }
+}
+
+async function ensureReady() {
+  if (state.settings) return;
+  state.settings = await getSettings();
+  pruneCache();
+  setUiLang(state.settings[PREFERENCE_KEY.SYSTEM_LANGUAGE]);
+  injectStyles();
+  state.root = ensureRoot();
+  setTheme(state.root);
+  applyFontSettings(state.root, state.settings);
+  if (!state.badge) {
+    state.badge = createBadge(state.root);
+    state.badge.show({
+      status: STATUS.IDLE,
+      text: t("translate"),
+      action: { label: t("translate"), onClick: runAll },
+    });
+  }
+  if (!state.drawer) {
+    state.drawer = createSideDrawer(state.root, state.settings, {
+      onFromChange: (value) => setSettings({ [PREFERENCE_KEY.FROM_LANG]: value }),
+      onToChange: (value) => setSettings({ [PREFERENCE_KEY.TO_LANG]: value }),
+      onViewChange: (mode) => {
+        state.viewMode = mode === "original" ? "original" : "translated";
+        applyViewMode(state.viewMode);
+      },
+      onFontSizeChange: (nextSize, { persist }) => {
+        if (state.settings) state.settings[PREFERENCE_KEY.FONT_SIZE] = nextSize;
+        if (state.root) applyFontSettings(state.root, state.settings);
+        if (persist) setSettings({ [PREFERENCE_KEY.FONT_SIZE]: nextSize });
+      },
+    });
+  } else {
+    state.drawer.show();
+    state.drawer.sync(state.settings, state.viewMode);
+  }
+}
+
+function setStatus(status, count = 0, detail = "") {
+  if (!state.badge) return;
+  state.badge.show({
+    status,
+    text: statusText(status, count),
+    detail,
+    action: status === STATUS.LOADING ? null : { label: t("retranslate"), onClick: runAll },
+  });
+}
+
+async function removeCache(key) {
+  try {
+    await chrome.storage.local.remove(key);
+  } catch (error) {
+    console.warn("[manga-translator] cache remove failed:", error);
+  }
+}
+
+function clearTargetOverlay(el) {
+  const entry = state.overlays.get(el);
+  if (!entry) return;
+  entry.hideTooltip?.();
+  entry.layerHandle?.destroy();
+  el.removeAttribute("data-mt-owner");
+  state.overlays.delete(el);
+}
+
+function liveTranslatedCount() {
+  let count = 0;
+  for (const [el, entry] of state.overlays) {
+    if (el.isConnected && entry.hasBubbles !== false) count += 1;
+  }
+  return count;
+}
+
+function pruneDetachedOverlays() {
+  for (const [el, entry] of state.overlays) {
+    if (el.isConnected) continue;
+    entry.hideTooltip?.();
+    entry.layerHandle?.destroy();
+    state.overlays.delete(el);
+  }
+}
+
+function handleRouteChangeIfNeeded() {
+  if (location.href === state.lastHref) return false;
+  state.lastHref = location.href;
+  state.abort?.abort();
+  state.abort = new AbortController();
+  clearTimeout(state.retryTimer);
+  state.retryTimer = null;
+  for (const [el, entry] of state.overlays) {
+    entry.hideTooltip?.();
+    entry.layerHandle?.destroy();
+    el.removeAttribute("data-mt-owner");
+  }
+  state.overlays.clear();
+  state.inFlight.clear();
+  state.pendingCount = 0;
+  return true;
+}
+
+async function retranslateTarget(target) {
+  const existing = state.overlays.get(target.el);
+  existing?.actions?.setLoading(true);
+  try {
+    await handleTarget(target, { force: true });
+  } catch (error) {
+    console.warn("[manga-translator] retranslate failed:", error);
+    setStatus(STATUS.FAILED, 0, String(error?.message || error));
+    ensureActionOnlyOverlay(target);
+  }
+}
+
+function loadImageElement(src) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("Failed to decode image"));
+    img.src = src;
+  });
+}
+
+async function fetchCleanBaseImage(target) {
+  try {
+    const canvas = await elementToCanvas(target);
+    // Probe whether canvas is clean (untainted) before returning.
+    canvas.getContext("2d").getImageData(0, 0, 1, 1);
+    return canvas;
+  } catch {
+    if (!target.url) throw new Error("Cannot export tainted canvas without URL");
+    const response = await new Promise((resolve, reject) => {
+      chrome.runtime.sendMessage(
+        { target: "background", type: MESSAGE.FETCH_IMAGE, payload: { imageUrl: target.url } },
+        (res) => {
+          if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
+          else if (!res?.ok) reject(new Error(res?.error || "Image fetch failed"));
+          else resolve(res);
+        },
+      );
+    });
+    return loadImageElement(response.dataUrl);
+  }
+}
+
+async function downloadTarget(target) {
+  const overlay = state.overlays.get(target.el);
+  if (!overlay?.renderMeta) return;
+  overlay.actions?.setDownloading(true);
+  try {
+    const { entries, sourceWidth, sourceHeight, inpaintDataUrl } = overlay.renderMeta;
+    const baseSource = await fetchCleanBaseImage(target);
+    const inpaintImg = inpaintDataUrl ? await loadImageElement(inpaintDataUrl) : null;
+    await document.fonts?.ready?.catch(() => {});
+    const fontFamily = resolveFontFamily(state.settings?.[PREFERENCE_KEY.FONT_FAMILY]);
+    const blob = await renderTranslatedImageBlob(baseSource, inpaintImg, entries, {
+      sourceWidth,
+      sourceHeight,
+      fontFamily,
+      fontSizeOverride: state.settings?.[PREFERENCE_KEY.FONT_SIZE],
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    const idx = [...state.overlays.keys()].indexOf(target.el) + 1;
+    link.href = url;
+    link.download = `manga-translated-${idx || 1}.png`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  } catch (error) {
+    console.warn("[manga-translator] download failed:", error);
+  } finally {
+    overlay.actions?.setDownloading(false);
+  }
+}
+
+function ensureActionOnlyOverlay(target, { failed = false } = {}) {
+  const prev = state.overlays.get(target.el);
+  if (prev) {
+    prev.actions?.setLoading(false);
+    prev.failed = Boolean(failed);
+    prev.failedAt = failed ? Date.now() : 0;
+    return;
+  }
+  const layerHandle = createImageLayer(target.el, state.settings);
+  const { layer } = layerHandle;
+  const container = document.createElement("div");
+  container.style.cssText = `position:absolute;inset:0;pointer-events:none;`;
+  container.dataset.mtOverlay = OWNER_ID;
+  const actions = createImageActions(container, {
+    onRetranslate: () => retranslateTarget(target),
+    showDownload: false,
+    showRetranslate: Boolean(state.settings?.[PREFERENCE_KEY.SHOW_RETRANSLATE_BUTTON] ?? true),
+  });
+  layer.appendChild(container);
+  markTarget(target.el, OWNER_ID);
+  state.overlays.set(target.el, {
+    container,
+    layerHandle,
+    hideTooltip: null,
+    actions,
+    hasBubbles: false,
+    failed: Boolean(failed),
+    failedAt: failed ? Date.now() : 0,
+    signature: targetSignature(target),
+    renderMeta: null,
+  });
+}
+
+async function handleTarget(target, { force = false } = {}) {
+  const { settings } = state;
+  const from = settings[PREFERENCE_KEY.FROM_LANG];
+  const to = settings[PREFERENCE_KEY.TO_LANG];
+  const minSide = MIN_LENGTH_OF_IMAGE_MOBILE;
+  const sig = targetSignature(target);
+
+  const existing = state.overlays.get(target.el);
+  if (!force && existing && existing.signature === sig && !existing.failed) return;
+  if (!force && existing?.failed && Date.now() - (existing.failedAt || 0) < 6000) return;
+  if (!force && !isTargetReady(target)) return;
+  if (state.inFlight.has(target.el)) return;
+  state.inFlight.add(target.el);
+
+  try {
+    const canvas = await elementToCanvas(target);
+    if (Math.max(canvas.width, canvas.height) < MIN_LENGTH_OF_IMAGE && canvas.width < minSide) {
+      log("skip: too small", canvas.width, canvas.height);
+      return;
+    }
+    const scaled = downscale(canvas);
+    const useByok =
+      state.settings[PREFERENCE_KEY.ENGINE_MODE] === "byok" &&
+      Boolean(state.settings[PREFERENCE_KEY.BYOK_API_KEY]?.trim());
+    const engineTag = useByok
+      ? `byok:${state.settings[PREFERENCE_KEY.BYOK_PROVIDER] || "gemini"}:${state.settings[PREFERENCE_KEY.BYOK_MODEL] || ""}`
+      : "local";
+
+    let dataUrl = null;
+    try {
+      dataUrl = useByok ? toCompactByokJpeg(scaled) : toDataUrl(scaled);
+    } catch (error) {
+      // Cross-origin <img> taints canvas; background service worker will fetch it via host_permissions.
+      if (!target.url) throw error;
+      log("canvas tainted, falling back to background fetch", target.url, error?.message);
+    }
+
+    const key = target.url ? cacheKey(target.url, from, to, `${scaled.width}x${scaled.height}`, engineTag) : null;
+    if (force && key) await removeCache(key);
+    const cached = !force && key ? await readCache(key) : null;
+    if (cached) {
+      const entries = Array.isArray(cached) ? cached : cached.entries;
+      drawOverlay(target, entries, {
+        sourceWidth: cached.sourceWidth || scaled.width,
+        sourceHeight: cached.sourceHeight || scaled.height,
+        inpaintDataUrl: cached.inpaintDataUrl || null,
+        signature: sig,
+      });
+      return;
+    }
+
+    state.pendingCount += 1;
+    setStatus(STATUS.LOADING);
+
+    try {
+      let translated;
+      let sourceWidth = scaled.width;
+      let sourceHeight = scaled.height;
+      let inpaintDataUrl = null;
+
+      if (useByok) {
+        // 1-shot BYOK Vision + Translate: bypasses Tesseract OCR and Google Translate completely.
+        const byokRes = await new Promise((resolve, reject) => {
+          chrome.runtime.sendMessage(
+            {
+              target: "background",
+              type: MESSAGE.BYOK_VISION,
+              payload: {
+                dataUrl,
+                imageUrl: dataUrl ? undefined : target.url,
+                width: scaled.width,
+                height: scaled.height,
+                sourceLang: from,
+                targetLang: to,
+              },
+            },
+            (response) => {
+              if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
+              else if (!response?.ok) reject(new Error(response?.error || "BYOK Vision failed"));
+              else resolve(response.result);
+            },
+          );
+        });
+        translated = byokRes.bubbles || [];
+        sourceWidth = byokRes.sourceWidth || scaled.width;
+        sourceHeight = byokRes.sourceHeight || scaled.height;
+        if (!translated.length) {
+          if (force) clearTargetOverlay(target.el);
+          ensureActionOnlyOverlay(target);
+          return;
+        }
+        const cleanBase = dataUrl ? scaled : await fetchCleanBaseImage(target).catch(() => null);
+        const refined = refineByokBubblesAndInpaint(cleanBase, sourceWidth, sourceHeight, translated);
+        translated = refined.bubbles;
+        inpaintDataUrl = refined.inpaintDataUrl;
+      } else {
+        const ocr = await new Promise((resolve, reject) => {
+          chrome.runtime.sendMessage(
+            {
+              target: "background",
+              type: MESSAGE.OFFSCREEN_OCR,
+              payload: {
+                dataUrl,
+                imageUrl: dataUrl ? undefined : target.url,
+                width: scaled.width,
+                height: scaled.height,
+                sourceLang: from,
+              },
+            },
+            (response) => {
+              if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
+              else if (!response?.ok) reject(new Error(response?.error || "OCR failed"));
+              else resolve(response.result);
+            },
+          );
+        });
+
+        if (!ocr.bubbles.length) {
+          if (force) clearTargetOverlay(target.el);
+          ensureActionOnlyOverlay(target);
+          return;
+        }
+
+        translated = await translateTexts(ocr.bubbles, { from, to, signal: state.abort?.signal });
+        sourceWidth = ocr.sourceWidth || scaled.width;
+        sourceHeight = ocr.sourceHeight || scaled.height;
+        inpaintDataUrl = ocr.inpaintDataUrl || null;
+      }
+
+      if (!target.el.isConnected || location.href !== state.lastHref) return;
+      if (force) clearTargetOverlay(target.el);
+      drawOverlay(target, translated, { sourceWidth, sourceHeight, inpaintDataUrl, signature: sig });
+      if (key) {
+        const cacheEntry =
+          inpaintDataUrl && inpaintDataUrl.length < 200_000
+            ? { entries: translated, inpaintDataUrl, sourceWidth, sourceHeight }
+            : { entries: translated, inpaintDataUrl: null, sourceWidth, sourceHeight };
+        writeCache(key, cacheEntry);
+      }
+    } finally {
+      state.pendingCount = Math.max(0, state.pendingCount - 1);
+      pruneDetachedOverlays();
+      const translatedCount = liveTranslatedCount();
+      if (!state.pendingCount) setStatus(STATUS.DONE, translatedCount);
+    }
+  } finally {
+    state.inFlight.delete(target.el);
+  }
+}
+
+function drawOverlay(target, entries, { sourceWidth, sourceHeight, inpaintDataUrl = null, signature = "" }) {
+  clearTargetOverlay(target.el);
+  const settings = state.settings;
+  const layerHandle = createImageLayer(target.el, state.settings);
+  const { layer } = layerHandle;
+  const scaleX = layer.clientWidth / sourceWidth;
+  const scaleY = layer.clientHeight / sourceHeight;
+  const container = document.createElement("div");
+  container.style.cssText = `position:absolute;inset:0;pointer-events:none;`;
+  container.dataset.mtOverlay = OWNER_ID;
+
+  if (inpaintDataUrl) {
+    const maskImg = document.createElement("img");
+    maskImg.className = "mt-inpaint";
+    maskImg.dataset.mtOwner = OWNER_ID;
+    maskImg.src = inpaintDataUrl;
+    maskImg.alt = "";
+    container.appendChild(maskImg);
+  }
+
+  const items = entries.map((entry) => ({
+    text: entry.translated || entry.text,
+    source: entry.text,
+    x: inpaintDataUrl ? entry.x * scaleX : Math.max(0, entry.x * scaleX - 2),
+    y: inpaintDataUrl ? entry.y * scaleY : Math.max(0, entry.y * scaleY - 2),
+    width: inpaintDataUrl ? Math.max(entry.width * scaleX, 20) : Math.max(entry.width * scaleX + 4, 24),
+    height: inpaintDataUrl ? Math.max(entry.height * scaleY, 16) : Math.max(entry.height * scaleY + 4, 18),
+    glyphHeight: (entry.glyphHeight || 0) * scaleY,
+    weight: entry.weight || "normal",
+    italic: Boolean(entry.italic),
+    isUpper: Boolean(entry.isUpper),
+    emphasisUpper: Boolean(entry.emphasisUpper),
+    contour: Array.isArray(entry.contour) ? entry.contour : null,
+    shape: entry.shape || "rect",
+    angleDeg: Number(entry.angleDeg) || 0,
+    isLarge: Boolean(entry.isLarge),
+    style: entry.style || "normal",
+    color: entry.color || null,
+    rtl: isRtl(settings[PREFERENCE_KEY.TO_LANG]),
+    toLang: settings[PREFERENCE_KEY.TO_LANG],
+  }));
+
+  buildBubbles(container, items, settings, { inpaint: Boolean(inpaintDataUrl) });
+  const actions = createImageActions(container, {
+    onRetranslate: () => retranslateTarget(target),
+    onDownload: () => downloadTarget(target),
+    showDownload: Boolean(settings[PREFERENCE_KEY.SHOW_DOWNLOAD_BUTTON] ?? true),
+    showRetranslate: Boolean(settings[PREFERENCE_KEY.SHOW_RETRANSLATE_BUTTON] ?? true),
+  });
+
+  layer.dataset.view = state.viewMode;
+  layer.appendChild(container);
+  const resolvedFamily = resolveFontFamily(settings[PREFERENCE_KEY.FONT_FAMILY]);
+  const fitOpts = { fontSizeOverride: settings[PREFERENCE_KEY.FONT_SIZE], fontFamily: resolvedFamily };
+  fitBubbleFonts(container, fitOpts);
+  const primary = resolvedFamily.split(",")[0]?.trim();
+  const loaders = [document.fonts?.ready];
+  if (primary && document.fonts?.load) {
+    loaders.push(
+      document.fonts.load(`400 16px ${primary}`).catch(() => {}),
+      document.fonts.load(`italic 400 16px ${primary}`).catch(() => {}),
+      document.fonts.load(`700 16px ${primary}`).catch(() => {}),
+    );
+  }
+  Promise.all(loaders).then(() => fitBubbleFonts(container, fitOpts)).catch(() => {});
+  markTarget(target.el, OWNER_ID);
+
+  const hideTooltip = attachTooltip(container);
+  state.overlays.set(target.el, {
+    container,
+    layerHandle,
+    hideTooltip,
+    actions,
+    hasBubbles: true,
+    signature: signature || targetSignature(target),
+    renderMeta: { entries, sourceWidth, sourceHeight, inpaintDataUrl },
+  });
+}
+
+function findViewportAnchorIndex(targets) {
+  if (!targets.length) return -1;
+  const vh = window.innerHeight || 800;
+  let bestIdx = 0;
+  let bestVisible = -1;
+  let nearestIdx = 0;
+  let nearestDist = Infinity;
+
+  for (let i = 0; i < targets.length; i++) {
+    const rect = targets[i].el.getBoundingClientRect();
+    const visibleH = Math.max(0, Math.min(rect.bottom, vh) - Math.max(rect.top, 0));
+    if (visibleH > bestVisible) {
+      bestVisible = visibleH;
+      bestIdx = i;
+    }
+    const centerDist = Math.abs((rect.top + rect.bottom) / 2 - vh * 0.38);
+    if (centerDist < nearestDist) {
+      nearestDist = centerDist;
+      nearestIdx = i;
+    }
+  }
+  return bestVisible > 0 ? bestIdx : nearestIdx;
+}
+
+// Pick the highest-priority untranslated target in the active viewport window:
+// current page first, then next LOOKAHEAD_PAGES (3) pages ahead, then 1 page behind.
+function pickNextWindowTarget() {
+  const all = collectAllTargets();
+  if (!all.length) return { target: null, hasUnready: false, total: 0 };
+
+  const anchor = findViewportAnchorIndex(all);
+  const order = [];
+  for (let d = 0; d <= LOOKAHEAD_PAGES; d++) {
+    if (anchor + d < all.length) order.push(anchor + d);
+  }
+  if (anchor - 1 >= 0) order.push(anchor - 1);
+
+  let hasUnready = false;
+  for (const idx of order) {
+    const candidate = all[idx];
+    if (state.inFlight.has(candidate.el)) continue;
+    const existing = state.overlays.get(candidate.el);
+    const sig = targetSignature(candidate);
+    if (existing && existing.signature === sig) {
+      const canRetryFailed = existing.failed && Date.now() - (existing.failedAt || 0) >= 6000;
+      if (!canRetryFailed) continue;
+    }
+    if (!isTargetReady(candidate)) {
+      hasUnready = true;
+      continue;
+    }
+    return { target: candidate, hasUnready, total: all.length };
+  }
+  return { target: null, hasUnready, total: all.length };
+}
+
+function scheduleRetryIfUnready() {
+  if (state.retryTimer || !state.active) return;
+  state.retryTimer = setTimeout(() => {
+    state.retryTimer = null;
+    pumpWindow();
+  }, 600);
+}
+
+async function pumpWindow() {
+  if (!state.active) return;
+  handleRouteChangeIfNeeded();
+  pruneDetachedOverlays();
+  if (state.pumping) {
+    state.repumpRequested = true;
+    return;
+  }
+  await ensureReady();
+  if (!state.abort || state.abort.signal.aborted) {
+    state.abort = new AbortController();
+  }
+  state.pumping = true;
+  state.repumpRequested = false;
+  let hadFailure = false;
+
+  try {
+    while (state.active && !state.abort.signal.aborted) {
+      if (handleRouteChangeIfNeeded()) continue;
+      pruneDetachedOverlays();
+      const { target, hasUnready, total } = pickNextWindowTarget();
+      if (!target) {
+        if (hasUnready) scheduleRetryIfUnready();
+        const translatedCount = liveTranslatedCount();
+        if (total === 0 && !translatedCount && !hadFailure) {
+          state.badge?.show({ status: STATUS.IDLE, text: t("noImages"), action: { label: t("retranslate"), onClick: runAll } });
+        } else if (translatedCount > 0 && !state.pendingCount) {
+          setStatus(STATUS.DONE, translatedCount);
+        }
+        break;
+      }
+
+      try {
+        await handleTarget(target);
+      } catch (error) {
+        if (error?.name === "AbortError") break;
+        hadFailure = true;
+        console.warn("[manga-translator] target failed:", error);
+        ensureActionOnlyOverlay(target, { failed: true });
+        setStatus(STATUS.FAILED, 0, String(error?.message || error));
+      }
+    }
+  } finally {
+    state.pumping = false;
+    if (state.repumpRequested && state.active) {
+      state.repumpRequested = false;
+      pumpWindow();
+    }
+  }
+}
+
+async function runAll() {
+  await ensureReady();
+  await startObserving();
+  if (!state.active) {
+    const host = hostOf(location.href);
+    const allowed = host ? await isAllowed(host) : false;
+    if (!allowed) {
+      log("site not enabled:", host);
+      return;
+    }
+    state.active = true;
+  }
+  if (state.abort) state.abort.abort();
+  state.abort = new AbortController();
+  clearTimeout(state.retryTimer);
+  state.retryTimer = null;
+
+  // Clear overlays on manual Re-translate so the visible window + lookahead re-runs fresh.
+  for (const [el, entry] of state.overlays) {
+    entry.hideTooltip?.();
+    entry.layerHandle?.destroy();
+    el.removeAttribute("data-mt-owner");
+  }
+  state.overlays.clear();
+  await pumpWindow();
+}
+
+async function stopAll() {
+  state.active = false;
+  state.abort?.abort();
+  state.abort = null;
+  clearTimeout(state.retryTimer);
+  state.retryTimer = null;
+  for (const [el, entry] of state.overlays) {
+    entry.hideTooltip?.();
+    entry.layerHandle?.destroy();
+    el.removeAttribute("data-mt-owner");
+  }
+  state.overlays.clear();
+  state.inFlight.clear();
+  state.pendingCount = 0;
+  state.badge?.hide();
+  state.drawer?.hide();
+}
+
+async function startObserving() {
+  if (state.stopObserver) return;
+  await ensureReady();
+  const onNavOrViewport = () => {
+    if (!state.active) return;
+    handleRouteChangeIfNeeded();
+    pruneDetachedOverlays();
+    pumpWindow();
+  };
+  const stopViewport = observeViewportChanges(onNavOrViewport);
+  window.addEventListener("popstate", onNavOrViewport);
+  window.addEventListener("hashchange", onNavOrViewport);
+  state.stopObserver = () => {
+    stopViewport();
+    window.removeEventListener("popstate", onNavOrViewport);
+    window.removeEventListener("hashchange", onNavOrViewport);
+  };
+}
+
+async function boot() {
+  const host = hostOf(location.href);
+  if (!host) return;
+  if (!(await isAllowed(host))) return;
+  state.active = true;
+  await ensureReady();
+  await startObserving();
+  await pumpWindow();
+}
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message?.target !== "content") return false;
+  if (message.type === MESSAGE.TOGGLE_SITE) {
+    stopAll().then(() => sendResponse({ ok: true, active: false }));
+    return true;
+  }
+  if (message.type === MESSAGE.GET_STATE) {
+    sendResponse({ ok: true, active: state.active, overlays: state.overlays.size });
+    return false;
+  }
+  if (message.type === MESSAGE.CANCEL_ALL) {
+    stopAll().then(() => sendResponse({ ok: true }));
+    return true;
+  }
+  return false;
+});
+
+chrome.storage.onChanged.addListener(async (changes, area) => {
+  if (area !== "sync") return;
+  if (changes[PREFERENCE_KEY.UI_THEME]) {
+    const theme = changes[PREFERENCE_KEY.UI_THEME].newValue;
+    if (state.settings) state.settings[PREFERENCE_KEY.UI_THEME] = theme;
+    state.drawer?.setTheme(theme);
+  }
+  if (changes[PREFERENCE_KEY.ALLOW_LIST]) {
+    const host = hostOf(location.href);
+    const allowed = host ? await isAllowed(host) : false;
+    if (!allowed && state.active) {
+      await stopAll();
+      return;
+    }
+  }
+  if (
+    changes[PREFERENCE_KEY.TO_LANG] ||
+    changes[PREFERENCE_KEY.FROM_LANG] ||
+    changes[PREFERENCE_KEY.ENGINE_MODE] ||
+    changes[PREFERENCE_KEY.BYOK_PROVIDER] ||
+    changes[PREFERENCE_KEY.BYOK_MODEL]
+  ) {
+    const host = hostOf(location.href);
+    const allowed = host ? await isAllowed(host) : false;
+    state.settings = null;
+    if (!state.active || !allowed) return;
+    await stopAll();
+    state.active = true;
+    await runAll();
+    return;
+  }
+  if (changes[PREFERENCE_KEY.BYOK_API_KEY] || changes[PREFERENCE_KEY.BYOK_BASE_URL]) {
+    state.settings = await getSettings();
+  }
+  if (changes[PREFERENCE_KEY.FONT_SIZE] || changes[PREFERENCE_KEY.FONT_FAMILY]) {
+    state.settings = await getSettings();
+    if (state.root) applyFontSettings(state.root, state.settings);
+    state.drawer?.sync(state.settings, state.viewMode);
+  }
+  if (changes[PREFERENCE_KEY.SHOW_DOWNLOAD_BUTTON] || changes[PREFERENCE_KEY.SHOW_RETRANSLATE_BUTTON]) {
+    state.settings = await getSettings();
+    const showDownload = Boolean(state.settings[PREFERENCE_KEY.SHOW_DOWNLOAD_BUTTON]);
+    const showRetranslate = Boolean(state.settings[PREFERENCE_KEY.SHOW_RETRANSLATE_BUTTON]);
+    for (const entry of state.overlays.values()) {
+      entry.actions?.updateVisibility({
+        showDownload: entry.hasBubbles ? showDownload : false,
+        showRetranslate,
+      });
+    }
+  }
+  if (changes[PREFERENCE_KEY.SYSTEM_LANGUAGE]) {
+    state.settings = await getSettings();
+    setUiLang(state.settings[PREFERENCE_KEY.SYSTEM_LANGUAGE]);
+    for (const entry of state.overlays.values()) entry.actions?.refreshLabels();
+    state.drawer?.refreshLabels();
+    pruneDetachedOverlays();
+    const translatedCount = liveTranslatedCount();
+    if (state.pendingCount > 0) setStatus(STATUS.LOADING);
+    else if (translatedCount > 0) setStatus(STATUS.DONE, translatedCount);
+  }
+  if (changes[PREFERENCE_KEY.SHOULD_SHOW_TOOLTIPS]) {
+    const enabled = Boolean(changes[PREFERENCE_KEY.SHOULD_SHOW_TOOLTIPS].newValue);
+    if (state.settings) state.settings[PREFERENCE_KEY.SHOULD_SHOW_TOOLTIPS] = enabled;
+    for (const entry of state.overlays.values()) {
+      entry.hideTooltip?.();
+      for (const bubble of entry.container.querySelectorAll(".mt-bubble")) {
+        if (!enabled) {
+          if (bubble.dataset.original) bubble.dataset.originalSaved = bubble.dataset.original;
+          delete bubble.dataset.original;
+        } else if (bubble.dataset.originalSaved) {
+          bubble.dataset.original = bubble.dataset.originalSaved;
+        }
+      }
+    }
+  }
+});
+
+boot().catch((error) => log("boot failed", error));

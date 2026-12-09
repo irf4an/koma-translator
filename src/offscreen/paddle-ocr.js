@@ -1,0 +1,504 @@
+// Local PaddleOCR (PP-OCRv5 mobile) ONNX inference engine via onnxruntime-web.
+// Runs page-level text line detection once per page and high-accuracy SVTR/CTC recognition
+// per line inside bubble cavities detected by ocr.js, with zero cloud cost.
+
+const HF_MODEL_BASE = "https://huggingface.co/snowfluke/ppu-paddle-ocr-models/resolve/main";
+const MODEL_ASSETS = {
+  det: {
+    localPath: "vendor/models/det.onnx",
+    remoteUrl: `${HF_MODEL_BASE}/detection/PP-OCRv5_mobile_det_infer.onnx`,
+  },
+  recMulti: {
+    localPath: "vendor/models/rec_multi.onnx",
+    remoteUrl: `${HF_MODEL_BASE}/recognition/PP-OCRv5_mobile_rec_infer.onnx`,
+  },
+  dictMulti: {
+    localPath: "vendor/models/dict_multi.txt",
+    remoteUrl: `${HF_MODEL_BASE}/recognition/ppocrv5_dict.txt`,
+  },
+  recEn: {
+    localPath: "vendor/models/en_rec.onnx",
+    remoteUrl: `${HF_MODEL_BASE}/recognition/multi/en/v5/en_PP-OCRv5_mobile_rec_infer.onnx`,
+  },
+  dictEn: {
+    localPath: "vendor/models/en_dict.txt",
+    remoteUrl: `${HF_MODEL_BASE}/recognition/multi/en/v5/ppocrv5_en_dict.txt`,
+  },
+};
+
+const CACHE_NAME = "mt-paddle-models-v1";
+const DET_MEAN = [0.485, 0.456, 0.406];
+const DET_STD = [0.229, 0.224, 0.225];
+const DET_PROB_THRESH = 0.3;
+const REC_MAX_WIDTH = 640;
+
+let detInitPromise = null;
+let detSess = null;
+const recLoaders = new Map(); // "en" | "multi" -> Promise<{ recSess, dict, recH }>
+let detScratchCanvas = null;
+let recScratchCanvas = null;
+
+function runtimeUrl(path) {
+  return typeof chrome !== "undefined" && chrome?.runtime?.getURL ? chrome.runtime.getURL(path) : path;
+}
+
+async function fetchModelBuffer({ localPath, remoteUrl }, asText = false) {
+  try {
+    const localRes = await fetch(runtimeUrl(localPath));
+    if (localRes.ok) {
+      return asText ? await localRes.text() : await localRes.arrayBuffer();
+    }
+  } catch {}
+
+  if (typeof caches !== "undefined") {
+    try {
+      const cache = await caches.open(CACHE_NAME);
+      const hit = await cache.match(remoteUrl);
+      if (hit && hit.ok) {
+        return asText ? await hit.text() : await hit.arrayBuffer();
+      }
+      const netRes = await fetch(remoteUrl);
+      if (!netRes.ok) throw new Error(`HTTP ${netRes.status}`);
+      await cache.put(remoteUrl, netRes.clone());
+      return asText ? await netRes.text() : await netRes.arrayBuffer();
+    } catch {}
+  }
+
+  const res = await fetch(remoteUrl);
+  if (!res.ok) throw new Error(`Failed loading ${localPath}: HTTP ${res.status}`);
+  return asText ? await res.text() : await res.arrayBuffer();
+}
+
+function ensureOrtConfig() {
+  const ort = globalThis.ort;
+  if (!ort) throw new Error("ONNX Runtime Web (ort) is not loaded");
+  ort.env.wasm.wasmPaths = runtimeUrl("vendor/ort/");
+  ort.env.wasm.numThreads = 1;
+  ort.env.wasm.proxy = false;
+  return ort;
+}
+
+async function ensureDetReady() {
+  if (detSess) return detSess;
+  if (detInitPromise) return detInitPromise;
+  detInitPromise = (async () => {
+    const ort = ensureOrtConfig();
+    const detBuf = await fetchModelBuffer(MODEL_ASSETS.det, false);
+    detSess = await ort.InferenceSession.create(detBuf, { executionProviders: ["wasm"] });
+    return detSess;
+  })().catch((err) => {
+    detInitPromise = null;
+    throw err;
+  });
+  return detInitPromise;
+}
+
+async function ensureRecReady(kind = "multi") {
+  const key = kind === "en" ? "en" : "multi";
+  if (recLoaders.has(key)) return recLoaders.get(key);
+  const loader = (async () => {
+    const ort = ensureOrtConfig();
+    const recAsset = key === "en" ? MODEL_ASSETS.recEn : MODEL_ASSETS.recMulti;
+    const dictAsset = key === "en" ? MODEL_ASSETS.dictEn : MODEL_ASSETS.dictMulti;
+    const [recBuf, dictRaw] = await Promise.all([
+      fetchModelBuffer(recAsset, false),
+      fetchModelBuffer(dictAsset, true),
+    ]);
+    const recSess = await ort.InferenceSession.create(recBuf, { executionProviders: ["wasm"] });
+    const metaShape = recSess.inputMetadata?.[0]?.shape;
+    const metaH = Number(metaShape?.[2]);
+    const recH = Number.isFinite(metaH) && (metaH === 32 || metaH === 48) ? metaH : 48;
+    const lines = String(dictRaw || "")
+      .split(/\r?\n/)
+      .filter((l) => l.length > 0);
+    const dict = ["blank", ...lines, " "];
+    return { recSess, dict, recH };
+  })().catch((err) => {
+    recLoaders.delete(key);
+    throw err;
+  });
+  recLoaders.set(key, loader);
+  return loader;
+}
+
+export async function ensurePaddleReady(sourceLang = "auto") {
+  const recKind = sourceLang === "en" ? "en" : "multi";
+  await Promise.all([ensureDetReady(), ensureRecReady(recKind)]);
+}
+
+export async function detectPageLines(sourceCanvas, width, height) {
+  const session = await ensureDetReady();
+  const ort = globalThis.ort;
+  const maxSide = 960;
+  const scale = Math.min(maxSide / Math.max(1, width), maxSide / Math.max(1, height), 1);
+  const detW = Math.max(32, Math.round((width * scale) / 32) * 32);
+  const detH = Math.max(32, Math.round((height * scale) / 32) * 32);
+
+  if (!detScratchCanvas) detScratchCanvas = document.createElement("canvas");
+  detScratchCanvas.width = detW;
+  detScratchCanvas.height = detH;
+  const dctx = detScratchCanvas.getContext("2d", { willReadFrequently: true });
+  dctx.drawImage(sourceCanvas, 0, 0, detW, detH);
+  const rgba = dctx.getImageData(0, 0, detW, detH).data;
+
+  const area = detW * detH;
+  const tensorData = new Float32Array(3 * area);
+  for (let i = 0; i < area; i += 1) {
+    const o = i * 4;
+    // PaddleOCR DBNet expects BGR planar tensor normalized with ImageNet mean/std.
+    tensorData[i] = (rgba[o + 2] / 255 - DET_MEAN[0]) / DET_STD[0];
+    tensorData[area + i] = (rgba[o + 1] / 255 - DET_MEAN[1]) / DET_STD[1];
+    tensorData[2 * area + i] = (rgba[o] / 255 - DET_MEAN[2]) / DET_STD[2];
+  }
+
+  const inputName = session.inputNames[0];
+  const outputName = session.outputNames[0];
+  const outputs = await session.run({
+    [inputName]: new ort.Tensor("float32", tensorData, [1, 3, detH, detW]),
+  });
+  const prob = outputs[outputName].data;
+
+  const vis = new Uint8Array(area);
+  const queue = new Int32Array(area);
+  const lines = [];
+
+  for (let i = 0; i < area; i += 1) {
+    if (vis[i] || prob[i] < DET_PROB_THRESH) continue;
+    let hd = 0;
+    let tl = 0;
+    vis[i] = 1;
+    queue[tl++] = i;
+    let x1 = detW;
+    let x2 = 0;
+    let y1 = detH;
+    let y2 = 0;
+    let sumP = 0;
+
+    while (hd < tl) {
+      const idx = queue[hd++];
+      const py = (idx / detW) | 0;
+      const px = idx - py * detW;
+      if (px < x1) x1 = px;
+      if (px > x2) x2 = px;
+      if (py < y1) y1 = py;
+      if (py > y2) y2 = py;
+      sumP += prob[idx];
+
+      if (px > 0 && !vis[idx - 1] && prob[idx - 1] >= DET_PROB_THRESH) {
+        vis[idx - 1] = 1;
+        queue[tl++] = idx - 1;
+      }
+      if (px + 1 < detW && !vis[idx + 1] && prob[idx + 1] >= DET_PROB_THRESH) {
+        vis[idx + 1] = 1;
+        queue[tl++] = idx + 1;
+      }
+      if (py > 0 && !vis[idx - detW] && prob[idx - detW] >= DET_PROB_THRESH) {
+        vis[idx - detW] = 1;
+        queue[tl++] = idx - detW;
+      }
+      if (py + 1 < detH && !vis[idx + detW] && prob[idx + detW] >= DET_PROB_THRESH) {
+        vis[idx + detW] = 1;
+        queue[tl++] = idx + detW;
+      }
+    }
+
+    const bw = x2 - x1 + 1;
+    const bh = y2 - y1 + 1;
+    if (tl < 6 || bw < 3 || bh < 4) continue;
+
+    // Unclip slightly (matching DBNet unclip) with capped vertical expansion so adjacent rows don't touch.
+    const refH = Math.min(bh, bw * 1.4);
+    const padX = Math.max(3, Math.round(refH * 0.28));
+    const padY = Math.max(2, Math.round(refH * 0.24));
+    const bx1 = Math.max(0, Math.round(((x1 - padX) / detW) * width));
+    const by1 = Math.max(0, Math.round(((y1 - padY) / detH) * height));
+    const bx2 = Math.min(width, Math.round(((x2 + 1 + padX) / detW) * width));
+    const by2 = Math.min(height, Math.round(((y2 + 1 + padY) / detH) * height));
+
+    if (bx2 > bx1 + 2 && by2 > by1 + 2) {
+      lines.push({
+        x: bx1,
+        y: by1,
+        w: bx2 - bx1,
+        h: by2 - by1,
+        score: sumP / tl,
+      });
+    }
+  }
+
+  return lines;
+}
+
+export async function recognizeLineBox(sourceCanvas, box, { invert = false, recKind = "multi" } = {}) {
+  const { recSess, dict, recH } = await ensureRecReady(recKind);
+  const ort = globalThis.ort;
+
+  const padLeft = 4;
+  const padRight = 8;
+  const contentW = Math.max(8, Math.ceil((recH * box.w) / Math.max(1, box.h)));
+  const rw = Math.min(REC_MAX_WIDTH, contentW + padLeft + padRight);
+  const drawW = Math.max(4, Math.min(contentW, rw - padLeft - padRight));
+
+  if (!recScratchCanvas) recScratchCanvas = document.createElement("canvas");
+  recScratchCanvas.width = rw;
+  recScratchCanvas.height = recH;
+  const rctx = recScratchCanvas.getContext("2d", { willReadFrequently: true });
+  rctx.fillStyle = "#ffffff";
+  rctx.fillRect(0, 0, rw, recH);
+  rctx.imageSmoothingEnabled = true;
+  rctx.imageSmoothingQuality = "high";
+  rctx.drawImage(sourceCanvas, box.x, box.y, box.w, box.h, padLeft, 0, drawW, recH);
+
+  const pr = rctx.getImageData(0, 0, rw, recH).data;
+  const area = rw * recH;
+  const recArr = new Float32Array(3 * area);
+
+  if (invert) {
+    // Invert light-on-dark crops so text strokes become dark on a crisp light backdrop.
+    for (let i = 0; i < area; i += 1) {
+      const o = i * 4;
+      const lum = (pr[o] * 77 + pr[o + 1] * 150 + pr[o + 2] * 29) >> 8;
+      const v = lum >= 220 ? 255 : Math.max(0, Math.min(255, Math.round((255 - lum) * 1.1)));
+      const norm = (v / 255 - 0.5) / 0.5;
+      recArr[i] = norm;
+      recArr[area + i] = norm;
+      recArr[2 * area + i] = norm;
+    }
+  } else {
+    for (let i = 0; i < area; i += 1) {
+      const o = i * 4;
+      recArr[i] = (pr[o + 2] / 255 - 0.5) / 0.5;
+      recArr[area + i] = (pr[o + 1] / 255 - 0.5) / 0.5;
+      recArr[2 * area + i] = (pr[o] / 255 - 0.5) / 0.5;
+    }
+  }
+
+  const inputName = recSess.inputNames[0];
+  const outputName = recSess.outputNames[0];
+  const outputs = await recSess.run({
+    [inputName]: new ort.Tensor("float32", recArr, [1, 3, recH, rw]),
+  });
+  const out = outputs[outputName];
+  const [, seqLen, numCls] = out.dims;
+  const logits = out.data;
+
+  let prevIdx = 0;
+  let text = "";
+  let confSum = 0;
+  let confCnt = 0;
+
+  for (let s = 0; s < seqLen; s += 1) {
+    const base = s * numCls;
+    let bestIdx = 0;
+    let bestVal = logits[base];
+    for (let k = 1; k < numCls; k += 1) {
+      if (logits[base + k] > bestVal) {
+        bestVal = logits[base + k];
+        bestIdx = k;
+      }
+    }
+    if (bestIdx !== 0 && bestIdx !== prevIdx) {
+      text += dict[bestIdx] ?? "";
+      confSum += bestVal;
+      confCnt += 1;
+    }
+    prevIdx = bestIdx;
+  }
+
+  const avgProb = confCnt > 0 ? Math.max(0, Math.min(1, confSum / confCnt)) : 0;
+  return {
+    text: text.trim(),
+    confidence: Math.round(avgProb * 100),
+  };
+}
+
+function mergeHorizontalFragmentsInCluster(lines) {
+  if (lines.length <= 1) return lines;
+  const sorted = [...lines].sort((a, b) => a.y - b.y || a.x - b.x);
+  const rows = [];
+  for (const box of sorted) {
+    let targetRow = null;
+    const cy = box.y + box.h * 0.5;
+    for (const row of rows) {
+      const rowMidY = row.y + row.h * 0.5;
+      const maxH = Math.max(box.h, row.h);
+      if (Math.abs(cy - rowMidY) <= maxH * 0.45) {
+        targetRow = row;
+        break;
+      }
+    }
+    if (!targetRow) {
+      rows.push({ y: box.y, h: box.h, items: [box] });
+    } else {
+      targetRow.items.push(box);
+      const top = Math.min(targetRow.y, box.y);
+      const bottom = Math.max(targetRow.y + targetRow.h, box.y + box.h);
+      targetRow.y = top;
+      targetRow.h = bottom - top;
+    }
+  }
+
+  const merged = [];
+  for (const row of rows) {
+    const items = row.items.sort((a, b) => a.x - b.x);
+    let cur = { ...items[0] };
+    for (let i = 1; i < items.length; i += 1) {
+      const nxt = items[i];
+      const gap = nxt.x - (cur.x + cur.w);
+      if (gap <= Math.max(14, Math.min(cur.h, nxt.h) * 0.9)) {
+        const ny = Math.min(cur.y, nxt.y);
+        const nb = Math.max(cur.y + cur.h, nxt.y + nxt.h);
+        const nr = Math.max(cur.x + cur.w, nxt.x + nxt.w);
+        cur = {
+          x: cur.x,
+          y: ny,
+          w: nr - cur.x,
+          h: nb - ny,
+          score: Math.min(cur.score, nxt.score),
+        };
+      } else {
+        merged.push(cur);
+        cur = { ...nxt };
+      }
+    }
+    merged.push(cur);
+  }
+  return merged;
+}
+
+export async function recognizeClusterWithPaddle(
+  sourceCanvas,
+  pageLines,
+  cluster,
+  { sourceLang = "auto", claimedLines = null } = {},
+) {
+  const cx1 = cluster.x - 2;
+  const cy1 = cluster.y - 2;
+  const cx2 = cluster.x + cluster.w + 2;
+  const cy2 = cluster.y + cluster.h + 2;
+
+  const insideCluster = pageLines.filter((l) => {
+    const lx = l.x + l.w * 0.5;
+    const ly = l.y + l.h * 0.5;
+    if (lx < cx1 || lx > cx2 || ly < cy1 || ly > cy2) return false;
+    const ix = Math.max(0, Math.min(cx2, l.x + l.w) - Math.max(cx1, l.x));
+    const iy = Math.max(0, Math.min(cy2, l.y + l.h) - Math.max(cy1, l.y));
+    const lineArea = Math.max(1, l.w * l.h);
+    return (ix * iy) / lineArea >= 0.45;
+  });
+
+  const matched = claimedLines ? insideCluster.filter((l) => !claimedLines.has(l)) : insideCluster;
+  if (insideCluster.length > 0 && matched.length === 0) {
+    return { words: null, skippedClaimed: true };
+  }
+
+  // Tall vertical CJK strips require vertical reading support (let Tesseract handle them cleanly),
+  // but do not reject horizontal English bubbles that happen to contain a narrow single-char "I" line.
+  const vertCount = matched.filter((l) => l.h > l.w * 1.65).length;
+  const hasWideHoriz = matched.some((l) => l.w > l.h * 1.45);
+  if (sourceLang !== "en" && vertCount > 0 && !hasWideHoriz && vertCount >= Math.ceil(matched.length * 0.6)) {
+    return { words: null, skippedClaimed: false };
+  }
+
+  const isLightOnDark = cluster.mode === "light-on-dark";
+  let targetLines = matched.length ? mergeHorizontalFragmentsInCluster(matched) : [];
+
+  // Recover short/single-character rows (such as a standalone "I" at the top of a bubble)
+  // that page-scale DBNet detection can skip, using foreground blobs already inside the cluster.
+  if (targetLines.length && Array.isArray(cluster.blobs) && cluster.blobs.length) {
+    const uncovered = cluster.blobs.filter((blob) => {
+      if (blob.h < 5 || blob.w < 2) return false;
+      const by1 = blob.y;
+      const by2 = blob.y + blob.h;
+      return !targetLines.some((line) => {
+        const iy = Math.max(0, Math.min(by2, line.y + line.h) - Math.max(by1, line.y));
+        return iy / Math.max(1, blob.h) >= 0.35;
+      });
+    });
+    if (uncovered.length) {
+      const extraBoxes = mergeHorizontalFragmentsInCluster(
+        uncovered.map((b) => ({ x: b.x, y: b.y, w: b.w, h: b.h, score: 0.75 })),
+      ).map((box) => {
+        const padX = Math.max(4, Math.round(box.h * 0.25));
+        const padY = Math.max(3, Math.round(box.h * 0.18));
+        const x1 = Math.max(0, box.x - padX);
+        const y1 = Math.max(0, box.y - padY);
+        const x2 = Math.min(sourceCanvas.width, box.x + box.w + padX);
+        const y2 = Math.min(sourceCanvas.height, box.y + box.h + padY);
+        return { x: x1, y: y1, w: Math.max(4, x2 - x1), h: Math.max(4, y2 - y1), score: box.score };
+      });
+      if (extraBoxes.length) {
+        targetLines = mergeHorizontalFragmentsInCluster([...targetLines, ...extraBoxes]);
+      }
+    }
+  }
+
+  // Single short enclosed bubble missed by page-scale det: run recognition directly on cluster box.
+  if (!targetLines.length && cluster.h <= (cluster.medH || cluster.h) * 2.1 && cluster.w >= 14) {
+    targetLines = [
+      {
+        x: Math.max(0, cluster.x - 3),
+        y: Math.max(0, cluster.y - 3),
+        w: Math.min(sourceCanvas.width - Math.max(0, cluster.x - 3), cluster.w + 6),
+        h: Math.min(sourceCanvas.height - Math.max(0, cluster.y - 3), cluster.h + 6),
+        score: 0.7,
+      },
+    ];
+  }
+  if (!targetLines.length) return { words: null, skippedClaimed: false };
+
+  targetLines.sort((a, b) => a.y - b.y || a.x - b.x);
+  const words = [];
+  const primaryRecKind = sourceLang === "en" ? "en" : "multi";
+
+  for (let li = 0; li < targetLines.length; li += 1) {
+    const lineBox = targetLines[li];
+    let res = await recognizeLineBox(sourceCanvas, lineBox, {
+      invert: isLightOnDark,
+      recKind: primaryRecKind,
+    });
+    // In "auto" mode, if multilingual model detects ASCII English text, refine with dedicated EN model for cleaner spacing.
+    if (
+      primaryRecKind === "multi" &&
+      res.text &&
+      /[A-Za-z]/.test(res.text) &&
+      !/[\u3000-\u9fff\uac00-\ud7af]/.test(res.text)
+    ) {
+      const enRes = await recognizeLineBox(sourceCanvas, lineBox, {
+        invert: isLightOnDark,
+        recKind: "en",
+      }).catch(() => null);
+      if (enRes?.text && enRes.confidence >= Math.max(40, res.confidence - 6)) {
+        res = enRes;
+      }
+    }
+    if (!res.text) continue;
+
+    const tokens = res.text.split(/\s+/).filter(Boolean);
+    const totalChars = Math.max(1, res.text.replace(/\s+/g, "").length);
+    let cursor = 0;
+
+    for (let wi = 0; wi < tokens.length; wi += 1) {
+      const tok = tokens[wi];
+      const relX = lineBox.x - cluster.x + (cursor / totalChars) * lineBox.w;
+      const wWidth = Math.max(4, (tok.length / totalChars) * lineBox.w);
+      words.push({
+        group: "0:0",
+        line: `0:0:${li + 1}`,
+        word: wi + 1,
+        x: Math.max(0, Math.round(relX)),
+        y: Math.max(0, Math.round(lineBox.y - cluster.y)),
+        width: Math.round(wWidth),
+        height: Math.round(lineBox.h),
+        confidence: res.confidence,
+        text: tok,
+      });
+      cursor += tok.length;
+    }
+  }
+
+  if (words.length && claimedLines) {
+    for (const l of matched) claimedLines.add(l);
+  }
+  return { words: words.length ? words : null, skippedClaimed: false };
+}

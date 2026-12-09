@@ -1,0 +1,175 @@
+export const LANG_CODE = {
+  AUTO: "auto",
+  AR_SA: "ar",
+  ZH_CN: "zh-CN",
+  ZH_TW: "zh-TW",
+  EN_US: "en",
+  FR_FR: "fr",
+  DE_DE: "de",
+  ID_ID: "id",
+  IT_IT: "it",
+  JA_JP: "ja",
+  KO_KR: "ko",
+  MS_MY: "ms",
+  PL_PL: "pl",
+  PT_BR: "pt",
+  RU_RU: "ru",
+  ES_ES: "es",
+  TH_TH: "th",
+  TR_TR: "tr",
+  VI_VN: "vi",
+  HI_IN: "hi",
+  BN_BD: "bn",
+  NL_NL: "nl",
+  SV_SE: "sv",
+  UK_UA: "uk",
+  HE_IL: "he",
+  FA_IR: "fa",
+  UR_PK: "ur",
+  FIL_PH: "tl",
+};
+
+export const TARGET_LANGS = [
+  ["en", "English"],
+  ["id", "Bahasa Indonesia"],
+  ["ja", "日本語"],
+  ["ko", "한국어"],
+  ["zh-CN", "中文（简体）"],
+  ["zh-TW", "中文（繁體）"],
+  ["ar", "العربية"],
+  ["fr", "Français"],
+  ["de", "Deutsch"],
+  ["es", "Español"],
+  ["pt", "Português"],
+  ["ru", "Русский"],
+  ["it", "Italiano"],
+  ["th", "ไทย"],
+  ["vi", "Tiếng Việt"],
+  ["ms", "Bahasa Melayu"],
+  ["tr", "Türkçe"],
+  ["pl", "Polski"],
+  ["hi", "हिन्दी"],
+  ["nl", "Nederlands"],
+];
+
+export const SOURCE_LANGS = [
+  ["auto", "Auto detect"],
+  ["ja", "日本語 (Japanese)"],
+  ["ko", "한국어 (Korean)"],
+  ["zh-CN", "中文（简体）"],
+  ["zh-TW", "中文（繁體）"],
+  ["en", "English"],
+];
+
+// Tesseract traineddata models bundled under vendor/tessdata.
+export const OCR_LANG_BY_SOURCE = {
+  auto: "jpn+eng",
+  ja: "jpn",
+  ko: "kor",
+  "zh-CN": "chi_sim",
+  "zh-TW": "chi_tra",
+  en: "eng",
+};
+
+export const PREFERENCE_KEY = {
+  FROM_LANG: "fromLang",
+  TO_LANG: "toLang",
+  FONT_SIZE: "fontSize",
+  FONT_FAMILY: "fontFamily",
+  ALLOW_LIST: "allowList",
+  VISIT_ID: "visitId",
+  SHOULD_SHOW_TOOLTIPS: "shouldShowTooltips",
+  SHOW_DOWNLOAD_BUTTON: "showDownloadButton",
+  SHOW_RETRANSLATE_BUTTON: "showRetranslateButton",
+  SYSTEM_LANGUAGE: "systemLanguage",
+  UI_THEME: "uiTheme",
+  TRANSLATION_CACHE: "translationCache",
+  ENGINE_MODE: "engineMode",
+  BYOK_PROVIDER: "byokProvider",
+  BYOK_API_KEY: "byokApiKey",
+  BYOK_MODEL: "byokModel",
+  BYOK_BASE_URL: "byokBaseUrl",
+};
+
+export const ENGINE_MODES = [
+  ["local", "Local (PaddleOCR + Context)"],
+  ["byok", "BYOK AI (Vision + Translate)"],
+];
+
+export const BYOK_PROVIDERS = [
+  ["gemini", "Gemini (Google AI)", "gemini-3.5-flash-lite", "https://aistudio.google.com/app/apikey"],
+  ["openai", "OpenAI", "gpt-4o-mini", "https://platform.openai.com/api-keys"],
+  ["openrouter", "OpenRouter", "google/gemini-3.5-flash-lite", "https://openrouter.ai/keys"],
+  ["custom", "Custom (OpenAI API)", "gpt-4o-mini", "https://platform.openai.com/docs/api-reference"],
+];
+
+export const DEFAULT_VALUE = {
+  [PREFERENCE_KEY.FROM_LANG]: LANG_CODE.AUTO,
+  [PREFERENCE_KEY.TO_LANG]: LANG_CODE.EN_US,
+  [PREFERENCE_KEY.FONT_SIZE]: "auto",
+  [PREFERENCE_KEY.FONT_FAMILY]: "wild-words",
+  [PREFERENCE_KEY.ALLOW_LIST]: [],
+  [PREFERENCE_KEY.SHOULD_SHOW_TOOLTIPS]: true,
+  [PREFERENCE_KEY.SHOW_DOWNLOAD_BUTTON]: true,
+  [PREFERENCE_KEY.SHOW_RETRANSLATE_BUTTON]: true,
+  [PREFERENCE_KEY.SYSTEM_LANGUAGE]: "auto",
+  [PREFERENCE_KEY.UI_THEME]: "classic",
+  [PREFERENCE_KEY.ENGINE_MODE]: "local",
+  [PREFERENCE_KEY.BYOK_PROVIDER]: "gemini",
+  [PREFERENCE_KEY.BYOK_API_KEY]: "",
+  [PREFERENCE_KEY.BYOK_MODEL]: "gemini-3.5-flash-lite",
+  [PREFERENCE_KEY.BYOK_BASE_URL]: "",
+};
+
+export const FONT_FAMILIES = [
+  ["bangers", "Bangers"],
+  ["wild-words", "CC Wild Words"],
+  ["comic-neue", "Comic Neue"],
+  ["komika-axis", "Komika Axis"],
+  ["noto-sans", "Noto Sans"],
+];
+
+export const SYSTEM_LANGS = [
+  ["auto", "Auto"],
+  ["en", "English"],
+  ["id", "Bahasa Indonesia"],
+];
+
+// Mirrors the upstream processing limits observed in the shipped bundle.
+export const MIN_LENGTH_OF_IMAGE = 275;
+export const MIN_LENGTH_OF_IMAGE_MOBILE = 120;
+export const MIN_OCR_CONFIDENCE = 35;
+export const MAX_IMAGE_WIDTH = 1920;
+export const MAX_IMAGE_HEIGHT = 3840;
+export const TRANSLATION_TIMEOUT_MS = 60000;
+export const MAX_BATCH_CHARS = 900;
+export const MAX_CONTEXT_CHARS = 3200;
+export const CACHE_TTL_MS = 1000 * 60 * 60 * 24 * 7;
+
+export const MESSAGE = {
+  TOGGLE_SITE: "toggle_site",
+  GET_STATE: "get_state",
+  TRANSLATE_IMAGE: "translate_image",
+  FETCH_IMAGE: "fetch_image",
+  CANCEL_ALL: "cancel_all",
+  OFFSCREEN_OCR: "offscreen_ocr",
+  OFFSCREEN_READY: "offscreen_ready",
+  BYOK_VISION: "byok_vision",
+  BYOK_TEST: "byok_test",
+  STATE_CHANGED: "state_changed",
+};
+
+export const STATUS = {
+  IDLE: "idle",
+  LOADING: "loading",
+  DONE: "done",
+  FAILED: "failed",
+};
+
+export const ERROR_CODE = {
+  NON_MANGA_VALID_IMAGE: 3,
+  IMAGE_TOO_SMALL: 10,
+  OCR_FAILED: 30,
+  TRANSLATE_FAILED: 31,
+  IMAGE_LOAD_FAILED: 32,
+};

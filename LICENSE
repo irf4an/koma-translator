@@ -1,0 +1,66 @@
+# PolyForm Noncommercial License 1.0.0
+
+<https://polyformproject.org/licenses/noncommercial/1.0.0>
+
+## Acceptance
+
+In order to get any license under these terms, you must agree
+to them as both strict obligations and conditions to all
+your licenses.
+
+## Copyright License
+
+The licensor grants you a copyright license for the
+software to do everything you might do with the software
+that would otherwise infringe the licensor's copyright
+in it for any permitted purpose. However, you may
+only distribute the software according to [Distribution
+Changes](#distribution-changes) and make changes or new works
+based on the software according to [Changes and New Works
+Licenses](#changes-and-new-works-licenses).
+
+## Distribution Changes
+
+You must distribute the software with a copy of these terms,
+and you must not remove or alter any copyright, patent,
+trademark, or attribution notices in the software.
+
+## Changes and New Works Licenses
+
+You may make changes and new works based on the software,
+and distribute them under terms that allow those who receive
+them to do everything you can do under these terms, or
+terms that are no less restrictive regarding noncommercial use.
+
+## Permitted Purpose
+
+A permitted purpose is any purpose other than a commercial
+purpose. A commercial purpose is any purpose that involves
+monetizing, selling, licensing for a fee, charging credits or
+subscriptions, displaying advertisements, or using the
+software as part of a commercial product or service.
+
+## Personal Use
+
+You may use the software for any personal, noncommercial,
+educational, or research purpose.
+
+## Patent License
+
+The licensor grants you a patent license for the software
+that covers patent claims the licensor can license, or
+becomes able to license, that you would infringe by using
+the software.
+
+## No Liability
+
+As far as the law allows, the software comes as is, without
+any warranty or condition, and the licensor will not be
+liable to you for any damages arising out of these terms or
+the use or nature of the software, under any kind of legal
+claim.
+
+## Definitions
+
+- **Licensor**: The copyright holder(s) of this repository.
+- **Software**: The original source code and assets authored in this repository (excluding third-party models, runtimes, and fonts listed in `THIRD_PARTY_NOTICES.md`, which remain under their respective licenses).
