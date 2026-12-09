@@ -84,7 +84,10 @@ async function ensureDetReady() {
   detInitPromise = (async () => {
     const ort = ensureOrtConfig();
     const detBuf = await fetchModelBuffer(MODEL_ASSETS.det, false);
-    detSess = await ort.InferenceSession.create(detBuf, { executionProviders: ["wasm"] });
+    detSess = await ort.InferenceSession.create(detBuf, {
+      executionProviders: ["wasm"],
+      graphOptimizationLevel: "all",
+    });
     return detSess;
   })().catch((err) => {
     detInitPromise = null;
@@ -104,7 +107,10 @@ async function ensureRecReady(kind = "multi") {
       fetchModelBuffer(recAsset, false),
       fetchModelBuffer(dictAsset, true),
     ]);
-    const recSess = await ort.InferenceSession.create(recBuf, { executionProviders: ["wasm"] });
+    const recSess = await ort.InferenceSession.create(recBuf, {
+      executionProviders: ["wasm"],
+      graphOptimizationLevel: "all",
+    });
     const metaShape = recSess.inputMetadata?.[0]?.shape;
     const metaH = Number(metaShape?.[2]);
     const recH = Number.isFinite(metaH) && (metaH === 32 || metaH === 48) ? metaH : 48;
@@ -370,7 +376,7 @@ export async function recognizeClusterWithPaddle(
   sourceCanvas,
   pageLines,
   cluster,
-  { sourceLang = "auto", claimedLines = null } = {},
+  { sourceLang = "auto", claimedLines = null, pageState = null } = {},
 ) {
   const cx1 = cluster.x - 2;
   const cy1 = cluster.y - 2;
@@ -449,27 +455,33 @@ export async function recognizeClusterWithPaddle(
 
   targetLines.sort((a, b) => a.y - b.y || a.x - b.x);
   const words = [];
-  const primaryRecKind = sourceLang === "en" ? "en" : "multi";
 
   for (let li = 0; li < targetLines.length; li += 1) {
     const lineBox = targetLines[li];
+    const primaryRecKind =
+      sourceLang === "en" || pageState?.lockedRecKind === "en" ? "en" : "multi";
     let res = await recognizeLineBox(sourceCanvas, lineBox, {
       invert: isLightOnDark,
       recKind: primaryRecKind,
     });
-    // In "auto" mode, if multilingual model detects ASCII English text, refine with dedicated EN model for cleaner spacing.
-    if (
-      primaryRecKind === "multi" &&
-      res.text &&
-      /[A-Za-z]/.test(res.text) &&
-      !/[\u3000-\u9fff\uac00-\ud7af]/.test(res.text)
-    ) {
-      const enRes = await recognizeLineBox(sourceCanvas, lineBox, {
-        invert: isLightOnDark,
-        recKind: "en",
-      }).catch(() => null);
-      if (enRes?.text && enRes.confidence >= Math.max(40, res.confidence - 6)) {
-        res = enRes;
+    // In "auto" mode, refine ASCII Latin lines with the faster/cleaner EN model and lock the page
+    // to EN once 2+ clean Latin lines are seen with zero CJK/Hangul, avoiding redundant rec_multi calls.
+    if (primaryRecKind === "multi" && res.text) {
+      const hasCjk = /[\u3000-\u9fff\uac00-\ud7af]/.test(res.text);
+      if (!hasCjk && /[A-Za-z]/.test(res.text)) {
+        const enRes = await recognizeLineBox(sourceCanvas, lineBox, {
+          invert: isLightOnDark,
+          recKind: "en",
+        }).catch(() => null);
+        if (enRes?.text && enRes.confidence >= Math.max(40, res.confidence - 6)) {
+          res = enRes;
+        }
+        if (pageState) {
+          pageState.latinHits = (pageState.latinHits || 0) + 1;
+          if (pageState.latinHits >= 2) {
+            pageState.lockedRecKind = "en";
+          }
+        }
       }
     }
     if (!res.text) continue;

@@ -2,7 +2,7 @@
 // speech bubbles plus light-on-dark inverted banners and outlined titles, extracts text accurately,
 // and generates a transparent inpaint overlay.
 import { MAX_IMAGE_HEIGHT, MAX_IMAGE_WIDTH, MESSAGE, MIN_OCR_CONFIDENCE, OCR_LANG_BY_SOURCE } from "../shared/consts.js";
-import { detectPageLines, recognizeClusterWithPaddle } from "./paddle-ocr.js";
+import { detectPageLines, ensurePaddleReady, recognizeClusterWithPaddle } from "./paddle-ocr.js";
 
 let workerPromise = null;
 let workerLang = null;
@@ -2604,6 +2604,7 @@ export async function ocrImage({ dataUrl, sourceLang }) {
 
   if (allClusters.length > 0) {
     const claimedLines = new Set();
+    const pageState = { lockedRecKind: null, latinHits: 0 };
     for (const cluster of allClusters) {
       let crop = { pad: 0, scale: 1 };
       let rawWords = [];
@@ -2614,6 +2615,7 @@ export async function ocrImage({ dataUrl, sourceLang }) {
           const pRes = await recognizeClusterWithPaddle(canvas, paddleLines, cluster, {
             sourceLang,
             claimedLines,
+            pageState,
           });
           if (pRes?.skippedClaimed) skipCluster = true;
           else if (pRes?.words?.length) rawWords = pRes.words;
@@ -2854,3 +2856,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
   return false;
 });
+
+// Pre-warm detection and English recognition ONNX sessions in the background
+// so the user's first page translation skips cold model initialization.
+setTimeout(() => {
+  ensurePaddleReady("en").catch(() => {});
+}, 50);
