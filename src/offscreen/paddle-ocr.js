@@ -372,6 +372,155 @@ function mergeHorizontalFragmentsInCluster(lines) {
   return merged;
 }
 
+function splitTallLineBoxesWithBlobs(lines, cluster, canvasW, canvasH, sourceLang) {
+  if (!lines.length || !Array.isArray(cluster.blobs) || cluster.blobs.length < 2) return lines;
+  const refH = Math.max(6, cluster.capH || cluster.medH || 12);
+  const out = [];
+
+  for (const box of lines) {
+    if (box.h < refH * 1.75 || box.w < refH * 1.6) {
+      out.push(box);
+      continue;
+    }
+
+    const bx1 = box.x - 2;
+    const by1 = box.y - 2;
+    const bx2 = box.x + box.w + 2;
+    const by2 = box.y + box.h + 2;
+
+    const insideBlobs = cluster.blobs.filter((b) => {
+      const cx = b.x + b.w * 0.5;
+      const cy = b.y + b.h * 0.5;
+      return cx >= bx1 && cx <= bx2 && cy >= by1 && cy <= by2;
+    });
+
+    const minLetterH = Math.max(4, refH * 0.45);
+    const letterBlobs = insideBlobs
+      .filter((b) => b.h >= minLetterH && b.w >= 2)
+      .sort((a, b) => a.y + a.h * 0.5 - (b.y + b.h * 0.5) || a.x - b.x);
+    const punctBlobs = insideBlobs.filter((b) => b.h < minLetterH && b.h >= 2 && b.w >= 2);
+
+    if (letterBlobs.length < 2) {
+      out.push(box);
+      continue;
+    }
+
+    const rows = [];
+    for (const b of letterBlobs) {
+      const bCy = b.y + b.h * 0.5;
+      const last = rows[rows.length - 1];
+      if (last) {
+        const ovY = Math.min(last.y2, b.y + b.h) - Math.max(last.y1, b.y);
+        const minH = Math.max(1, Math.min(last.y2 - last.y1, b.h));
+        if (ovY >= minH * 0.35 || Math.abs(bCy - last.midY) <= refH * 0.55) {
+          last.x1 = Math.min(last.x1, b.x);
+          last.y1 = Math.min(last.y1, b.y);
+          last.x2 = Math.max(last.x2, b.x + b.w);
+          last.y2 = Math.max(last.y2, b.y + b.h);
+          last.cySum += bCy;
+          last.count += 1;
+          last.midY = last.cySum / last.count;
+          continue;
+        }
+      }
+      rows.push({
+        x1: b.x,
+        y1: b.y,
+        x2: b.x + b.w,
+        y2: b.y + b.h,
+        cySum: bCy,
+        count: 1,
+        midY: bCy,
+      });
+    }
+
+    if (rows.length < 2) {
+      out.push(box);
+      continue;
+    }
+
+    // Avoid splitting vertical CJK columns into single-character horizontal slices.
+    if (sourceLang !== "en") {
+      const wideRows = rows.filter((r) => r.x2 - r.x1 >= refH * 1.45).length;
+      if (wideRows < Math.ceil(rows.length * 0.5)) {
+        out.push(box);
+        continue;
+      }
+    }
+
+    // Attach small punctuation blobs (., ,, ?, !, ', -) to the nearest row.
+    for (const p of punctBlobs) {
+      const pCy = p.y + p.h * 0.5;
+      let bestRow = null;
+      let bestDist = Infinity;
+      for (const r of rows) {
+        const dist = pCy < r.y1 ? r.y1 - pCy : pCy > r.y2 ? pCy - r.y2 : 0;
+        if (dist < bestDist && dist <= refH * 0.65) {
+          bestDist = dist;
+          bestRow = r;
+        }
+      }
+      if (bestRow) {
+        bestRow.x1 = Math.min(bestRow.x1, p.x);
+        bestRow.y1 = Math.min(bestRow.y1, p.y);
+        bestRow.x2 = Math.max(bestRow.x2, p.x + p.w);
+        bestRow.y2 = Math.max(bestRow.y2, p.y + p.h);
+      }
+    }
+
+    const padX = Math.max(4, Math.round(refH * 0.3));
+    const defaultPadY = Math.max(2, Math.round(refH * 0.24));
+    for (let i = 0; i < rows.length; i += 1) {
+      const r = rows[i];
+      const gapAbove = i > 0 ? Math.max(0, r.y1 - rows[i - 1].y2) : defaultPadY * 3;
+      const gapBelow = i + 1 < rows.length ? Math.max(0, rows[i + 1].y1 - r.y2) : defaultPadY * 3;
+      const padTop = i > 0 ? Math.min(defaultPadY, Math.max(1, Math.floor(gapAbove * 0.45))) : defaultPadY;
+      const padBot = i + 1 < rows.length ? Math.min(defaultPadY, Math.max(1, Math.floor(gapBelow * 0.45))) : defaultPadY;
+      const rx1 = Math.max(0, r.x1 - padX);
+      const ry1 = Math.max(0, r.y1 - padTop);
+      const rx2 = Math.min(canvasW, r.x2 + padX);
+      const ry2 = Math.min(canvasH, r.y2 + padBot);
+      if (rx2 > rx1 + 2 && ry2 > ry1 + 2) {
+        out.push({
+          x: rx1,
+          y: ry1,
+          w: rx2 - rx1,
+          h: ry2 - ry1,
+          score: box.score,
+        });
+      }
+    }
+  }
+
+  return out;
+}
+
+function trimVerticalLineOverlaps(lines) {
+  if (lines.length <= 1) return lines;
+  const trimmed = lines.map((l) => ({ ...l }));
+  trimmed.sort((a, b) => a.y - b.y || a.x - b.x);
+  for (let i = 0; i < trimmed.length - 1; i += 1) {
+    const a = trimmed[i];
+    const b = trimmed[i + 1];
+    const overlapX = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+    if (overlapX <= 0) continue;
+    const overlapY = a.y + a.h - b.y;
+    const minH = Math.min(a.h, b.h);
+    if (overlapY > 0 && overlapY < minH * 0.45) {
+      const mid = Math.round((a.y + a.h + b.y) * 0.5);
+      const newAH = mid - a.y;
+      const newBY2 = b.y + b.h;
+      const newBH = newBY2 - mid;
+      if (newAH >= 6 && newBH >= 6) {
+        a.h = newAH;
+        b.y = mid;
+        b.h = newBH;
+      }
+    }
+  }
+  return trimmed;
+}
+
 export async function recognizeClusterWithPaddle(
   sourceCanvas,
   pageLines,
@@ -382,6 +531,7 @@ export async function recognizeClusterWithPaddle(
   const cy1 = cluster.y - 2;
   const cx2 = cluster.x + cluster.w + 2;
   const cy2 = cluster.y + cluster.h + 2;
+  const clusterArea = Math.max(1, (cx2 - cx1) * (cy2 - cy1));
 
   const insideCluster = pageLines.filter((l) => {
     const lx = l.x + l.w * 0.5;
@@ -389,8 +539,9 @@ export async function recognizeClusterWithPaddle(
     if (lx < cx1 || lx > cx2 || ly < cy1 || ly > cy2) return false;
     const ix = Math.max(0, Math.min(cx2, l.x + l.w) - Math.max(cx1, l.x));
     const iy = Math.max(0, Math.min(cy2, l.y + l.h) - Math.max(cy1, l.y));
+    const interArea = ix * iy;
     const lineArea = Math.max(1, l.w * l.h);
-    return (ix * iy) / lineArea >= 0.45;
+    return Math.max(interArea / lineArea, interArea / clusterArea) >= 0.45;
   });
 
   const matched = claimedLines ? insideCluster.filter((l) => !claimedLines.has(l)) : insideCluster;
@@ -407,7 +558,10 @@ export async function recognizeClusterWithPaddle(
   }
 
   const isLightOnDark = cluster.mode === "light-on-dark";
-  let targetLines = matched.length ? mergeHorizontalFragmentsInCluster(matched) : [];
+  const splitMatched = matched.length
+    ? splitTallLineBoxesWithBlobs(matched, cluster, sourceCanvas.width, sourceCanvas.height, sourceLang)
+    : [];
+  let targetLines = splitMatched.length ? mergeHorizontalFragmentsInCluster(splitMatched) : [];
 
   // Recover short/single-character rows (such as a standalone "I" at the top of a bubble)
   // that page-scale DBNet detection can skip, using foreground blobs already inside the cluster.
@@ -437,6 +591,17 @@ export async function recognizeClusterWithPaddle(
         targetLines = mergeHorizontalFragmentsInCluster([...targetLines, ...extraBoxes]);
       }
     }
+  }
+
+  if (targetLines.length) {
+    targetLines = splitTallLineBoxesWithBlobs(
+      targetLines,
+      cluster,
+      sourceCanvas.width,
+      sourceCanvas.height,
+      sourceLang,
+    );
+    targetLines = trimVerticalLineOverlaps(targetLines);
   }
 
   // Single short enclosed bubble missed by page-scale det: run recognition directly on cluster box.
