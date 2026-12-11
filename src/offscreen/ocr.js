@@ -328,6 +328,55 @@ function detectByPolarity(data, lums, width, height, mode) {
       return false;
     };
 
+    // Detect a figure-8 pinched neck between two connected speech bubbles sharing the same bgId
+    // so adjacent bubbles (both stacked "8" and side-by-side) stay separated into distinct blocks.
+    const measureBgSpan = (cx, cy, vertical) => {
+      const bid = bgId[cy * width + cx];
+      if (!bid) return 0;
+      const limit = Math.min(260, vertical ? height : width);
+      let span = 1;
+      for (let d = 1; d < limit; d++) {
+        const nx = vertical ? cx : cx - d;
+        const ny = vertical ? cy - d : cy;
+        if (nx < 0 || ny < 0 || bgId[ny * width + nx] !== bid) break;
+        span += 1;
+      }
+      for (let d = 1; d < limit; d++) {
+        const nx = vertical ? cx : cx + d;
+        const ny = vertical ? cy + d : cy;
+        if (nx >= width || ny >= height || bgId[ny * width + nx] !== bid) break;
+        span += 1;
+      }
+      return span;
+    };
+
+    const hasPinchedNeck = (a, b, gapX, gapY, ref) => {
+      if (!isCompactEnclosed) return false;
+      const acx = Math.round(a.x + a.w * 0.5);
+      const acy = Math.round(a.y + a.h * 0.5);
+      const bcx = Math.round(b.x + b.w * 0.5);
+      const bcy = Math.round(b.y + b.h * 0.5);
+      if (gapY >= ref * 0.55) {
+        const mx = Math.round((acx + bcx) * 0.5);
+        const my = Math.round((Math.min(a.y + a.h, b.y + b.h) + Math.max(a.y, b.y)) * 0.5);
+        const neckW = measureBgSpan(mx, my, false);
+        const wA = measureBgSpan(acx, acy, false);
+        const wB = measureBgSpan(bcx, bcy, false);
+        const minLobe = Math.min(wA, wB);
+        if (minLobe >= 48 && neckW > 0 && neckW < minLobe * 0.65) return true;
+      }
+      if (gapX >= ref * 0.45) {
+        const mx = Math.round((Math.min(a.x + a.w, b.x + b.w) + Math.max(a.x, b.x)) * 0.5);
+        const my = Math.round((acy + bcy) * 0.5);
+        const neckH = measureBgSpan(mx, my, true);
+        const hA = measureBgSpan(acx, acy, true);
+        const hB = measureBgSpan(bcx, bcy, true);
+        const minLobe = Math.min(hA, hB);
+        if (minLobe >= 48 && neckH > 0 && neckH < minLobe * 0.65) return true;
+      }
+      return false;
+    };
+
     for (let i = 0; i < blobs.length; i++) {
       const a = blobs[i];
       for (let j = i + 1; j < blobs.length; j++) {
@@ -351,12 +400,13 @@ function detectByPolarity(data, lums, width, height, mode) {
         const maxXFactor = isMargin ? 0.8 : mode === "light-on-dark" ? 0.9 : 1.05;
         const maxYFactor = isMargin ? 1.0 : mode === "light-on-dark" ? 0.95 : 1.35;
         // Require horizontal or vertical alignment (no diagonal corner-to-corner bridges)
-        // so stepped double narration boxes stay cleanly separated into individual boxes.
+        // so stepped double narration boxes and figure-8 bubbles stay cleanly separated.
         if (
           gapX <= ref * maxXFactor &&
           gapY <= ref * maxYFactor &&
           (gapX <= 3 || gapY <= 2) &&
-          !hasWallBetween(a, b)
+          !hasWallBetween(a, b) &&
+          !hasPinchedNeck(a, b, gapX, gapY, ref)
         ) {
           unite(i, j);
         }
@@ -1511,13 +1561,12 @@ function classifyDarkOnLight(lums, whiteBgId, bgArea, width, height, cluster) {
 
   if (sameBgTotal >= 30 && sameBgGray / sameBgTotal >= 0.22) return "halo";
   if (cluster.isMargin && innerTotal >= 30 && innerNonWhite / innerTotal >= 0.16) return "halo";
-  if (
-    !cluster.isMargin &&
-    bgArea?.[bid] < cluster.w * cluster.h * 2.2 &&
-    innerTotal >= 30 &&
-    innerMidGray / innerTotal >= 0.18
-  ) {
-    return "halo";
+  // Floating text over pure black hair (lum < 60), foliage, or shaded screentone has high innerNonWhite
+  // (unlike enclosed white speech bubbles whose tight text bbox is almost purely white).
+  if (!cluster.isMargin && innerTotal >= 30) {
+    const nonWhiteRatio = innerNonWhite / innerTotal;
+    if (bgArea?.[bid] < cluster.w * cluster.h * 2.4 && nonWhiteRatio >= 0.18) return "halo";
+    if (nonWhiteRatio >= 0.26) return "halo";
   }
   return "normal";
 }
@@ -1591,13 +1640,13 @@ function buildInpaintDataUrl(data, lums, width, height, whiteBgId, whiteBgArea, 
         }
       }
     } else if (style === "halo" || style === "sfx") {
-      // Erase dark glyphs + their attached white halo only (hugging the halo contour),
+      // Erase dark glyphs + their attached white halo (including anti-aliased fringe),
       // then seamlessly fill from surrounding artwork/tone via 8-way inverse-distance interpolation.
-      const haloPad = Math.min(7, Math.max(4, Math.round(cluster.medH * 0.35)));
-      const x0 = Math.max(0, cluster.x - haloPad - 2);
-      const y0 = Math.max(0, cluster.y - haloPad - 2);
-      const x1 = Math.min(width - 1, cluster.x + cluster.w + haloPad + 2);
-      const y1 = Math.min(height - 1, cluster.y + cluster.h + haloPad + 2);
+      const haloPad = Math.min(10, Math.max(5, Math.round(cluster.medH * 0.45)));
+      const x0 = Math.max(0, cluster.x - haloPad - 3);
+      const y0 = Math.max(0, cluster.y - haloPad - 3);
+      const x1 = Math.min(width - 1, cluster.x + cluster.w + haloPad + 3);
+      const y1 = Math.min(height - 1, cluster.y + cluster.h + haloPad + 3);
       const lw = x1 - x0 + 1;
       const lh = y1 - y0 + 1;
       const dist = new Int16Array(lw * lh).fill(-1);
@@ -1633,7 +1682,7 @@ function buildInpaintDataUrl(data, lums, width, height, whiteBgId, whiteBgArea, 
         head += 1;
         const cd = dist[(cy - y0) * lw + (cx - x0)];
         if (cd >= haloPad) continue;
-        const minHaloLum = cd >= haloPad - 1 ? 226 : 234;
+        const minHaloLum = cd >= haloPad - 2 ? 195 : 220;
         const neighbors = [
           [cx - 1, cy],
           [cx + 1, cy],
@@ -1653,7 +1702,8 @@ function buildInpaintDataUrl(data, lums, width, height, whiteBgId, whiteBgArea, 
         }
       }
 
-      // Close isolated 1px bright counters inside letters (e.g. O, A, R) so no white specks remain.
+      // Close isolated bright counters inside letters and absorb 1px anti-aliased white halo fringe
+      // so the 8-way interpolator samples the true background artwork (e.g. black hair) rather than white rings.
       const closed = eraseMask.slice();
       for (let ly = 1; ly < lh - 1; ly++) {
         for (let lx = 1; lx < lw - 1; lx++) {
@@ -1661,7 +1711,8 @@ function buildInpaintDataUrl(data, lums, width, height, whiteBgId, whiteBgArea, 
           if (eraseMask[li]) continue;
           const count =
             eraseMask[li - 1] + eraseMask[li + 1] + eraseMask[li - lw] + eraseMask[li + lw];
-          if (count >= 3 && lums[(y0 + ly) * width + (x0 + lx)] >= 160) closed[li] = 1;
+          const lum = lums[(y0 + ly) * width + (x0 + lx)];
+          if ((count >= 3 && lum >= 145) || (count >= 1 && lum >= 175)) closed[li] = 1;
         }
       }
 
@@ -2381,6 +2432,9 @@ function isPlausibleText(text, confidence, isMargin = false, style = "normal", r
   const letters = compact.match(LETTER_OR_CJK) || [];
   if (!letters.length) return false;
   if (rawNoiseRatio >= 0.62) return false;
+  // Reject low-confidence artwork/SFX hallucinations (e.g. "www", "hokpack", "Lokoth", "Sp LSH LS").
+  if (confidence < 72 && (isMargin || style === "halo" || letters.length <= 14)) return false;
+  if (/^([a-zA-Z])\1{2,}$/.test(compact) && confidence < 82) return false;
   // Enclosed speech bubbles with an adjacent manga icon (e.g. anger vein next to "It's cold!!")
   // may have 1-2 noisy symbol tokens; allow when solid words remain with good confidence.
   if (rawNoiseRatio >= 0.42 && letters.length < 18) {
@@ -2560,6 +2614,97 @@ function groupFallbackBubbles(words) {
   return bubbles.sort((a, b) => a.y - b.y || a.x - b.x);
 }
 
+// Merge adjacent white-halo dark-on-light clusters (e.g. narration words on dark night skies whose
+// individual white halos do not touch) into one unified paragraph cluster before OCR and inpainting.
+function mergeAdjacentHaloClusters(clusters, lums, bgId, bgArea, width, height) {
+  if (!clusters || clusters.length <= 1) return clusters;
+  const isHalo = clusters.map((c) => classifyDarkOnLight(lums, bgId, bgArea, width, height, c) === "halo");
+  const haloIdx = [];
+  for (let i = 0; i < clusters.length; i += 1) {
+    if (isHalo[i] && clusters[i].w <= 280 && clusters[i].h <= 220) haloIdx.push(i);
+  }
+  if (haloIdx.length <= 1) return clusters;
+
+  const parent = clusters.map((_, i) => i);
+  const find = (x) => {
+    while (parent[x] !== x) {
+      parent[x] = parent[parent[x]];
+      x = parent[x];
+    }
+    return x;
+  };
+  const unite = (a, b) => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent[rb] = ra;
+  };
+
+  for (let ii = 0; ii < haloIdx.length; ii += 1) {
+    const i = haloIdx[ii];
+    const a = clusters[i];
+    const ax2 = a.x + a.w;
+    const ay2 = a.y + a.h;
+    for (let jj = ii + 1; jj < haloIdx.length; jj += 1) {
+      const j = haloIdx[jj];
+      const b = clusters[j];
+      const minMed = Math.max(4, Math.min(a.medH || 12, b.medH || 12));
+      const maxMed = Math.max(a.medH || 12, b.medH || 12);
+      if (maxMed / minMed > 1.55) continue;
+
+      const bx2 = b.x + b.w;
+      const by2 = b.y + b.h;
+      const gapX = Math.max(0, Math.max(a.x - bx2, b.x - ax2));
+      const gapY = Math.max(0, Math.max(a.y - by2, b.y - ay2));
+      const ovY = Math.min(ay2, by2) - Math.max(a.y, b.y);
+      const ovX = Math.min(ax2, bx2) - Math.max(a.x, b.x);
+      const minH = Math.max(1, Math.min(a.h, b.h));
+
+      const sameRow = ovY >= minH * 0.3 && gapX <= maxMed * 1.9;
+      const stackedRow = gapY <= maxMed * 1.25 && (ovX >= -maxMed * 0.6);
+      if (sameRow || stackedRow) {
+        unite(i, j);
+      }
+    }
+  }
+
+  const groups = new Map();
+  for (let i = 0; i < clusters.length; i += 1) {
+    const r = find(i);
+    if (!groups.has(r)) groups.set(r, []);
+    groups.get(r).push(clusters[i]);
+  }
+
+  const merged = [];
+  for (const grp of groups.values()) {
+    if (grp.length === 1) {
+      merged.push(grp[0]);
+      continue;
+    }
+    const blobs = grp.flatMap((c) => c.blobs || []);
+    const x1 = Math.min(...grp.map((c) => c.x));
+    const y1 = Math.min(...grp.map((c) => c.y));
+    const x2 = Math.max(...grp.map((c) => c.x + c.w));
+    const y2 = Math.max(...grp.map((c) => c.y + c.h));
+    const hs = blobs.map((b) => b.h).filter((h) => h >= 4).sort((a, b) => a - b);
+    const medH = hs.length ? hs[hs.length >> 1] : grp[0].medH;
+    const capCandidates = hs.filter((h) => h >= Math.max(5, medH * 0.72));
+    const capH = capCandidates.length
+      ? capCandidates[Math.min(capCandidates.length - 1, Math.floor(capCandidates.length * 0.85))]
+      : medH;
+    merged.push({
+      ...grp[0],
+      x: x1,
+      y: y1,
+      w: x2 - x1,
+      h: y2 - y1,
+      medH,
+      capH,
+      blobs,
+    });
+  }
+  return merged;
+}
+
 export async function ocrImage({ dataUrl, sourceLang }) {
   const langs = OCR_LANG_BY_SOURCE[sourceLang] || "eng";
   let worker = null;
@@ -2586,6 +2731,14 @@ export async function ocrImage({ dataUrl, sourceLang }) {
   }
 
   const darkPass = detectByPolarity(data, lums, width, height, "dark-on-light");
+  darkPass.clusters = mergeAdjacentHaloClusters(
+    darkPass.clusters,
+    lums,
+    darkPass.bgId,
+    darkPass.bgArea,
+    width,
+    height,
+  );
   const lightPass = detectByPolarity(data, lums, width, height, "light-on-dark");
   const allClusters = [...darkPass.clusters, ...lightPass.clusters];
 
@@ -2606,10 +2759,25 @@ export async function ocrImage({ dataUrl, sourceLang }) {
     const claimedLines = new Set();
     const pageState = { lockedRecKind: null, latinHits: 0 };
     for (const cluster of allClusters) {
+      // Skip light-on-dark clusters that heavily overlap an already-accepted dark-on-light bubble
+      // (e.g. white halo outlines around black text on dark night skies).
+      if (cluster.mode === "light-on-dark" && bubbles.length) {
+        const cArea = Math.max(1, cluster.w * cluster.h);
+        const cx2 = cluster.x + cluster.w;
+        const cy2 = cluster.y + cluster.h;
+        const overlapsDark = bubbles.some((b) => {
+          const ix = Math.max(0, Math.min(cx2, b.x + b.width) - Math.max(cluster.x, b.x));
+          const iy = Math.max(0, Math.min(cy2, b.y + b.height) - Math.max(cluster.y, b.y));
+          return (ix * iy) / cArea >= 0.35;
+        });
+        if (overlapsDark) continue;
+      }
+
       let crop = { pad: 0, scale: 1 };
       let rawWords = [];
 
       let skipCluster = false;
+      let allowTesseractFallback = !paddleLines;
       if (paddleLines) {
         try {
           const pRes = await recognizeClusterWithPaddle(canvas, paddleLines, cluster, {
@@ -2619,11 +2787,14 @@ export async function ocrImage({ dataUrl, sourceLang }) {
           });
           if (pRes?.skippedClaimed) skipCluster = true;
           else if (pRes?.words?.length) rawWords = pRes.words;
-        } catch {}
+          else if (pRes?.allowTesseractFallback) allowTesseractFallback = true;
+        } catch {
+          allowTesseractFallback = true;
+        }
       }
       if (skipCluster) continue;
 
-      if (!rawWords.length) {
+      if (!rawWords.length && allowTesseractFallback) {
         const tess = await ensureTesseractWorker("6");
         crop = cropCluster(data, lums, width, height, cluster);
         let result = await tess.recognize(crop.dataUrl, {}, { tsv: true });
@@ -2832,14 +3003,11 @@ export async function ocrImage({ dataUrl, sourceLang }) {
     };
   }
 
-  // Fallback for pages with neither enclosed white bubbles nor light-on-dark regions.
-  const fbWorker = await ensureTesseractWorker("11");
-  const fallbackUrl = scale < 1 ? canvas.toDataURL("image/png") : dataUrl;
-  const fallback = await fbWorker.recognize(fallbackUrl, {}, { tsv: true });
-  const fallbackBubbles = groupFallbackBubbles(boxesFromTsv(fallback?.data?.tsv || ""));
+  // Silent/textless artwork spreads (e.g. full-bleed scenery) produce 0 clusters in both polarities:
+  // never run Tesseract PSM 11 over pure artwork, which hallucinates katakana/dash noise on hatching.
   return {
-    bubbles: fallbackBubbles,
-    rawText: fallback?.data?.text || "",
+    bubbles: [],
+    rawText: "",
     inpaintDataUrl: null,
     sourceWidth: width,
     sourceHeight: height,

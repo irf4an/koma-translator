@@ -37,10 +37,10 @@ import {
 import { translateTexts, isRtl } from "./translate.js";
 
 const OWNER_ID = `mt-${Math.random().toString(36).slice(2, 10)}`;
-const CACHE_PREFIX = "mt-cache-v20:";
+const CACHE_PREFIX = "mt-cache-v22:";
 const ANY_CACHE_PREFIX = /^mt-cache-v\d+:/;
 const MAX_CACHE_ENTRIES = 30;
-const LOOKAHEAD_PAGES = 3;
+const LOOKAHEAD_PAGES = 1;
 
 const state = {
   active: false,
@@ -355,7 +355,7 @@ function ensureActionOnlyOverlay(target, { failed = false } = {}) {
   });
 }
 
-async function handleTarget(target, { force = false } = {}) {
+async function handleTarget(target, { force = false, background = false } = {}) {
   const { settings } = state;
   const from = settings[PREFERENCE_KEY.FROM_LANG];
   const to = settings[PREFERENCE_KEY.TO_LANG];
@@ -407,7 +407,9 @@ async function handleTarget(target, { force = false } = {}) {
     }
 
     state.pendingCount += 1;
-    setStatus(STATUS.LOADING);
+    if (!background || liveTranslatedCount() === 0) {
+      setStatus(STATUS.LOADING);
+    }
 
     try {
       let translated;
@@ -635,9 +637,9 @@ function pickNextWindowTarget() {
       hasUnready = true;
       continue;
     }
-    return { target: candidate, hasUnready, total: all.length };
+    return { target: candidate, isAnchor: idx === anchor, hasUnready, total: all.length };
   }
-  return { target: null, hasUnready, total: all.length };
+  return { target: null, isAnchor: false, hasUnready, total: all.length };
 }
 
 function scheduleRetryIfUnready() {
@@ -668,7 +670,7 @@ async function pumpWindow() {
     while (state.active && !state.abort.signal.aborted) {
       if (handleRouteChangeIfNeeded()) continue;
       pruneDetachedOverlays();
-      const { target, hasUnready, total } = pickNextWindowTarget();
+      const { target, isAnchor, hasUnready, total } = pickNextWindowTarget();
       if (!target) {
         if (hasUnready) scheduleRetryIfUnready();
         const translatedCount = liveTranslatedCount();
@@ -681,7 +683,7 @@ async function pumpWindow() {
       }
 
       try {
-        await handleTarget(target);
+        await handleTarget(target, { background: !isAnchor });
       } catch (error) {
         if (error?.name === "AbortError") break;
         hadFailure = true;

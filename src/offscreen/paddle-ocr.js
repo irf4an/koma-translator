@@ -439,6 +439,24 @@ function splitTallLineBoxesWithBlobs(lines, cluster, canvasW, canvasH, sourceLan
       continue;
     }
 
+    // Require genuine vertical stacking (horizontal overlap between adjacent rows) so a single
+    // diagonally slanted word (e.g. "completely" / "forgot.") is never sliced into pieces.
+    let hasStackedOverlap = false;
+    for (let i = 0; i < rows.length - 1; i += 1) {
+      const a = rows[i];
+      const b = rows[i + 1];
+      const ovX = Math.min(a.x2, b.x2) - Math.max(a.x1, b.x1);
+      const minW = Math.max(1, Math.min(a.x2 - a.x1, b.x2 - b.x1));
+      if (ovX >= minW * 0.25) {
+        hasStackedOverlap = true;
+        break;
+      }
+    }
+    if (!hasStackedOverlap) {
+      out.push(box);
+      continue;
+    }
+
     // Avoid splitting vertical CJK columns into single-character horizontal slices.
     if (sourceLang !== "en") {
       const wideRows = rows.filter((r) => r.x2 - r.x1 >= refH * 1.45).length;
@@ -495,13 +513,16 @@ function splitTallLineBoxesWithBlobs(lines, cluster, canvasW, canvasH, sourceLan
   return out;
 }
 
-function trimVerticalLineOverlaps(lines) {
+function trimVerticalLineOverlaps(lines, refH = 14) {
   if (lines.length <= 1) return lines;
+  const maxNormalH = Math.max(12, refH * 1.65);
   const trimmed = lines.map((l) => ({ ...l }));
   trimmed.sort((a, b) => a.y - b.y || a.x - b.x);
   for (let i = 0; i < trimmed.length - 1; i += 1) {
     const a = trimmed[i];
     const b = trimmed[i + 1];
+    // Never trim tall diagonally-slanted lines whose bounding boxes naturally overlap vertically.
+    if (a.h > maxNormalH || b.h > maxNormalH) continue;
     const overlapX = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
     if (overlapX <= 0) continue;
     const overlapY = a.y + a.h - b.y;
@@ -546,15 +567,21 @@ export async function recognizeClusterWithPaddle(
 
   const matched = claimedLines ? insideCluster.filter((l) => !claimedLines.has(l)) : insideCluster;
   if (insideCluster.length > 0 && matched.length === 0) {
-    return { words: null, skippedClaimed: true };
+    return { words: null, skippedClaimed: true, allowTesseractFallback: false };
   }
 
   // Tall vertical CJK strips require vertical reading support (let Tesseract handle them cleanly),
   // but do not reject horizontal English bubbles that happen to contain a narrow single-char "I" line.
   const vertCount = matched.filter((l) => l.h > l.w * 1.65).length;
   const hasWideHoriz = matched.some((l) => l.w > l.h * 1.45);
-  if (sourceLang !== "en" && vertCount > 0 && !hasWideHoriz && vertCount >= Math.ceil(matched.length * 0.6)) {
-    return { words: null, skippedClaimed: false };
+  if (
+    sourceLang !== "en" &&
+    pageState?.lockedRecKind !== "en" &&
+    vertCount > 0 &&
+    !hasWideHoriz &&
+    vertCount >= Math.ceil(matched.length * 0.6)
+  ) {
+    return { words: null, skippedClaimed: false, allowTesseractFallback: true };
   }
 
   const isLightOnDark = cluster.mode === "light-on-dark";
@@ -601,7 +628,7 @@ export async function recognizeClusterWithPaddle(
       sourceCanvas.height,
       sourceLang,
     );
-    targetLines = trimVerticalLineOverlaps(targetLines);
+    targetLines = trimVerticalLineOverlaps(targetLines, Math.max(6, cluster.capH || cluster.medH || 12));
   }
 
   // Single short enclosed bubble missed by page-scale det: run recognition directly on cluster box.
@@ -616,7 +643,7 @@ export async function recognizeClusterWithPaddle(
       },
     ];
   }
-  if (!targetLines.length) return { words: null, skippedClaimed: false };
+  if (!targetLines.length) return { words: null, skippedClaimed: false, allowTesseractFallback: false };
 
   targetLines.sort((a, b) => a.y - b.y || a.x - b.x);
   const words = [];
@@ -638,7 +665,11 @@ export async function recognizeClusterWithPaddle(
           invert: isLightOnDark,
           recKind: "en",
         }).catch(() => null);
-        if (enRes?.text && enRes.confidence >= Math.max(40, res.confidence - 6)) {
+        // rec_multi is CJK-biased and often glues English words ("Afterthe", "andnow") with high
+        // confidence; prefer en_rec whenever it reads clean Latin text with solid confidence.
+        const enHasMoreSpaces = (enRes?.text?.match(/\s+/g) || []).length > (res.text.match(/\s+/g) || []).length;
+        const confFloor = enHasMoreSpaces ? Math.max(55, res.confidence - 22) : Math.max(40, res.confidence - 10);
+        if (enRes?.text && enRes.confidence >= confFloor) {
           res = enRes;
         }
         if (pageState) {
@@ -677,5 +708,5 @@ export async function recognizeClusterWithPaddle(
   if (words.length && claimedLines) {
     for (const l of matched) claimedLines.add(l);
   }
-  return { words: words.length ? words : null, skippedClaimed: false };
+  return { words: words.length ? words : null, skippedClaimed: false, allowTesseractFallback: false };
 }

@@ -95,18 +95,19 @@ chrome.tabs.onUpdated.addListener((_tabId, info, tab) => {
 });
 
 let nextRuleId = 1000;
+const refererHosts = new Set();
 
 async function fetchWithReferer(url, referer) {
-  let response = await fetch(url);
-  if (response.ok || !referer || !chrome.declarativeNetRequest) return response;
-
-  let origin;
-  let host;
+  let origin = "";
+  let host = "";
   try {
-    origin = new URL(referer).origin + "/";
+    if (referer) origin = new URL(referer).origin + "/";
     host = new URL(url).hostname;
-  } catch {
-    return response;
+  } catch {}
+
+  if (!host || !origin || !chrome.declarativeNetRequest || !refererHosts.has(host)) {
+    const direct = await fetch(url);
+    if (direct.ok || !origin || !host || !chrome.declarativeNetRequest) return direct;
   }
 
   const ruleId = nextRuleId++;
@@ -129,8 +130,10 @@ async function fetchWithReferer(url, referer) {
       },
     ],
   });
+  let response;
   try {
     response = await fetch(url, { cache: "no-store" });
+    if (response.ok) refererHosts.add(host);
   } finally {
     await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [ruleId] }).catch(() => {});
   }
