@@ -1,9 +1,17 @@
 // Contextual whole-page translation: Chrome built-in Translator API (if available locally)
 // with fallback to contextual 1-page Google Translate POST packing + multi-query fallback.
-import { MAX_BATCH_CHARS, MAX_CONTEXT_CHARS, LANG_CODE } from "../shared/consts.js";
+import { MAX_BATCH_CHARS, MAX_CONTEXT_CHARS, LANG_CODE, MESSAGE } from "../shared/consts.js";
 
 const ENDPOINT = "https://translate.googleapis.com/translate_a/t";
 const SINGLE_ENDPOINT = "https://translate.googleapis.com/translate_a/single";
+const ALT_SINGLE_ENDPOINT = "https://translate.google.com/translate_a/single";
+const MYMEMORY_ENDPOINT = "https://api.mymemory.translated.net/get";
+const GTX_COOLDOWN_MS = 3 * 60 * 1000;
+const ALT_COOLDOWN_MS = 3 * 60 * 1000;
+const MYMEMORY_COOLDOWN_MS = 10 * 60 * 1000;
+let gtxCooldownUntil = 0;
+let altCooldownUntil = 0;
+let myMemoryCooldownUntil = 0;
 const LATIN_LETTER = /[A-Za-z\u00c0-\u024f]/g;
 const UPPER_LATIN = /[A-Z\u00c0-\u00d6\u00d8-\u00de]/g;
 const LATIN_TARGET = /^(en|id|ms|fr|de|es|pt|it|nl|tr|pl|vi|tl|sv)$/;
@@ -350,30 +358,241 @@ export function extractMarkedSegments(joinedOutput, expectedCount) {
   return out;
 }
 
+async function fetchTranslateJson(url, { method = "GET", body = null, signal } = {}) {
+  if (signal?.aborted) throw new DOMException("aborted", "AbortError");
+  const canUseBackground =
+    typeof chrome !== "undefined" &&
+    typeof chrome?.runtime?.sendMessage === "function" &&
+    Boolean(chrome?.runtime?.id);
+
+  if (canUseBackground) {
+    const res = await new Promise((resolve, reject) => {
+      const onAbort = () => reject(new DOMException("aborted", "AbortError"));
+      signal?.addEventListener("abort", onAbort, { once: true });
+      chrome.runtime.sendMessage(
+        {
+          target: "background",
+          type: MESSAGE.TRANSLATE_FETCH,
+          payload: {
+            url: String(url),
+            method,
+            body: body != null ? String(body) : null,
+          },
+        },
+        (response) => {
+          signal?.removeEventListener("abort", onAbort);
+          if (chrome.runtime.lastError) {
+            reject(new Error(chrome.runtime.lastError.message));
+          } else {
+            resolve(response || { ok: false, error: "No response from background translate" });
+          }
+        },
+      );
+    });
+    if (signal?.aborted) throw new DOMException("aborted", "AbortError");
+    return res;
+  }
+
+  const init = { method, credentials: "omit", signal };
+  if (method === "POST" && body != null) init.body = body;
+  const response = await fetch(url, init);
+  if (!response.ok) {
+    return { ok: false, status: response.status, error: `Translate HTTP ${response.status}` };
+  }
+  return { ok: true, status: response.status, json: await response.json() };
+}
+
+function toMyMemoryLang(code, fallback = "en") {
+  const api = toApiLang(code);
+  if (!api || api === "auto") return fallback;
+  return api;
+}
+
+async function translateWithMyMemory(texts, { from, to, signal }) {
+  if (Date.now() < myMemoryCooldownUntil) {
+    throw new Error("Translate HTTP 429 (MyMemory cooldown)");
+  }
+  const sl = toMyMemoryLang(from, "en");
+  const tl = toMyMemoryLang(to, "id");
+  const langpair = `${sl}|${tl}`;
+  const out = [];
+  let chunk = [];
+  let chunkChars = 0;
+
+  const queryMyMemory = async (q) => {
+    if (signal?.aborted) throw new DOMException("aborted", "AbortError");
+    const url = new URL(MYMEMORY_ENDPOINT);
+    url.searchParams.set("q", q);
+    url.searchParams.set("langpair", langpair);
+    const res = await fetchTranslateJson(url, { signal });
+    if (!res.ok) {
+      if (res.status === 429) myMemoryCooldownUntil = Date.now() + MYMEMORY_COOLDOWN_MS;
+      throw new Error(res.error || `Translate HTTP ${res.status || 0}`);
+    }
+    const payload = res.json;
+    const status = Number(payload?.responseStatus || 200);
+    if (payload?.quotaFinished || status === 429) {
+      myMemoryCooldownUntil = Date.now() + MYMEMORY_COOLDOWN_MS;
+      throw new Error("Translate HTTP 429 (MyMemory quota)");
+    }
+    if (status >= 400) {
+      throw new Error(`MyMemory HTTP ${status}`);
+    }
+    return String(payload?.responseData?.translatedText || "").trim();
+  };
+
+  const flushChunk = async () => {
+    if (!chunk.length) return;
+    if (chunk.length === 1) {
+      const translated = await queryMyMemory(chunk[0]);
+      out.push(translated || chunk[0]);
+    } else {
+      const packed = buildContextualDocument(chunk);
+      const joined = await queryMyMemory(packed);
+      const extracted = extractMarkedSegments(joined, chunk.length);
+      if (extracted) {
+        out.push(...extracted);
+      } else {
+        for (const text of chunk) {
+          const single = await queryMyMemory(text);
+          out.push(single || text);
+        }
+      }
+    }
+    chunk = [];
+    chunkChars = 0;
+  };
+
+  for (const text of texts) {
+    const clean = String(text || "").slice(0, 420);
+    const len = clean.length + 8;
+    if (chunk.length && chunkChars + len > 420) await flushChunk();
+    chunk.push(clean);
+    chunkChars += len;
+  }
+  await flushChunk();
+  return out;
+}
+
+async function translateContextualAltGet(texts, { from, to, signal }) {
+  if (Date.now() < altCooldownUntil) {
+    return translateWithMyMemory(texts, { from, to, signal });
+  }
+  const sl = toApiLang(from);
+  const tl = toApiLang(to);
+  // Keep GET URL length safe (~1200 raw chars -> <3.5KB encoded) by splitting into sub-batches if needed.
+  const out = [];
+  let chunk = [];
+  let chunkChars = 0;
+  const flushChunk = async () => {
+    if (!chunk.length) return;
+    if (chunk.length === 1) {
+      const url = new URL(ALT_SINGLE_ENDPOINT);
+      url.searchParams.set("client", "at");
+      url.searchParams.set("dt", "t");
+      url.searchParams.set("sl", sl);
+      url.searchParams.set("tl", tl);
+      url.searchParams.set("q", chunk[0]);
+      const res = await fetchTranslateJson(url, { signal });
+      if (!res.ok) {
+        if (res.status === 429) altCooldownUntil = Date.now() + ALT_COOLDOWN_MS;
+        throw new Error(res.error || `Translate HTTP ${res.status || 0}`);
+      }
+      const joined = Array.isArray(res.json?.[0]) ? res.json[0].map((seg) => seg?.[0] || "").join("") : "";
+      out.push(joined || chunk[0]);
+    } else {
+      const packed = buildContextualDocument(chunk);
+      const url = new URL(ALT_SINGLE_ENDPOINT);
+      url.searchParams.set("client", "at");
+      url.searchParams.set("dt", "t");
+      url.searchParams.set("sl", sl);
+      url.searchParams.set("tl", tl);
+      url.searchParams.set("q", packed);
+      const res = await fetchTranslateJson(url, { signal });
+      if (!res.ok) {
+        if (res.status === 429) altCooldownUntil = Date.now() + ALT_COOLDOWN_MS;
+        throw new Error(res.error || `Translate HTTP ${res.status || 0}`);
+      }
+      const joined = Array.isArray(res.json?.[0]) ? res.json[0].map((seg) => seg?.[0] || "").join("") : "";
+      const extracted = extractMarkedSegments(joined, chunk.length);
+      if (extracted) {
+        out.push(...extracted);
+      } else {
+        for (const text of chunk) {
+          const singleUrl = new URL(ALT_SINGLE_ENDPOINT);
+          singleUrl.searchParams.set("client", "at");
+          singleUrl.searchParams.set("dt", "t");
+          singleUrl.searchParams.set("sl", sl);
+          singleUrl.searchParams.set("tl", tl);
+          singleUrl.searchParams.set("q", text);
+          const singleRes = await fetchTranslateJson(singleUrl, { signal });
+          if (!singleRes.ok) {
+            if (singleRes.status === 429) altCooldownUntil = Date.now() + ALT_COOLDOWN_MS;
+            throw new Error(singleRes.error || `Translate HTTP ${singleRes.status || 0}`);
+          }
+          const singleJoined = Array.isArray(singleRes.json?.[0])
+            ? singleRes.json[0].map((seg) => seg?.[0] || "").join("")
+            : "";
+          out.push(singleJoined || text);
+        }
+      }
+    }
+    chunk = [];
+    chunkChars = 0;
+  };
+  try {
+    for (const text of texts) {
+      const len = String(text || "").length + 8;
+      if (chunk.length && chunkChars + len > 1100) await flushChunk();
+      chunk.push(text);
+      chunkChars += len;
+    }
+    await flushChunk();
+    return out;
+  } catch (error) {
+    if (error?.name === "AbortError") throw error;
+    // Tier 3 non-Google fallback when both Google endpoints are rate-limited or unreachable.
+    return translateWithMyMemory(texts, { from, to, signal });
+  }
+}
+
 async function translateContextualGoogle(texts, { from, to, signal }) {
   if (texts.length <= 1) return null;
   const packed = buildContextualDocument(texts);
   const sl = toApiLang(from);
   const tl = toApiLang(to);
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    if (attempt > 0) await sleep(700, signal);
-    try {
-      const body = new URLSearchParams({ client: "gtx", sl, tl, dt: "t", q: packed });
-      const response = await fetch(SINGLE_ENDPOINT, {
-        method: "POST",
-        body,
-        credentials: "omit",
-        signal,
-      });
-      if (!response.ok) {
-        if (response.status !== 429 && response.status < 500) return null;
-        continue;
+  if (Date.now() >= gtxCooldownUntil) {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (attempt > 0) await sleep(700, signal);
+      try {
+        const body = new URLSearchParams({ client: "gtx", sl, tl, dt: "t", q: packed });
+        const res = await fetchTranslateJson(SINGLE_ENDPOINT, {
+          method: "POST",
+          body,
+          signal,
+        });
+        if (!res.ok) {
+          if (res.status === 429) {
+            gtxCooldownUntil = Date.now() + GTX_COOLDOWN_MS;
+            break;
+          }
+          if (res.status && res.status < 500) return null;
+          continue;
+        }
+        const payload = res.json;
+        const joined = Array.isArray(payload?.[0]) ? payload[0].map((seg) => seg?.[0] || "").join("") : "";
+        const extracted = extractMarkedSegments(joined, texts.length);
+        if (extracted) return extracted;
+        return null;
+      } catch (error) {
+        if (error?.name === "AbortError") throw error;
       }
-      const payload = await response.json();
-      const joined = Array.isArray(payload?.[0]) ? payload[0].map((seg) => seg?.[0] || "").join("") : "";
-      const extracted = extractMarkedSegments(joined, texts.length);
-      if (extracted) return extracted;
-      return null;
+    }
+  }
+  // If googleapis gtx is rate-limited (HTTP 429), immediately use translate.google.com client=at GET.
+  if (Date.now() < gtxCooldownUntil) {
+    try {
+      return await translateContextualAltGet(texts, { from, to, signal });
     } catch (error) {
       if (error?.name === "AbortError") throw error;
     }
@@ -402,18 +621,25 @@ function sleep(ms, signal) {
 async function translateSingleFallback(texts, { from, to, signal }) {
   const sl = toApiLang(from);
   const tl = toApiLang(to);
+  const useAlt = Date.now() < gtxCooldownUntil;
   const out = [];
   for (const text of texts) {
     if (signal?.aborted) throw new DOMException("aborted", "AbortError");
-    const url = new URL(SINGLE_ENDPOINT);
-    url.searchParams.set("client", "gtx");
+    const url = new URL(useAlt ? ALT_SINGLE_ENDPOINT : SINGLE_ENDPOINT);
+    url.searchParams.set("client", useAlt ? "at" : "gtx");
     url.searchParams.set("dt", "t");
     url.searchParams.set("sl", sl);
     url.searchParams.set("tl", tl);
     url.searchParams.set("q", text);
-    const res = await fetch(url, { credentials: "omit", signal });
-    if (!res.ok) throw new Error(`Translate HTTP ${res.status}`);
-    const data = await res.json();
+    const res = await fetchTranslateJson(url, { signal });
+    if (!res.ok) {
+      if (res.status === 429 && !useAlt) {
+        gtxCooldownUntil = Date.now() + GTX_COOLDOWN_MS;
+        return translateContextualAltGet(texts, { from, to, signal });
+      }
+      throw new Error(res.error || `Translate HTTP ${res.status || 0}`);
+    }
+    const data = res.json;
     const joined = Array.isArray(data?.[0]) ? data[0].map((seg) => seg?.[0] || "").join("") : "";
     out.push(joined || text);
   }
@@ -421,6 +647,9 @@ async function translateSingleFallback(texts, { from, to, signal }) {
 }
 
 async function translateBatch(texts, { from, to, signal }) {
+  if (Date.now() < gtxCooldownUntil) {
+    return translateContextualAltGet(texts, { from, to, signal });
+  }
   const url = new URL(ENDPOINT);
   url.searchParams.set("client", "gtx");
   url.searchParams.set("sl", toApiLang(from));
@@ -431,14 +660,18 @@ async function translateBatch(texts, { from, to, signal }) {
   for (let attempt = 0; attempt < 3; attempt++) {
     if (attempt > 0) await sleep(600 * attempt * attempt, signal);
     try {
-      const response = await fetch(url, { credentials: "omit", signal });
-      if (response.ok) {
-        const payload = await response.json();
+      const res = await fetchTranslateJson(url, { signal });
+      if (res.ok) {
+        const payload = res.json;
         if (!Array.isArray(payload)) throw new Error("Unexpected translate payload");
         return payload.map((item) => (Array.isArray(item) ? item[0] : String(item ?? "")));
       }
-      lastError = new Error(`Translate HTTP ${response.status}`);
-      if (response.status !== 429 && response.status < 500) break;
+      lastError = new Error(res.error || `Translate HTTP ${res.status || 0}`);
+      if (res.status === 429) {
+        gtxCooldownUntil = Date.now() + GTX_COOLDOWN_MS;
+        return translateContextualAltGet(texts, { from, to, signal });
+      }
+      if (res.status && res.status < 500) break;
     } catch (error) {
       if (error?.name === "AbortError") throw error;
       lastError = error;

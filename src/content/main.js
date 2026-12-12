@@ -22,6 +22,7 @@ import {
   ensureRoot,
   setTheme,
   applyFontSettings,
+  ensureFontsLoaded,
   applyViewMode,
   resolveFontFamily,
   createImageLayer,
@@ -38,10 +39,11 @@ import {
 import { translateTexts, isRtl } from "./translate.js";
 
 const OWNER_ID = `mt-${Math.random().toString(36).slice(2, 10)}`;
-const CACHE_PREFIX = "mt-cache-v24:";
+const CACHE_PREFIX = "mt-cache-v25:";
 const ANY_CACHE_PREFIX = /^mt-cache-v\d+:/;
 const MAX_CACHE_ENTRIES = 30;
 const LOOKAHEAD_PAGES = 1;
+const BACKGROUND_PACE_MS = 500;
 
 const state = {
   active: false,
@@ -139,11 +141,13 @@ async function writeCache(key, value) {
     try {
       await chrome.storage.local.set({ [key]: stamped });
     } catch {
-      // Retry lightweight entry without inpaintDataUrl, or skip caching silently.
-      try {
-        await chrome.storage.local.set({ [key]: { ...stamped, inpaintDataUrl: null } });
-      } catch (inner) {
-        console.warn("[manga-translator] cache skipped:", inner?.message || inner);
+      // Never write a degraded cache entry with stripped inpaintDataUrl; skip caching instead.
+      if (!stamped.inpaintDataUrl) {
+        try {
+          await chrome.storage.local.set({ [key]: stamped });
+        } catch (inner) {
+          console.warn("[manga-translator] cache skipped:", inner?.message || inner);
+        }
       }
     }
   }
@@ -184,6 +188,43 @@ async function ensureReady() {
     state.drawer.show();
     state.drawer.sync(state.settings, state.viewMode);
   }
+}
+
+function isRateLimitError(error) {
+  const msg = String(error?.message || error || "");
+  return /\b429\b|rate[\s-]*limit|quota/i.test(msg);
+}
+
+function showFailureStatus(error) {
+  if (!state.badge) return;
+  if (isRateLimitError(error)) {
+    state.badge.show({
+      status: STATUS.FAILED,
+      text: t("rateLimited"),
+      detail: t("rateLimitedHint"),
+      action: { label: t("retranslate"), onClick: runAll },
+    });
+    return;
+  }
+  setStatus(STATUS.FAILED, 0, String(error?.message || error));
+}
+
+function paceDelay(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException("aborted", "AbortError"));
+      return;
+    }
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener(
+      "abort",
+      () => {
+        clearTimeout(timer);
+        reject(new DOMException("aborted", "AbortError"));
+      },
+      { once: true },
+    );
+  });
 }
 
 function setStatus(status, count = 0, detail = "") {
@@ -255,8 +296,8 @@ async function retranslateTarget(target) {
     await handleTarget(target, { force: true });
   } catch (error) {
     console.warn("[manga-translator] retranslate failed:", error);
-    setStatus(STATUS.FAILED, 0, String(error?.message || error));
-    ensureActionOnlyOverlay(target);
+    showFailureStatus(error);
+    ensureActionOnlyOverlay(target, { failed: true, rateLimited: isRateLimitError(error) });
   }
 }
 
@@ -329,12 +370,13 @@ async function downloadTarget(target) {
   }
 }
 
-function ensureActionOnlyOverlay(target, { failed = false } = {}) {
+function ensureActionOnlyOverlay(target, { failed = false, rateLimited = false } = {}) {
   const prev = state.overlays.get(target.el);
   if (prev) {
     prev.actions?.setLoading(false);
     prev.failed = Boolean(failed);
     prev.failedAt = failed ? Date.now() : 0;
+    prev.retryAfterMs = rateLimited ? 30_000 : 6_000;
     return;
   }
   const layerHandle = createImageLayer(target.el, state.settings);
@@ -357,6 +399,7 @@ function ensureActionOnlyOverlay(target, { failed = false } = {}) {
     hasBubbles: false,
     failed: Boolean(failed),
     failedAt: failed ? Date.now() : 0,
+    retryAfterMs: rateLimited ? 30_000 : 6_000,
     signature: targetSignature(target),
     renderMeta: null,
   });
@@ -371,7 +414,7 @@ async function handleTarget(target, { force = false, background = false } = {}) 
 
   const existing = state.overlays.get(target.el);
   if (!force && existing && existing.signature === sig && !existing.failed) return;
-  if (!force && existing?.failed && Date.now() - (existing.failedAt || 0) < 6000) return;
+  if (!force && existing?.failed && Date.now() - (existing.failedAt || 0) < (existing.retryAfterMs || 6000)) return;
   if (!force && !isTargetReady(target)) return;
   if (state.inFlight.has(target.el)) return;
   state.inFlight.add(target.el);
@@ -500,12 +543,8 @@ async function handleTarget(target, { force = false, background = false } = {}) 
       if (!target.el.isConnected || location.href !== state.lastHref) return;
       if (force) clearTargetOverlay(target.el);
       drawOverlay(target, translated, { sourceWidth, sourceHeight, inpaintDataUrl, signature: sig });
-      if (key) {
-        const cacheEntry =
-          inpaintDataUrl && inpaintDataUrl.length < 200_000
-            ? { entries: translated, inpaintDataUrl, sourceWidth, sourceHeight }
-            : { entries: translated, inpaintDataUrl: null, sourceWidth, sourceHeight };
-        writeCache(key, cacheEntry);
+      if (key && (!inpaintDataUrl || inpaintDataUrl.length < 350_000)) {
+        writeCache(key, { entries: translated, inpaintDataUrl, sourceWidth, sourceHeight });
       }
     } finally {
       state.pendingCount = Math.max(0, state.pendingCount - 1);
@@ -609,11 +648,12 @@ function drawOverlay(target, entries, { sourceWidth, sourceHeight, inpaintDataUr
 
   layer.dataset.view = state.viewMode;
   layer.appendChild(container);
-  const resolvedFamily = resolveFontFamily(settings[PREFERENCE_KEY.FONT_FAMILY]);
+  const fontKey = settings[PREFERENCE_KEY.FONT_FAMILY];
+  const resolvedFamily = resolveFontFamily(fontKey);
   const fitOpts = { fontSizeOverride: settings[PREFERENCE_KEY.FONT_SIZE], fontFamily: resolvedFamily };
   fitBubbleFonts(container, fitOpts);
   const primary = resolvedFamily.split(",")[0]?.trim();
-  const loaders = [document.fonts?.ready];
+  const loaders = [ensureFontsLoaded(fontKey), document.fonts?.ready];
   if (primary && document.fonts?.load) {
     loaders.push(
       document.fonts.load(`400 16px ${primary}`).catch(() => {}),
@@ -686,7 +726,7 @@ function pickNextWindowTarget() {
     const existing = state.overlays.get(candidate.el);
     const sig = targetSignature(candidate);
     if (existing && existing.signature === sig) {
-      const canRetryFailed = existing.failed && Date.now() - (existing.failedAt || 0) >= 6000;
+      const canRetryFailed = existing.failed && Date.now() - (existing.failedAt || 0) >= (existing.retryAfterMs || 6000);
       if (!canRetryFailed) continue;
     }
     if (!isTargetReady(candidate)) {
@@ -739,13 +779,14 @@ async function pumpWindow() {
       }
 
       try {
+        if (!isAnchor) await paceDelay(BACKGROUND_PACE_MS, state.abort?.signal);
         await handleTarget(target, { background: !isAnchor });
       } catch (error) {
         if (error?.name === "AbortError") break;
         hadFailure = true;
         console.warn("[manga-translator] target failed:", error);
-        ensureActionOnlyOverlay(target, { failed: true });
-        setStatus(STATUS.FAILED, 0, String(error?.message || error));
+        ensureActionOnlyOverlay(target, { failed: true, rateLimited: isRateLimitError(error) });
+        showFailureStatus(error);
       }
     }
   } finally {

@@ -450,20 +450,22 @@ function detectByPolarity(data, lums, width, height, mode) {
         ? capCandidates[Math.min(capCandidates.length - 1, Math.floor(capCandidates.length * 0.85))]
         : medH;
 
-      // Reject uniform halftone / polka-dot grids even if they are dark-gray.
-      if (mode === "dark-on-light" && group.length >= 10) {
+      // Reject uniform tiny halftone / polka-dot grids even if they are dark-gray,
+      // while never dropping bold rounded comic lettering inside speech bubbles.
+      if (mode === "dark-on-light" && group.length >= 14 && medH <= 12) {
         let dotLike = 0;
         const ws = [];
         for (const b of group) {
           ws.push(b.w);
           const fill = b.pixels.length / Math.max(1, b.w * b.h);
           const aspect = Math.max(b.w, b.h) / Math.max(1, Math.min(b.w, b.h));
-          if (fill >= 0.56 && aspect <= 1.38) dotLike += 1;
+          if (fill >= 0.62 && aspect <= 1.32) dotLike += 1;
         }
         ws.sort((a, b) => a - b);
+        const medW = ws[ws.length >> 1];
         const hIqr = heights[Math.floor(heights.length * 0.75)] - heights[Math.floor(heights.length * 0.25)];
         const wIqr = ws[Math.floor(ws.length * 0.75)] - ws[Math.floor(ws.length * 0.25)];
-        if (dotLike / group.length >= 0.72 && hIqr <= 3 && wIqr <= 3) continue;
+        if (medW <= 13 && dotLike / group.length >= 0.78 && hIqr <= 2 && wIqr <= 2) continue;
       }
 
       const padX = Math.round(medH * 0.55);
@@ -710,6 +712,18 @@ function expandInsideBg(bgId, width, height, cluster) {
 // thin anti-aliased / JPEG-compressed bubble border.
 function refineBubbleContours(lums, bgId, bgArea, width, height, accepted, bubbles) {
   if (!bgId || !accepted.length) return;
+
+  const overlapsOtherBubble = (selfIdx, candBox) => {
+    for (let j = 0; j < accepted.length; j++) {
+      if (j === selfIdx) continue;
+      const oc = accepted[j].cluster;
+      const otherTight = { x: oc.x, y: oc.y, width: oc.w, height: oc.h };
+      if (overlapRatio(candBox, otherTight) > 0.06) return true;
+      const ob = bubbles[j];
+      if (ob && overlapRatio(candBox, ob) > 0.16) return true;
+    }
+    return false;
+  };
 
   // Build cavity mask + multi-lobe contour profiles for a group of cluster indices sharing a bubble.
   const processCavityGroup = (indices, inCavityRaw, roiMinX, roiMinY, lw, lh, clusterGlyphs) => {
@@ -1020,10 +1034,18 @@ function refineBubbleContours(lums, bgId, bgArea, width, height, accepted, bubbl
       const edgeW = (contour[0][1] - contour[0][0] + (contour[8][1] - contour[8][0])) / 2;
       const shape = midW > 0 && edgeW / midW < 0.88 ? "oval" : "rect";
 
-      b.x = Math.round(boxLeft);
-      b.y = Math.round(innerTop);
-      b.width = Math.round(boxW);
-      b.height = Math.round(boxH);
+      const candBox = {
+        x: Math.round(boxLeft),
+        y: Math.round(innerTop),
+        width: Math.round(boxW),
+        height: Math.round(boxH),
+      };
+      if (overlapsOtherBubble(idx, candBox)) continue;
+
+      b.x = candBox.x;
+      b.y = candBox.y;
+      b.width = candBox.width;
+      b.height = candBox.height;
       b.contour = contour;
       b.shape = shape;
     }
@@ -1040,6 +1062,9 @@ function refineBubbleContours(lums, bgId, bgArea, width, height, accepted, bubbl
       leakedIndices.push(i);
       continue;
     }
+    // Floating non-bubble text on an open panel background must stay tight around its glyphs
+    // and never expand into the panel white space or across adjacent bubbles.
+    if (item.isOpenPanel) continue;
     const list = groupsByBg.get(c.bgId);
     if (list) list.push(i);
     else groupsByBg.set(c.bgId, [i]);
@@ -1051,7 +1076,7 @@ function refineBubbleContours(lums, bgId, bgArea, width, height, accepted, bubbl
       return sum + Math.max(1, c.w * c.h);
     }, 0);
     const area = bgArea?.[bid] || 0;
-    if (area <= 0 || area > Math.max(width * height * 0.25, totalClusterArea * 14)) {
+    if (area <= 0 || area > width * height * 0.16 || area > totalClusterArea * 12) {
       leakedIndices.push(...indices);
       continue;
     }
@@ -1478,13 +1503,27 @@ function refineBubbleContours(lums, bgId, bgArea, width, height, accepted, bubbl
           contour.push([+lFrac.toFixed(3), +rFrac.toFixed(3)]);
         }
 
+        const candBox = {
+          x: Math.round(boxLeft),
+          y: Math.round(innerTop),
+          width: Math.round(boxW),
+          height: Math.round(boxH),
+        };
+        const oldCenterX = c.x + c.w * 0.5;
+        const newCenterX = candBox.x + candBox.width * 0.5;
+        const asymmetricBlowup =
+          (accepted[idx].isOpenPanel || c.isMargin) &&
+          candBox.width > c.w * 2.05 &&
+          Math.abs(newCenterX - oldCenterX) > Math.max(24, c.w * 0.45);
+        if (asymmetricBlowup || overlapsOtherBubble(idx, candBox)) return;
+
         const midW =
           (contour[3][1] - contour[3][0] + (contour[4][1] - contour[4][0]) + (contour[5][1] - contour[5][0])) / 3;
         const edgeW = (contour[0][1] - contour[0][0] + (contour[8][1] - contour[8][0])) / 2;
-        b.x = Math.round(boxLeft);
-        b.y = Math.round(innerTop);
-        b.width = Math.round(boxW);
-        b.height = Math.round(boxH);
+        b.x = candBox.x;
+        b.y = candBox.y;
+        b.width = candBox.width;
+        b.height = candBox.height;
         b.contour = contour;
         b.shape = midW > 0 && edgeW / midW < 0.88 ? "oval" : "rect";
       };
@@ -1693,6 +1732,115 @@ function buildInpaintDataUrl(data, lums, width, height, whiteBgId, whiteBgArea, 
                 out[o + 2] = 255;
                 out[o + 3] = 255;
               }
+            }
+          }
+        }
+      }
+      // Interior line-box sweep for enclosed bubbles (cloud, spiky, starburst, irregular):
+      // erases fused bold letters, gray drop shadows, symbols (e.g. hearts), and DBNet-recovered
+      // text components that stay strictly inside the bubble interior without ever touching bubble borders.
+      if (!cluster.isMargin && !item.isOpenPanel) {
+        const sweepBoxes =
+          Array.isArray(item.lineBoxes) && item.lineBoxes.length
+            ? item.lineBoxes
+            : [{ x: cluster.x, y: cluster.y, w: cluster.w, h: cluster.h }];
+        let ux0 = cluster.x;
+        let uy0 = cluster.y;
+        let ux1 = cluster.x + cluster.w;
+        let uy1 = cluster.y + cluster.h;
+        for (const lb of sweepBoxes) {
+          if (lb.x < ux0) ux0 = lb.x;
+          if (lb.y < uy0) uy0 = lb.y;
+          if (lb.x + lb.w > ux1) ux1 = lb.x + lb.w;
+          if (lb.y + lb.h > uy1) uy1 = lb.y + lb.h;
+        }
+        const hullPad = Math.max(10, Math.round((cluster.medH || 18) * 0.45));
+        const hx0 = Math.max(0, Math.floor(ux0 - hullPad));
+        const hy0 = Math.max(0, Math.floor(uy0 - hullPad));
+        const hx1 = Math.min(width - 1, Math.ceil(ux1 + hullPad));
+        const hy1 = Math.min(height - 1, Math.ceil(uy1 + hullPad));
+        const roiPad = Math.max(20, Math.round((cluster.medH || 18) * 1.15));
+        const rx0 = Math.max(0, hx0 - roiPad);
+        const ry0 = Math.max(0, hy0 - roiPad);
+        const rx1 = Math.min(width - 1, hx1 + roiPad);
+        const ry1 = Math.min(height - 1, hy1 + roiPad);
+        const rw = rx1 - rx0 + 1;
+        const rh = ry1 - ry0 + 1;
+        const seen = new Uint8Array(rw * rh);
+        const q = new Int32Array(rw * rh);
+
+        const trySweepSeed = (sx, sy) => {
+          const sl = (sy - ry0) * rw + (sx - rx0);
+          if (seen[sl] || lums[sy * width + sx] >= 244) return;
+          let hd = 0;
+          let tl = 0;
+          seen[sl] = 1;
+          q[tl++] = sl;
+          let escaped = false;
+          while (hd < tl) {
+            const li = q[hd++];
+            const lx = li % rw;
+            const ly = (li - lx) / rw;
+            const gx = rx0 + lx;
+            const gy = ry0 + ly;
+            if (lx === 0 || ly === 0 || lx === rw - 1 || ly === rh - 1) escaped = true;
+            if (gx < hx0 - 6 || gx > hx1 + 6 || gy < hy0 - 6 || gy > hy1 + 6) escaped = true;
+            if (lx > 0 && !seen[li - 1] && lums[gy * width + gx - 1] < 244) {
+              seen[li - 1] = 1;
+              q[tl++] = li - 1;
+            }
+            if (lx + 1 < rw && !seen[li + 1] && lums[gy * width + gx + 1] < 244) {
+              seen[li + 1] = 1;
+              q[tl++] = li + 1;
+            }
+            if (ly > 0 && !seen[li - rw] && lums[(gy - 1) * width + gx] < 244) {
+              seen[li - rw] = 1;
+              q[tl++] = li - rw;
+            }
+            if (ly + 1 < rh && !seen[li + rw] && lums[(gy + 1) * width + gx] < 244) {
+              seen[li + rw] = 1;
+              q[tl++] = li + rw;
+            }
+          }
+          if (escaped) return;
+          for (let k = 0; k < tl; k++) {
+            const li = q[k];
+            const lx = li % rw;
+            const ly = (li - lx) / rw;
+            const gx = rx0 + lx;
+            const gy = ry0 + ly;
+            for (let dy = -2; dy <= 2; dy++) {
+              const ny = gy + dy;
+              if (ny < 0 || ny >= height) continue;
+              for (let dx = -2; dx <= 2; dx++) {
+                const nx = gx + dx;
+                if (nx < 0 || nx >= width) continue;
+                const np = ny * width + nx;
+                const npBg = whiteBgId[np];
+                const safeNeighbor =
+                  (dx === 0 && dy === 0) ||
+                  npBg === bid ||
+                  (npBg > 0 && (whiteBgArea?.[npBg] || 0) < 1200) ||
+                  lums[np] >= 130;
+                if (!safeNeighbor) continue;
+                const o = np * 4;
+                out[o] = 255;
+                out[o + 1] = 255;
+                out[o + 2] = 255;
+                out[o + 3] = 255;
+              }
+            }
+          }
+        };
+
+        for (const lb of sweepBoxes) {
+          const sx0 = Math.max(rx0, Math.floor(lb.x - 5));
+          const sy0 = Math.max(ry0, Math.floor(lb.y - 4));
+          const sx1 = Math.min(rx1, Math.ceil(lb.x + lb.w + 6));
+          const sy1 = Math.min(ry1, Math.ceil(lb.y + lb.h + 6));
+          for (let y = sy0; y <= sy1; y++) {
+            for (let x = sx0; x <= sx1; x++) {
+              trySweepSeed(x, y);
             }
           }
         }
@@ -2867,6 +3015,205 @@ function isLikelyPosterOrSign(cluster, tight, text, confidence, style, isOpenPan
   return false;
 }
 
+// Recover text blocks detected by PaddleOCR DBNet that detectByPolarity missed
+// (e.g. irregular starburst/spiky/cloud bubbles or fused ultra-bold comic lettering).
+function buildUnclaimedPaddleClusters(paddleLines, claimedLines, bubbles, lums, bgId, bgArea, width, height) {
+  if (!Array.isArray(paddleLines) || !paddleLines.length) return [];
+  const candidates = [];
+  for (const l of paddleLines) {
+    if (claimedLines.has(l)) continue;
+    if ((l.score || 0) < 0.42) continue;
+    if (l.w < 10 || l.h < 8 || l.w > width * 0.72 || l.h > height * 0.28) continue;
+    const lBox = { x: l.x, y: l.y, width: l.w, height: l.h };
+    if (bubbles.some((b) => overlapRatio(b, lBox) > 0.35)) continue;
+
+    // Sample dominant white bgId inside and just around the line box.
+    const counts = new Map();
+    const sx0 = Math.max(0, l.x - 2);
+    const sy0 = Math.max(0, l.y - 2);
+    const sx1 = Math.min(width - 1, l.x + l.w + 2);
+    const sy1 = Math.min(height - 1, l.y + l.h + 2);
+    let darkPx = 0;
+    let brightPx = 0;
+    for (let y = sy0; y <= sy1; y += 2) {
+      const row = y * width;
+      for (let x = sx0; x <= sx1; x += 2) {
+        const p = row + x;
+        const lum = lums[p];
+        if (lum < 155) darkPx += 1;
+        else if (lum >= 210) {
+          brightPx += 1;
+          const b = bgId[p];
+          if (b > 0) counts.set(b, (counts.get(b) || 0) + 1);
+        }
+      }
+    }
+    if (darkPx < 4 || brightPx < 6) continue;
+    let domBg = 0;
+    let domCnt = 0;
+    for (const [b, c] of counts) {
+      if (c > domCnt) {
+        domCnt = c;
+        domBg = b;
+      }
+    }
+    const domArea = domBg ? bgArea?.[domBg] || 0 : 0;
+    const isCompactBg = domBg > 0 && domArea >= 260 && domArea <= width * height * 0.16;
+    candidates.push({ line: l, domBg, domArea, isCompactBg });
+  }
+  if (!candidates.length) return [];
+
+  const parent = candidates.map((_, i) => i);
+  const find = (i) => (parent[i] === i ? i : (parent[i] = find(parent[i])));
+  const unite = (a, b) => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent[rb] = ra;
+  };
+
+  for (let i = 0; i < candidates.length; i++) {
+    const a = candidates[i];
+    for (let j = i + 1; j < candidates.length; j++) {
+      const b = candidates[j];
+      if (a.isCompactBg && b.isCompactBg && a.domBg !== b.domBg) continue;
+      if (a.isCompactBg !== b.isCompactBg) continue;
+      const la = a.line;
+      const lb = b.line;
+      const refH = Math.max(la.h, lb.h, 12);
+      const gapX = Math.max(0, Math.max(la.x, lb.x) - Math.min(la.x + la.w, lb.x + lb.w));
+      const gapY = Math.max(0, Math.max(la.y, lb.y) - Math.min(la.y + la.h, lb.y + lb.h));
+      const ovX = Math.min(la.x + la.w, lb.x + lb.w) - Math.max(la.x, lb.x);
+      const minW = Math.max(1, Math.min(la.w, lb.w));
+      const stacked = gapY <= refH * 1.15 && (ovX >= minW * 0.2 || gapX <= refH * 0.4);
+      const sameRow = gapY <= 2 && gapX <= refH * 0.9;
+      if (stacked || sameRow) unite(i, j);
+    }
+  }
+
+  const groups = new Map();
+  for (let i = 0; i < candidates.length; i++) {
+    const r = find(i);
+    const list = groups.get(r);
+    if (list) list.push(candidates[i]);
+    else groups.set(r, [candidates[i]]);
+  }
+
+  const out = [];
+  for (const grp of groups.values()) {
+    const compactHit = grp.find((g) => g.isCompactBg);
+    const strongSingleLine =
+      grp.length === 1 && (grp[0].line.score || 0) >= 0.55 && grp[0].line.w >= 36 && grp[0].line.h >= 12;
+    if (!compactHit && grp.length < 2 && !strongSingleLine) continue;
+    const fx = Math.min(...grp.map((g) => g.line.x));
+    const fy = Math.min(...grp.map((g) => g.line.y));
+    const fx2 = Math.max(...grp.map((g) => g.line.x + g.line.w));
+    const fy2 = Math.max(...grp.map((g) => g.line.y + g.line.h));
+    const fw = fx2 - fx;
+    const fh = fy2 - fy;
+    if (fw < 14 || fh < 10 || fw > width * 0.72 || fh > height * 0.45) continue;
+
+    // Extract interior dark ink pixels inside the grouped line boxes so tighten/slant/inpaint work seamlessly.
+    const blobs = [];
+    const rx0 = Math.max(0, fx - 2);
+    const ry0 = Math.max(0, fy - 2);
+    const rx1 = Math.min(width - 1, fx2 + 2);
+    const ry1 = Math.min(height - 1, fy2 + 2);
+    const rw = rx1 - rx0 + 1;
+    const rh = ry1 - ry0 + 1;
+    const vis = new Uint8Array(rw * rh);
+    const q = new Int32Array(rw * rh);
+    for (const g of grp) {
+      const lx0 = Math.max(rx0, g.line.x);
+      const ly0 = Math.max(ry0, g.line.y);
+      const lx1 = Math.min(rx1, g.line.x + g.line.w);
+      const ly1 = Math.min(ry1, g.line.y + g.line.h);
+      for (let y = ly0; y <= ly1; y++) {
+        for (let x = lx0; x <= lx1; x++) {
+          const li = (y - ry0) * rw + (x - rx0);
+          if (vis[li] || lums[y * width + x] >= 178) continue;
+          let hd = 0;
+          let tl = 0;
+          vis[li] = 1;
+          q[tl++] = li;
+          let bMinX = width;
+          let bMaxX = 0;
+          let bMinY = height;
+          let bMaxY = 0;
+          let escaped = false;
+          let fgSum = 0;
+          while (hd < tl) {
+            const cur = q[hd++];
+            const cx = cur % rw;
+            const cy = (cur - cx) / rw;
+            const gx = rx0 + cx;
+            const gy = ry0 + cy;
+            fgSum += lums[gy * width + gx];
+            if (cx === 0 || cy === 0 || cx === rw - 1 || cy === rh - 1) escaped = true;
+            if (gx < bMinX) bMinX = gx;
+            if (gx > bMaxX) bMaxX = gx;
+            if (gy < bMinY) bMinY = gy;
+            if (gy > bMaxY) bMaxY = gy;
+            if (cx > 0 && !vis[cur - 1] && lums[gy * width + gx - 1] < 178) {
+              vis[cur - 1] = 1;
+              q[tl++] = cur - 1;
+            }
+            if (cx + 1 < rw && !vis[cur + 1] && lums[gy * width + gx + 1] < 178) {
+              vis[cur + 1] = 1;
+              q[tl++] = cur + 1;
+            }
+            if (cy > 0 && !vis[cur - rw] && lums[(gy - 1) * width + gx] < 178) {
+              vis[cur - rw] = 1;
+              q[tl++] = cur - rw;
+            }
+            if (cy + 1 < rh && !vis[cur + rw] && lums[(gy + 1) * width + gx] < 178) {
+              vis[cur + rw] = 1;
+              q[tl++] = cur + rw;
+            }
+          }
+          if (escaped && tl > 400) continue;
+          const pxArr = new Int32Array(tl);
+          for (let k = 0; k < tl; k++) {
+            const cur = q[k];
+            const cx = cur % rw;
+            const cy = (cur - cx) / rw;
+            pxArr[k] = (ry0 + cy) * width + (rx0 + cx);
+          }
+          blobs.push({
+            x: bMinX,
+            y: bMinY,
+            w: bMaxX - bMinX + 1,
+            h: bMaxY - bMinY + 1,
+            bgId: compactHit ? compactHit.domBg : grp[0].domBg,
+            bgMargin: !compactHit,
+            avgBg: 250,
+            avgFg: fgSum / Math.max(1, tl),
+            pixels: pxArr,
+          });
+        }
+      }
+    }
+    if (!blobs.length) continue;
+    const hs = blobs.filter((b) => b.h >= 5).map((b) => b.h).sort((a, b) => a - b);
+    const lineMedH = grp.map((g) => g.line.h).sort((a, b) => a - b)[grp.length >> 1] || 16;
+    const medH = hs.length ? hs[hs.length >> 1] : Math.max(8, Math.round(lineMedH * 0.72));
+    const capH = hs.length ? hs[Math.min(hs.length - 1, Math.floor(hs.length * 0.85))] : medH;
+    out.push({
+      mode: "dark-on-light",
+      isMargin: !compactHit,
+      bgId: compactHit ? compactHit.domBg : grp[0].domBg,
+      x: fx,
+      y: fy,
+      w: fw,
+      h: fh,
+      medH,
+      capH,
+      blobs,
+      fromPaddleFallback: true,
+    });
+  }
+  return out;
+}
+
 export async function ocrImage({ dataUrl, sourceLang, bubblesOnly = false }) {
   const langs = OCR_LANG_BY_SOURCE[sourceLang] || "eng";
   let worker = null;
@@ -2904,243 +3251,291 @@ export async function ocrImage({ dataUrl, sourceLang, bubblesOnly = false }) {
   const lightPass = detectByPolarity(data, lums, width, height, "light-on-dark");
   const allClusters = [...darkPass.clusters, ...lightPass.clusters];
 
+  // Process compact enclosed speech bubbles first (smallest area first) so tight bubbles
+  // always claim their DBNet text lines before surrounding giant artwork/speedline clusters.
+  const clusterPriority = (c) => {
+    if (c.mode !== "dark-on-light") return 2;
+    const bgA = darkPass.bgArea?.[c.bgId] || 0;
+    return !c.isMargin && bgA > 0 && bgA <= width * height * 0.14 ? 0 : 1;
+  };
+  allClusters.sort((a, b) => {
+    const pa = clusterPriority(a);
+    const pb = clusterPriority(b);
+    if (pa !== pb) return pa - pb;
+    return a.w * a.h - b.w * b.h;
+  });
+
   let paddleLines = null;
-  if (allClusters.length > 0) {
-    try {
-      paddleLines = await detectPageLines(canvas, width, height);
-    } catch {
-      paddleLines = null;
-    }
+  try {
+    paddleLines = await detectPageLines(canvas, width, height);
+  } catch {
+    paddleLines = null;
   }
 
   const bubbles = [];
   const accepted = [];
   const rawParts = [];
 
-  if (allClusters.length > 0) {
-    const claimedLines = new Set();
-    const pageState = { lockedRecKind: null, latinHits: 0 };
-    for (const cluster of allClusters) {
-      // Skip light-on-dark clusters that heavily overlap an already-accepted dark-on-light bubble
-      // (e.g. white halo outlines around black text on dark night skies).
-      if (cluster.mode === "light-on-dark" && bubbles.length) {
-        const cArea = Math.max(1, cluster.w * cluster.h);
-        const cx2 = cluster.x + cluster.w;
-        const cy2 = cluster.y + cluster.h;
-        const overlapsDark = bubbles.some((b) => {
-          const ix = Math.max(0, Math.min(cx2, b.x + b.width) - Math.max(cluster.x, b.x));
-          const iy = Math.max(0, Math.min(cy2, b.y + b.height) - Math.max(cluster.y, b.y));
-          return (ix * iy) / cArea >= 0.35;
-        });
-        if (overlapsDark) continue;
-      }
+  const claimedLines = new Set();
+  const pageState = { lockedRecKind: null, latinHits: 0 };
 
-      let crop = { pad: 0, scale: 1 };
-      let rawWords = [];
-
-      let skipCluster = false;
-      let allowTesseractFallback = !paddleLines;
-      if (paddleLines) {
-        try {
-          const pRes = await recognizeClusterWithPaddle(canvas, paddleLines, cluster, {
-            sourceLang,
-            claimedLines,
-            pageState,
-          });
-          if (pRes?.skippedClaimed) skipCluster = true;
-          else if (pRes?.words?.length) rawWords = pRes.words;
-          else if (pRes?.allowTesseractFallback) allowTesseractFallback = true;
-        } catch {
-          allowTesseractFallback = true;
-        }
-      }
-      if (skipCluster) continue;
-
-      if (!rawWords.length && allowTesseractFallback) {
-        const tess = await ensureTesseractWorker("6");
-        crop = cropCluster(data, lums, width, height, cluster);
-        let result = await tess.recognize(crop.dataUrl, {}, { tsv: true });
-        rawWords = boxesFromTsv(result?.data?.tsv || "", 0);
-        // For very short single-line enclosed bubbles (e.g. "I...", "Oh!"), retry with PSM 7 if PSM 6 failed.
-        const isShortSingleLine =
-          !cluster.isMargin &&
-          cluster.mode === "dark-on-light" &&
-          cluster.h <= cluster.medH * 1.65 &&
-          cluster.w <= cluster.medH * 3.2;
-        if (isShortSingleLine && (!rawWords.length || rawWords.every((w) => w.confidence < 45))) {
-          await ensureTesseractWorker("7");
-          const retry = await tess.recognize(crop.dataUrl, {}, { tsv: true });
-          await ensureTesseractWorker("6");
-          const retryWords = boxesFromTsv(retry?.data?.tsv || "", 0);
-          if (retryWords.length && retryWords.some((w) => w.confidence >= 45)) {
-            result = retry;
-            rawWords = retryWords;
-          }
-        }
-        // For slanted italic comic lettering with low confidence or stray digits/symbols, retry with
-        // gentle inverse-shear de-slant and keep it only if it preserves word count and improves quality.
-        const preSlant = cluster.mode === "dark-on-light" ? estimateSlant(cluster, width) : { medSlant: 0, rightLean: 0 };
-        const preClean = rawWords.length ? sanitizeClusterWords(rawWords, cluster.isMargin) : null;
-        const preText = preClean?.cleanWords?.length ? cleanBubbleText(preClean.cleanWords) : "";
-        if (
-          preSlant.medSlant >= 0.13 &&
-          preSlant.rightLean >= 0.55 &&
-          (!preClean?.cleanWords?.length || preClean.effectiveConfidence < 72 || /[$0-9]/.test(preText))
-        ) {
-          const deslantCrop = cropCluster(data, lums, width, height, cluster, { deslant: preSlant.medSlant });
-          const dRes = await tess.recognize(deslantCrop.dataUrl, {}, { tsv: true });
-          const dRaw = boxesFromTsv(dRes?.data?.tsv || "", 0);
-          const dClean = dRaw.length ? sanitizeClusterWords(dRaw, cluster.isMargin) : null;
-          const dText = dClean?.cleanWords?.length ? cleanBubbleText(dClean.cleanWords) : "";
-          const fewerGlitches = (dText.match(/[$0-9]/g) || []).length < (preText.match(/[$0-9]/g) || []).length;
-          if (
-            dClean?.cleanWords?.length &&
-            dClean.cleanWords.length >= (preClean?.cleanWords?.length || 0) &&
-            (fewerGlitches || dClean.effectiveConfidence > (preClean?.effectiveConfidence || 0) + 4)
-          ) {
-            crop = deslantCrop;
-            result = dRes;
-            rawWords = dRaw;
-          }
-        }
-      }
-      if (!rawWords.length) continue;
-      const { cleanWords: words, effectiveConfidence: confidence, rawNoiseRatio } = sanitizeClusterWords(
-        rawWords,
-        cluster.isMargin,
-      );
-      if (!words.length) continue;
-      // Reject trailing isolated single-digit noise sucked in from thought-bubble dots (e.g. "chocolates 4").
-      const text = cleanBubbleText(words).replace(/\s+[0-9]$/, "").trim();
-
-      let style = "normal";
-      let fillRgb = null;
-      let color = null;
-      if (cluster.mode === "light-on-dark") {
-        const cls = classifyLightOnDark(data, lums, width, height, cluster);
-        style = cls.style;
-        fillRgb = cls.fillRgb;
-        color = "#ffffff";
-      }
-
-      const bgAreaVal = cluster.mode === "dark-on-light" ? darkPass.bgArea?.[cluster.bgId] || 0 : 0;
-      const clusterArea = Math.max(1, cluster.w * cluster.h);
-      const isOpenPanel =
-        cluster.isMargin ||
-        (cluster.mode === "dark-on-light" &&
-          (bgAreaVal > clusterArea * 8 ||
-            (bgAreaVal > width * height * 0.11 && bgAreaVal > clusterArea * 2.0)));
-      if (isLikelySfx(text, isOpenPanel)) continue;
-      // Reject katakana/artwork noise misread as short words + digits in open panels (e.g. "wer 7. wer 7").
-      if (isOpenPanel && /\b[A-Za-z]{1,4}\s+\d\b/.test(text) && confidence < 86) continue;
-      if (!isPlausibleText(text, confidence, isOpenPanel, style, rawNoiseRatio)) continue;
-
-      const tight = tightenClusterToWords(cluster, words, crop.pad, crop.scale);
-      if (tight.mode === "dark-on-light") {
-        style = classifyDarkOnLight(lums, darkPass.bgId, darkPass.bgArea, width, height, tight);
-      }
-
-      // Always apply smart poster/sign filter first (skips wall posters, clipped signs, stickers).
-      if (isLikelyPosterOrSign(cluster, tight, text, confidence, style, isOpenPanel, rawNoiseRatio)) {
-        continue;
-      }
-
-      // Option 1: Strict "Speech Bubbles Only" mode keeps enclosed speech bubbles (normal white
-      // or inverted black) and skips floating narration, wall posters, signs, and background text.
-      if (bubblesOnly) {
-        const isCompactBubbleBg =
-          cluster.mode !== "dark-on-light" || !isOpenPanel || bgAreaVal <= width * height * 0.05;
-        const isEnclosedBubble =
-          !cluster.isMargin && isCompactBubbleBg && (style === "normal" || style === "inverted");
-        if (!isEnclosedBubble) continue;
-      }
-
-      // For clean enclosed bubbles, erase all original cluster blobs (including tiny ellipses "..." or
-      // thin italic "I" that Tesseract may not emit a TSV box for) while keeping artwork/icons untouched.
-      // Never expand open-panel non-bubble narrations across the panel background (prevents drifting onto artwork).
-      const isTrulyEnclosed = !cluster.isMargin && !isOpenPanel;
-      const inpaintStyle = style;
-      let renderStyle = style;
-      if (style === "halo" && analyzeOuterSurround(null, lums, width, height, tight).darkRatio >= 0.52) {
-        renderStyle = "inverted";
-        color = "#ffffff";
-      }
-      const eraseCluster =
-        isTrulyEnclosed && inpaintStyle === "normal" && rawNoiseRatio < 0.36
-          ? { ...tight, blobs: cluster.blobs }
-          : tight;
-      const bgMap = tight.mode === "dark-on-light" ? darkPass.bgId : lightPass.bgId;
-      let box;
-      if (tight.mode === "dark-on-light" && inpaintStyle === "normal" && isTrulyEnclosed) {
-        const expanded = expandInsideBg(bgMap, width, height, tight);
-        const tightArea = Math.max(1, tight.w * tight.h);
-        const exploded =
-          (tight.w >= 130 && expanded.width > tight.w * 2.15) ||
-          (tightArea >= 12000 && expanded.width * expanded.height > tightArea * 3.4);
-        box = exploded
-          ? {
-              x: Math.max(0, tight.x - 4),
-              y: Math.max(0, tight.y - 3),
-              width: Math.min(width - Math.max(0, tight.x - 4), tight.w + 8),
-              height: Math.min(height - Math.max(0, tight.y - 3), tight.h + 6),
-            }
-          : expanded;
-      } else if (inpaintStyle === "halo" || !isTrulyEnclosed) {
-        const padX = Math.min(6, Math.max(3, Math.round(tight.medH * 0.25)));
-        const padY = Math.min(5, Math.max(2, Math.round(tight.medH * 0.2)));
-        const bx = Math.max(0, tight.x - padX);
-        const by = Math.max(0, tight.y - padY);
-        box = {
-          x: bx,
-          y: by,
-          width: Math.min(width - bx, tight.w + padX * 2),
-          height: Math.min(height - by, tight.h + padY * 2),
-        };
-      } else {
-        box = { x: tight.x, y: tight.y, width: tight.w, height: tight.h };
-      }
-
-      // Skip overlapping duplicate across polarities (keep the higher-confidence / primary detection).
-      if (
-        bubbles.some(
-          (existing) =>
-            overlapRatio(existing, box) > 0.4 ||
-            (existing.text === text && overlapRatio(existing, box) > 0.08),
-        )
-      ) {
-        continue;
-      }
-
-      const slant = estimateSlant(tight, width);
-      const tightHeights = tight.blobs
-        .filter((bl) => bl.h >= 5 || bl.w >= 5)
-        .map((bl) => bl.h)
-        .sort((a, b) => a - b);
-      const tightMedH = tightHeights.length ? tightHeights[tightHeights.length >> 1] : tight.medH;
-      const tightCapCandidates = tightHeights.filter((h) => h >= Math.max(5, tightMedH * 0.72));
-      const tightCapH = tightCapCandidates.length
-        ? tightCapCandidates[Math.min(tightCapCandidates.length - 1, Math.floor(tightCapCandidates.length * 0.85))]
-        : tight.capH || tight.medH;
-
-      bubbles.push({
-        text,
-        x: Math.round(box.x),
-        y: Math.round(box.y),
-        width: Math.round(box.width),
-        height: Math.round(box.height),
-        glyphHeight: Math.round(tightCapH),
-        boldRatio: estimateStrokeBoldness(tight, width),
-        medSlant: slant.medSlant,
-        rightLean: slant.rightLean,
-        angleDeg: 0,
-        contour: null,
-        shape: "rect",
-        confidence,
-        style: renderStyle,
-        color,
+  const processCluster = async (cluster) => {
+    // Skip light-on-dark clusters that heavily overlap an already-accepted dark-on-light bubble
+    // (e.g. white halo outlines around black text on dark night skies).
+    if (cluster.mode === "light-on-dark" && bubbles.length) {
+      const cArea = Math.max(1, cluster.w * cluster.h);
+      const cx2 = cluster.x + cluster.w;
+      const cy2 = cluster.y + cluster.h;
+      const overlapsDark = bubbles.some((b) => {
+        const ix = Math.max(0, Math.min(cx2, b.x + b.width) - Math.max(cluster.x, b.x));
+        const iy = Math.max(0, Math.min(cy2, b.y + b.height) - Math.max(cluster.y, b.y));
+        return (ix * iy) / cArea >= 0.35;
       });
-      accepted.push({ cluster: eraseCluster, style: inpaintStyle, fillRgb });
-      rawParts.push(text);
+      if (overlapsDark) return;
+    }
+
+    let crop = { pad: 0, scale: 1 };
+    let rawWords = [];
+    let matchedPaddleLines = [];
+    let paddleLineBoxes = null;
+
+    let skipCluster = false;
+    let allowTesseractFallback = !paddleLines;
+    if (paddleLines) {
+      try {
+        const pRes = await recognizeClusterWithPaddle(canvas, paddleLines, cluster, {
+          sourceLang,
+          claimedLines,
+          pageState,
+        });
+        if (pRes?.skippedClaimed) skipCluster = true;
+        else if (pRes?.words?.length) {
+          rawWords = pRes.words;
+          matchedPaddleLines = pRes.matchedLines || [];
+          paddleLineBoxes = pRes.lineBoxes || null;
+        } else if (pRes?.allowTesseractFallback) allowTesseractFallback = true;
+      } catch {
+        allowTesseractFallback = true;
+      }
+    }
+    if (skipCluster) return;
+
+    if (!rawWords.length && allowTesseractFallback && !cluster.fromPaddleFallback) {
+      const tess = await ensureTesseractWorker("6");
+      crop = cropCluster(data, lums, width, height, cluster);
+      let result = await tess.recognize(crop.dataUrl, {}, { tsv: true });
+      rawWords = boxesFromTsv(result?.data?.tsv || "", 0);
+      // For very short single-line enclosed bubbles (e.g. "I...", "Oh!"), retry with PSM 7 if PSM 6 failed.
+      const isShortSingleLine =
+        !cluster.isMargin &&
+        cluster.mode === "dark-on-light" &&
+        cluster.h <= cluster.medH * 1.65 &&
+        cluster.w <= cluster.medH * 3.2;
+      if (isShortSingleLine && (!rawWords.length || rawWords.every((w) => w.confidence < 45))) {
+        await ensureTesseractWorker("7");
+        const retry = await tess.recognize(crop.dataUrl, {}, { tsv: true });
+        await ensureTesseractWorker("6");
+        const retryWords = boxesFromTsv(retry?.data?.tsv || "", 0);
+        if (retryWords.length && retryWords.some((w) => w.confidence >= 45)) {
+          result = retry;
+          rawWords = retryWords;
+        }
+      }
+      // For slanted italic comic lettering with low confidence or stray digits/symbols, retry with
+      // gentle inverse-shear de-slant and keep it only if it preserves word count and improves quality.
+      const preSlant = cluster.mode === "dark-on-light" ? estimateSlant(cluster, width) : { medSlant: 0, rightLean: 0 };
+      const preClean = rawWords.length ? sanitizeClusterWords(rawWords, cluster.isMargin) : null;
+      const preText = preClean?.cleanWords?.length ? cleanBubbleText(preClean.cleanWords) : "";
+      if (
+        preSlant.medSlant >= 0.13 &&
+        preSlant.rightLean >= 0.55 &&
+        (!preClean?.cleanWords?.length || preClean.effectiveConfidence < 72 || /[$0-9]/.test(preText))
+      ) {
+        const deslantCrop = cropCluster(data, lums, width, height, cluster, { deslant: preSlant.medSlant });
+        const dRes = await tess.recognize(deslantCrop.dataUrl, {}, { tsv: true });
+        const dRaw = boxesFromTsv(dRes?.data?.tsv || "", 0);
+        const dClean = dRaw.length ? sanitizeClusterWords(dRaw, cluster.isMargin) : null;
+        const dText = dClean?.cleanWords?.length ? cleanBubbleText(dClean.cleanWords) : "";
+        const fewerGlitches = (dText.match(/[$0-9]/g) || []).length < (preText.match(/[$0-9]/g) || []).length;
+        if (
+          dClean?.cleanWords?.length &&
+          dClean.cleanWords.length >= (preClean?.cleanWords?.length || 0) &&
+          (fewerGlitches || dClean.effectiveConfidence > (preClean?.effectiveConfidence || 0) + 4)
+        ) {
+          crop = deslantCrop;
+          result = dRes;
+          rawWords = dRaw;
+        }
+      }
+    }
+    if (!rawWords.length) return;
+    const { cleanWords: words, effectiveConfidence: confidence, rawNoiseRatio } = sanitizeClusterWords(
+      rawWords,
+      cluster.isMargin,
+    );
+    if (!words.length) return;
+    // Reject trailing isolated single-digit noise sucked in from thought-bubble dots (e.g. "chocolates 4").
+    const text = cleanBubbleText(words).replace(/\s+[0-9]$/, "").trim();
+
+    let style = "normal";
+    let fillRgb = null;
+    let color = null;
+    if (cluster.mode === "light-on-dark") {
+      const cls = classifyLightOnDark(data, lums, width, height, cluster);
+      style = cls.style;
+      fillRgb = cls.fillRgb;
+      color = "#ffffff";
+    }
+
+    const bgAreaVal = cluster.mode === "dark-on-light" ? darkPass.bgArea?.[cluster.bgId] || 0 : 0;
+    const clusterArea = Math.max(1, cluster.w * cluster.h);
+    const isOpenPanel =
+      cluster.isMargin ||
+      (cluster.mode === "dark-on-light" &&
+        (bgAreaVal > clusterArea * 8 ||
+          (bgAreaVal > width * height * 0.11 && bgAreaVal > clusterArea * 2.0)));
+    if (cluster.fromPaddleFallback && (confidence < 84 || rawNoiseRatio >= 0.12)) return;
+    if (isLikelySfx(text, isOpenPanel)) return;
+    // Reject katakana/artwork noise misread as short words + digits in open panels (e.g. "wer 7. wer 7").
+    if (isOpenPanel && /\b[A-Za-z]{1,4}\s+\d\b/.test(text) && confidence < 86) return;
+    if (!isPlausibleText(text, confidence, isOpenPanel, style, rawNoiseRatio)) return;
+
+    const tight = tightenClusterToWords(cluster, words, crop.pad, crop.scale);
+    if (tight.mode === "dark-on-light") {
+      style = classifyDarkOnLight(lums, darkPass.bgId, darkPass.bgArea, width, height, tight);
+    }
+
+    // Always apply smart poster/sign filter first (skips wall posters, clipped signs, stickers).
+    if (isLikelyPosterOrSign(cluster, tight, text, confidence, style, isOpenPanel, rawNoiseRatio)) {
+      return;
+    }
+
+    // Option 1: Strict "Speech Bubbles Only" mode keeps enclosed speech bubbles (normal white
+    // or inverted black) and skips floating narration, wall posters, signs, and background text.
+    if (bubblesOnly) {
+      const isCompactBubbleBg =
+        cluster.mode !== "dark-on-light" || !isOpenPanel || bgAreaVal <= width * height * 0.05;
+      const isEnclosedBubble =
+        !cluster.isMargin && isCompactBubbleBg && (style === "normal" || style === "inverted");
+      if (!isEnclosedBubble) return;
+    }
+
+    // For clean enclosed bubbles, erase all original cluster blobs (including tiny ellipses "..." or
+    // thin italic "I" that Tesseract may not emit a TSV box for) while keeping artwork/icons untouched.
+    // Never expand open-panel non-bubble narrations across the panel background (prevents drifting onto artwork).
+    const isTrulyEnclosed = !cluster.isMargin && !isOpenPanel;
+    const inpaintStyle = style;
+    let renderStyle = style;
+    if (style === "halo" && analyzeOuterSurround(null, lums, width, height, tight).darkRatio >= 0.52) {
+      renderStyle = "inverted";
+      color = "#ffffff";
+    }
+    const eraseCluster =
+      isTrulyEnclosed && inpaintStyle === "normal" && rawNoiseRatio < 0.36
+        ? { ...tight, blobs: cluster.blobs }
+        : tight;
+    const bgMap = tight.mode === "dark-on-light" ? darkPass.bgId : lightPass.bgId;
+    let box;
+    if (tight.mode === "dark-on-light" && inpaintStyle === "normal" && isTrulyEnclosed) {
+      const expanded = expandInsideBg(bgMap, width, height, tight);
+      const tightArea = Math.max(1, tight.w * tight.h);
+      const exploded =
+        (tight.w >= 130 && expanded.width > tight.w * 2.15) ||
+        (tightArea >= 12000 && expanded.width * expanded.height > tightArea * 3.4);
+      box = exploded
+        ? {
+            x: Math.max(0, tight.x - 4),
+            y: Math.max(0, tight.y - 3),
+            width: Math.min(width - Math.max(0, tight.x - 4), tight.w + 8),
+            height: Math.min(height - Math.max(0, tight.y - 3), tight.h + 6),
+          }
+        : expanded;
+    } else if (inpaintStyle === "halo" || !isTrulyEnclosed) {
+      const padX = Math.min(6, Math.max(3, Math.round(tight.medH * 0.25)));
+      const padY = Math.min(5, Math.max(2, Math.round(tight.medH * 0.2)));
+      const bx = Math.max(0, tight.x - padX);
+      const by = Math.max(0, tight.y - padY);
+      box = {
+        x: bx,
+        y: by,
+        width: Math.min(width - bx, tight.w + padX * 2),
+        height: Math.min(height - by, tight.h + padY * 2),
+      };
+    } else {
+      box = { x: tight.x, y: tight.y, width: tight.w, height: tight.h };
+    }
+
+    // Skip overlapping duplicate across polarities (keep the higher-confidence / primary detection).
+    if (
+      bubbles.some(
+        (existing) =>
+          overlapRatio(existing, box) > 0.4 ||
+          (existing.text === text && overlapRatio(existing, box) > 0.08),
+      )
+    ) {
+      return;
+    }
+
+    const slant = estimateSlant(tight, width);
+    const tightHeights = tight.blobs
+      .filter((bl) => bl.h >= 5 || bl.w >= 5)
+      .map((bl) => bl.h)
+      .sort((a, b) => a - b);
+    const tightMedH = tightHeights.length ? tightHeights[tightHeights.length >> 1] : tight.medH;
+    const tightCapCandidates = tightHeights.filter((h) => h >= Math.max(5, tightMedH * 0.72));
+    const tightCapH = tightCapCandidates.length
+      ? tightCapCandidates[Math.min(tightCapCandidates.length - 1, Math.floor(tightCapCandidates.length * 0.85))]
+      : tight.capH || tight.medH;
+
+    bubbles.push({
+      text,
+      x: Math.round(box.x),
+      y: Math.round(box.y),
+      width: Math.round(box.width),
+      height: Math.round(box.height),
+      glyphHeight: Math.round(tightCapH),
+      boldRatio: estimateStrokeBoldness(tight, width),
+      medSlant: slant.medSlant,
+      rightLean: slant.rightLean,
+      angleDeg: 0,
+      contour: null,
+      shape: "rect",
+      confidence,
+      style: renderStyle,
+      color,
+    });
+    accepted.push({
+      cluster: eraseCluster,
+      style: inpaintStyle,
+      fillRgb,
+      isOpenPanel,
+      lineBoxes: paddleLineBoxes,
+    });
+    rawParts.push(text);
+    // Commit claimed DBNet lines ONLY after the bubble is actually accepted so rejected
+    // artwork clusters can never steal lines from a real enclosed speech bubble.
+    for (const l of matchedPaddleLines) claimedLines.add(l);
+  };
+
+  for (const cluster of allClusters) {
+    await processCluster(cluster);
+  }
+
+  // Second pass: recover any irregular-shape speech bubbles (cloud, spiky, starburst, fused bold)
+  // detected by PP-OCRv5 DBNet that detectByPolarity's connected-component pass skipped.
+  if (paddleLines?.length) {
+    const fallbackClusters = buildUnclaimedPaddleClusters(
+      paddleLines,
+      claimedLines,
+      bubbles,
+      lums,
+      darkPass.bgId,
+      darkPass.bgArea,
+      width,
+      height,
+    );
+    for (const cluster of fallbackClusters) {
+      await processCluster(cluster);
     }
   }
 

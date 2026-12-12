@@ -37,7 +37,7 @@ const CSS = `${UI_THEME_CSS}
   overflow: hidden;
   pointer-events: auto;
   cursor: pointer;
-  font-family: var(--mt-family);
+  font-family: var(--mt-family) !important;
   font-size: var(--mt-font);
   font-weight: 400;
   line-height: 1.15;
@@ -56,12 +56,14 @@ const CSS = `${UI_THEME_CSS}
   justify-content: center;
   width: 100%;
   max-width: 100%;
+  font-family: var(--mt-family) !important;
   word-break: normal;
   overflow-wrap: normal;
   hyphens: none;
 }
 .mt-line {
   display: block;
+  font-family: var(--mt-family) !important;
   white-space: nowrap;
 }
 .mt-layer[data-view="original"] .mt-inpaint,
@@ -343,7 +345,7 @@ export function injectStyles() {
 @font-face {
   font-family: "MT Bangers";
   font-style: normal;
-  font-weight: 400;
+  font-weight: 400 800;
   font-display: swap;
   src: url("${chrome.runtime.getURL("vendor/fonts/bangers.woff2")}") format("woff2");
 }
@@ -364,7 +366,7 @@ export function injectStyles() {
 @font-face {
   font-family: "MT CC Wild Words";
   font-style: normal;
-  font-weight: 400;
+  font-weight: 400 800;
   font-display: swap;
   src: url("${chrome.runtime.getURL("vendor/fonts/cc-wild-words-roman.ttf")}") format("truetype");
 }
@@ -385,7 +387,7 @@ export function injectStyles() {
 @font-face {
   font-family: "MT Komika Axis";
   font-style: normal;
-  font-weight: 400;
+  font-weight: 400 800;
   font-display: swap;
   src: url("${chrome.runtime.getURL("vendor/fonts/komika-axis.ttf")}") format("truetype");
 }
@@ -421,8 +423,73 @@ export function resolveFontFamily(key) {
   return map[key] || map["wild-words"];
 }
 
+const FONT_SPECS_BY_KEY = {
+  "wild-words": [
+    { family: "MT CC Wild Words", path: "vendor/fonts/cc-wild-words-roman.ttf", descriptors: { style: "normal", weight: "400" } },
+    { family: "MT CC Wild Words", path: "vendor/fonts/cc-wild-words-roman.ttf", descriptors: { style: "normal", weight: "700" } },
+    { family: "MT CC Wild Words", path: "vendor/fonts/cc-wild-words-roman.ttf", descriptors: { style: "normal", weight: "800" } },
+    { family: "MT CC Wild Words", path: "vendor/fonts/cc-wild-words-italic.ttf", descriptors: { style: "italic", weight: "400" } },
+    { family: "MT CC Wild Words", path: "vendor/fonts/cc-wild-words-bold-italic.ttf", descriptors: { style: "italic", weight: "700" } },
+    { family: "MT CC Wild Words", path: "vendor/fonts/cc-wild-words-bold-italic.ttf", descriptors: { style: "italic", weight: "800" } },
+  ],
+  bangers: [
+    { family: "MT Bangers", path: "vendor/fonts/bangers.woff2", descriptors: { style: "normal", weight: "400" } },
+    { family: "MT Bangers", path: "vendor/fonts/bangers.woff2", descriptors: { style: "normal", weight: "700" } },
+    { family: "MT Bangers", path: "vendor/fonts/bangers.woff2", descriptors: { style: "normal", weight: "800" } },
+  ],
+  "comic-neue": [
+    { family: "MT Comic Neue", path: "vendor/fonts/comic-neue-400.woff2", descriptors: { style: "normal", weight: "400" } },
+    { family: "MT Comic Neue", path: "vendor/fonts/comic-neue-700.woff2", descriptors: { style: "normal", weight: "700" } },
+    { family: "MT Comic Neue", path: "vendor/fonts/comic-neue-700.woff2", descriptors: { style: "normal", weight: "800" } },
+  ],
+  "komika-axis": [
+    { family: "MT Komika Axis", path: "vendor/fonts/komika-axis.ttf", descriptors: { style: "normal", weight: "400" } },
+    { family: "MT Komika Axis", path: "vendor/fonts/komika-axis.ttf", descriptors: { style: "normal", weight: "700" } },
+    { family: "MT Komika Axis", path: "vendor/fonts/komika-axis.ttf", descriptors: { style: "normal", weight: "800" } },
+  ],
+};
+
+const loadedFontPromises = new Map();
+
+// Load bundled fonts via ArrayBuffer + FontFace API so strict site CSP font-src rules
+// (e.g. mangaplus.shueisha.co.jp blocking chrome-extension: @font-face URLs) cannot block them.
+export function ensureFontsLoaded(fontKey = "wild-words") {
+  const key = FONT_SPECS_BY_KEY[fontKey] ? fontKey : fontKey === "noto-sans" ? null : "wild-words";
+  if (!key || typeof FontFace === "undefined" || !document.fonts?.add || !chrome?.runtime?.getURL) {
+    return Promise.resolve();
+  }
+  if (loadedFontPromises.has(key)) return loadedFontPromises.get(key);
+  const specs = FONT_SPECS_BY_KEY[key];
+  const uniquePaths = [...new Set(specs.map((s) => s.path))];
+  const task = Promise.all(
+    uniquePaths.map(async (p) => {
+      const res = await fetch(chrome.runtime.getURL(p));
+      if (!res.ok) throw new Error(`Font fetch failed: ${p} (${res.status})`);
+      return [p, await res.arrayBuffer()];
+    }),
+  )
+    .then(async (entries) => {
+      const byPath = new Map(entries);
+      await Promise.all(
+        specs.map(async (spec) => {
+          const buf = byPath.get(spec.path);
+          if (!buf) return;
+          const face = new FontFace(spec.family, buf.slice(0), spec.descriptors);
+          const loaded = await face.load();
+          document.fonts.add(loaded);
+        }),
+      );
+    })
+    .catch(() => {
+      loadedFontPromises.delete(key);
+    });
+  loadedFontPromises.set(key, task);
+  return task;
+}
+
 export function applyFontSettings(root, settings) {
-  const family = resolveFontFamily(settings?.[PREFERENCE_KEY.FONT_FAMILY]);
+  const fontKey = settings?.[PREFERENCE_KEY.FONT_FAMILY];
+  const family = resolveFontFamily(fontKey);
   const fontSizeOverride = settings?.[PREFERENCE_KEY.FONT_SIZE];
   for (const node of [root, ...document.querySelectorAll(".mt-layer")]) {
     node.style.setProperty("--mt-family", family);
@@ -434,7 +501,7 @@ export function applyFontSettings(root, settings) {
   };
   refitAll();
   const primary = family.split(",")[0]?.trim();
-  const loaders = [document.fonts?.ready];
+  const loaders = [ensureFontsLoaded(fontKey), document.fonts?.ready];
   if (primary && document.fonts?.load) {
     loaders.push(
       document.fonts.load(`400 16px ${primary}`).catch(() => {}),
@@ -464,9 +531,27 @@ export function createImageLayer(el, settings) {
   layer.style.setProperty("--mt-family", resolveFontFamily(settings?.[PREFERENCE_KEY.FONT_FAMILY]));
   (document.body || document.documentElement).appendChild(layer);
 
+  const isHiddenInDom = () => {
+    let cur = el;
+    let depth = 0;
+    while (cur && cur !== document.documentElement && depth < 8) {
+      const cs = getComputedStyle(cur);
+      if (cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity) <= 0.05) {
+        return true;
+      }
+      cur = cur.parentElement;
+      depth += 1;
+    }
+    return false;
+  };
+
   const place = () => {
+    if (!el.isConnected) {
+      layer.hidden = true;
+      return;
+    }
     const rect = el.getBoundingClientRect();
-    if (!rect.width || !rect.height) {
+    if (!rect.width || !rect.height || isHiddenInDom()) {
       layer.hidden = true;
       return;
     }

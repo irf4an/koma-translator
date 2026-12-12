@@ -113,3 +113,45 @@ await test("inferDefaultTargetLang returns a valid language code", () => {
   const lang = inferDefaultTargetLang();
   assert.ok(lang === "id" || lang === "en");
 });
+
+await test("translateTexts falls back across gtx 429 -> client=at 429 -> MyMemory 200", async () => {
+  const origFetch = globalThis.fetch;
+  const seenUrls = [];
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    seenUrls.push(u);
+    if (u.includes("translate.googleapis.com") || u.includes("translate.google.com")) {
+      return { ok: false, status: 429, json: async () => ({}) };
+    }
+    if (u.includes("api.mymemory.translated.net")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          responseStatus: 200,
+          quotaFinished: false,
+          responseData: { translatedText: "[[0]] Mundur!\n[[1]] Hati-hati!" },
+        }),
+      };
+    }
+    return { ok: false, status: 500, json: async () => ({}) };
+  };
+  try {
+    const out = await translateTexts(
+      [
+        { text: "Stay back!", style: "normal" },
+        { text: "Watch out!", style: "normal" },
+      ],
+      { from: "en", to: "id" },
+    );
+    assert.ok(seenUrls.some((u) => u.includes("translate.googleapis.com")));
+    assert.ok(seenUrls.some((u) => u.includes("translate.google.com")));
+    assert.ok(seenUrls.some((u) => u.includes("api.mymemory.translated.net")));
+    assert.deepEqual(
+      out.map((b) => b.translated),
+      ["Mundur!", "Hati-hati!"],
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

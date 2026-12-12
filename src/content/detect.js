@@ -18,6 +18,28 @@ function isPlaceholderSrc(src) {
   return false;
 }
 
+function isUiOverlayOrHidden(el, rect) {
+  const limit = minSide();
+  // Desktop manga pages are never tiny <=200x200 UI icons/toasts (e.g. Manga Plus 140x140 mode toast).
+  if (limit >= MIN_LENGTH_OF_IMAGE && rect.width < 200 && rect.height < 200) return true;
+
+  const vw = window.innerWidth || 1280;
+  const vh = window.innerHeight || 720;
+  let cur = el;
+  while (cur && cur !== document.documentElement) {
+    const cs = getComputedStyle(cur);
+    if (cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity) <= 0.05) {
+      return true;
+    }
+    if (cs.position === "fixed" || cs.position === "sticky") {
+      const cr = cur.getBoundingClientRect();
+      if (cr.width < vw * 0.5 || cr.height < vh * 0.5) return true;
+    }
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
 function isVisible(img) {
   if (!img.isConnected) return false;
   const rect = img.getBoundingClientRect();
@@ -26,8 +48,7 @@ function isVisible(img) {
   const limit = minSide();
   if (pageWidth < limit || pageHeight < limit) return false;
   if (rect.width < limit / 2 || rect.height < limit / 2) return false;
-  const style = getComputedStyle(img);
-  return style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity) > 0.05;
+  return !isUiOverlayOrHidden(img, rect);
 }
 
 function backgroundImageUrl(el) {
@@ -44,8 +65,7 @@ function isVisibleCanvas(canvas) {
   const limit = minSide();
   if (canvas.width < limit || canvas.height < limit) return false;
   if (rect.width < limit / 2 || rect.height < limit / 2) return false;
-  const style = getComputedStyle(canvas);
-  return style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity) > 0.05;
+  return !isUiOverlayOrHidden(canvas, rect);
 }
 
 export function isTargetReady(target) {

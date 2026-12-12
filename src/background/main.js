@@ -271,7 +271,45 @@ async function handleByokRequest(message, sender) {
   return { ok: true, result };
 }
 
+const ALLOWED_TRANSLATE_ORIGINS = new Set([
+  "https://translate.googleapis.com",
+  "https://translate.google.com",
+  "https://clients5.google.com",
+  "https://api.mymemory.translated.net",
+]);
+
+async function handleTranslateFetch(payload) {
+  const url = String(payload?.url || "");
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error("Invalid translate URL");
+  }
+  if (!ALLOWED_TRANSLATE_ORIGINS.has(parsed.origin)) {
+    throw new Error("Disallowed translate origin");
+  }
+  const method = payload?.method === "POST" ? "POST" : "GET";
+  const init = { method, credentials: "omit" };
+  if (method === "POST" && typeof payload?.body === "string") {
+    init.body = payload.body;
+    init.headers = { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" };
+  }
+  const response = await fetch(url, init);
+  if (!response.ok) {
+    return { ok: false, status: response.status, error: `Translate HTTP ${response.status}` };
+  }
+  const json = await response.json();
+  return { ok: true, status: response.status, json };
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.target === "background" && message.type === MESSAGE.TRANSLATE_FETCH) {
+    handleTranslateFetch(message.payload)
+      .then((response) => sendResponse(response))
+      .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
+    return true;
+  }
   if (message?.target === "background" && message.type === MESSAGE.OFFSCREEN_OCR) {
     handleOcrRequest(message, sender)
       .then((response) => sendResponse(response))

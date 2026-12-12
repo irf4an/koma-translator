@@ -47,7 +47,7 @@
   ],
   "web_accessible_resources": [
     {
-      "resources": ["vendor/**", "img/**"],
+      "resources": ["vendor/*", "vendor/fonts/*", "img/*"],
       "matches": ["<all_urls>"]
     }
   ],

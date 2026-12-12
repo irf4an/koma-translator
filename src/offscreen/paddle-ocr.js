@@ -591,10 +591,13 @@ export async function recognizeClusterWithPaddle(
   let targetLines = splitMatched.length ? mergeHorizontalFragmentsInCluster(splitMatched) : [];
 
   // Recover short/single-character rows (such as a standalone "I" at the top of a bubble)
-  // that page-scale DBNet detection can skip, using foreground blobs already inside the cluster.
+  // that page-scale DBNet detection can skip, using dark ink blobs already inside the cluster.
   if (targetLines.length && Array.isArray(cluster.blobs) && cluster.blobs.length) {
+    const refH = Math.max(6, cluster.capH || cluster.medH || 12);
+    const minRecovH = Math.max(5, refH * 0.45);
     const uncovered = cluster.blobs.filter((blob) => {
-      if (blob.h < 5 || blob.w < 2) return false;
+      if (blob.h < minRecovH || blob.w < 2) return false;
+      if (cluster.mode === "dark-on-light" && blob.avgFg != null && blob.avgFg >= 150) return false;
       const by1 = blob.y;
       const by2 = blob.y + blob.h;
       return !targetLines.some((line) => {
@@ -705,8 +708,12 @@ export async function recognizeClusterWithPaddle(
     }
   }
 
-  if (words.length && claimedLines) {
-    for (const l of matched) claimedLines.add(l);
-  }
-  return { words: words.length ? words : null, skippedClaimed: false, allowTesseractFallback: false };
+  // Return matchedLines to caller so ocrImage commits claimedLines only after the bubble is accepted.
+  return {
+    words: words.length ? words : null,
+    matchedLines: matched,
+    lineBoxes: targetLines,
+    skippedClaimed: false,
+    allowTesseractFallback: false,
+  };
 }

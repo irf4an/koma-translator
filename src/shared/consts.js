@@ -152,6 +152,7 @@ export const MESSAGE = {
   TOGGLE_SITE: "toggle_site",
   GET_STATE: "get_state",
   TRANSLATE_IMAGE: "translate_image",
+  TRANSLATE_FETCH: "translate_fetch",
   FETCH_IMAGE: "fetch_image",
   CANCEL_ALL: "cancel_all",
   OFFSCREEN_OCR: "offscreen_ocr",
