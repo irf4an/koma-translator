@@ -31,13 +31,14 @@ import {
   fitBubbleFonts,
   renderTranslatedImageBlob,
   attachTooltip,
+  attachBubbleToggle,
   createBadge,
   statusText,
 } from "./overlay.js";
 import { translateTexts, isRtl } from "./translate.js";
 
 const OWNER_ID = `mt-${Math.random().toString(36).slice(2, 10)}`;
-const CACHE_PREFIX = "mt-cache-v22:";
+const CACHE_PREFIX = "mt-cache-v24:";
 const ANY_CACHE_PREFIX = /^mt-cache-v\d+:/;
 const MAX_CACHE_ENTRIES = 30;
 const LOOKAHEAD_PAGES = 1;
@@ -295,12 +296,18 @@ async function downloadTarget(target) {
   if (!overlay?.renderMeta) return;
   overlay.actions?.setDownloading(true);
   try {
-    const { entries, sourceWidth, sourceHeight, inpaintDataUrl } = overlay.renderMeta;
+    const { entries, sourceWidth, sourceHeight, inpaintDataUrl, restoredIndices } = overlay.renderMeta;
+    const activeEntries = restoredIndices?.size
+      ? entries.filter((_, i) => !restoredIndices.has(i))
+      : entries;
     const baseSource = await fetchCleanBaseImage(target);
-    const inpaintImg = inpaintDataUrl ? await loadImageElement(inpaintDataUrl) : null;
+    let inpaintSource = inpaintDataUrl ? await loadImageElement(inpaintDataUrl) : null;
+    if (inpaintSource && restoredIndices?.size) {
+      inpaintSource = buildPunchedInpaintCanvas(inpaintSource, sourceWidth, sourceHeight, entries, restoredIndices);
+    }
     await document.fonts?.ready?.catch(() => {});
     const fontFamily = resolveFontFamily(state.settings?.[PREFERENCE_KEY.FONT_FAMILY]);
-    const blob = await renderTranslatedImageBlob(baseSource, inpaintImg, entries, {
+    const blob = await renderTranslatedImageBlob(baseSource, inpaintSource, activeEntries, {
       sourceWidth,
       sourceHeight,
       fontFamily,
@@ -379,9 +386,12 @@ async function handleTarget(target, { force = false, background = false } = {}) 
     const useByok =
       state.settings[PREFERENCE_KEY.ENGINE_MODE] === "byok" &&
       Boolean(state.settings[PREFERENCE_KEY.BYOK_API_KEY]?.trim());
+    const bubblesOnly = Boolean(state.settings[PREFERENCE_KEY.BUBBLES_ONLY]);
     const engineTag = useByok
       ? `byok:${state.settings[PREFERENCE_KEY.BYOK_PROVIDER] || "gemini"}:${state.settings[PREFERENCE_KEY.BYOK_MODEL] || ""}`
-      : "local";
+      : bubblesOnly
+        ? "local:bubbles"
+        : "local";
 
     let dataUrl = null;
     try {
@@ -464,6 +474,7 @@ async function handleTarget(target, { force = false, background = false } = {}) 
                 width: scaled.width,
                 height: scaled.height,
                 sourceLang: from,
+                bubblesOnly,
               },
             },
             (response) => {
@@ -507,6 +518,25 @@ async function handleTarget(target, { force = false, background = false } = {}) 
   }
 }
 
+function buildPunchedInpaintCanvas(inpaintImg, sourceWidth, sourceHeight, entries, restoredIndices) {
+  const canvas = document.createElement("canvas");
+  canvas.width = sourceWidth;
+  canvas.height = sourceHeight;
+  const ctx = canvas.getContext("2d");
+  ctx.drawImage(inpaintImg, 0, 0, sourceWidth, sourceHeight);
+  for (const idx of restoredIndices) {
+    const e = entries[idx];
+    if (!e) continue;
+    const pad = e.style === "halo" || e.style === "sfx" ? 12 : 6;
+    const x = Math.max(0, Math.floor(e.x - pad));
+    const y = Math.max(0, Math.floor(e.y - pad));
+    const w = Math.min(sourceWidth - x, Math.ceil(e.width + pad * 2));
+    const h = Math.min(sourceHeight - y, Math.ceil(e.height + pad * 2));
+    ctx.clearRect(x, y, w, h);
+  }
+  return canvas;
+}
+
 function drawOverlay(target, entries, { sourceWidth, sourceHeight, inpaintDataUrl = null, signature = "" }) {
   clearTargetOverlay(target.el);
   const settings = state.settings;
@@ -518,6 +548,8 @@ function drawOverlay(target, entries, { sourceWidth, sourceHeight, inpaintDataUr
   container.style.cssText = `position:absolute;inset:0;pointer-events:none;`;
   container.dataset.mtOverlay = OWNER_ID;
 
+  let maskNode = null;
+  let loadedInpaintImg = null;
   if (inpaintDataUrl) {
     const maskImg = document.createElement("img");
     maskImg.className = "mt-inpaint";
@@ -525,7 +557,25 @@ function drawOverlay(target, entries, { sourceWidth, sourceHeight, inpaintDataUr
     maskImg.src = inpaintDataUrl;
     maskImg.alt = "";
     container.appendChild(maskImg);
+    maskNode = maskImg;
   }
+
+  const restoredIndices = new Set();
+  const syncInpaintMask = async () => {
+    if (!inpaintDataUrl || !maskNode) return;
+    if (!loadedInpaintImg) {
+      try {
+        loadedInpaintImg = await loadImageElement(inpaintDataUrl);
+      } catch {
+        return;
+      }
+    }
+    const punched = buildPunchedInpaintCanvas(loadedInpaintImg, sourceWidth, sourceHeight, entries, restoredIndices);
+    punched.className = "mt-inpaint";
+    punched.dataset.mtOwner = OWNER_ID;
+    maskNode.replaceWith(punched);
+    maskNode = punched;
+  };
 
   const items = entries.map((entry) => ({
     text: entry.translated || entry.text,
@@ -575,6 +625,12 @@ function drawOverlay(target, entries, { sourceWidth, sourceHeight, inpaintDataUr
   markTarget(target.el, OWNER_ID);
 
   const hideTooltip = attachTooltip(container);
+  attachBubbleToggle(container, (idx, isOriginal) => {
+    if (isOriginal) restoredIndices.add(idx);
+    else restoredIndices.delete(idx);
+    hideTooltip();
+    syncInpaintMask();
+  });
   state.overlays.set(target.el, {
     container,
     layerHandle,
@@ -582,7 +638,7 @@ function drawOverlay(target, entries, { sourceWidth, sourceHeight, inpaintDataUr
     actions,
     hasBubbles: true,
     signature: signature || targetSignature(target),
-    renderMeta: { entries, sourceWidth, sourceHeight, inpaintDataUrl },
+    renderMeta: { entries, sourceWidth, sourceHeight, inpaintDataUrl, restoredIndices },
   });
 }
 
@@ -812,7 +868,8 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
     changes[PREFERENCE_KEY.FROM_LANG] ||
     changes[PREFERENCE_KEY.ENGINE_MODE] ||
     changes[PREFERENCE_KEY.BYOK_PROVIDER] ||
-    changes[PREFERENCE_KEY.BYOK_MODEL]
+    changes[PREFERENCE_KEY.BYOK_MODEL] ||
+    changes[PREFERENCE_KEY.BUBBLES_ONLY]
   ) {
     const host = hostOf(location.href);
     const allowed = host ? await isAllowed(host) : false;

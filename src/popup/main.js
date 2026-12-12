@@ -239,6 +239,10 @@ async function render(root) {
       el("span", {}, t("tooltipsLabel")),
       el("span", { className: "info-btn", title: t("tooltipsHint") }, svgIcon(ICON.info)),
     ]);
+    const bubblesOnlyLabel = el("span", { className: "label-with-info" }, [
+      el("span", {}, t("bubblesOnly")),
+      el("span", { className: "info-btn", title: t("bubblesOnlyHint") }, svgIcon(ICON.info)),
+    ]);
 
     const isByok = settings[PREFERENCE_KEY.ENGINE_MODE] === "byok";
     const providerKey = settings[PREFERENCE_KEY.BYOK_PROVIDER] || "gemini";
@@ -456,6 +460,13 @@ async function render(root) {
             toggleSwitch(settings[PREFERENCE_KEY.SHOW_RETRANSLATE_BUTTON], {
               label: t("retranslateButton"),
               onChange: (checked) => setSettings({ [PREFERENCE_KEY.SHOW_RETRANSLATE_BUTTON]: checked }),
+            }),
+          ),
+          settingRow(
+            bubblesOnlyLabel,
+            toggleSwitch(Boolean(settings[PREFERENCE_KEY.BUBBLES_ONLY]), {
+              label: t("bubblesOnly"),
+              onChange: (checked) => setSettings({ [PREFERENCE_KEY.BUBBLES_ONLY]: checked }),
             }),
           ),
         ],

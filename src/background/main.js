@@ -97,19 +97,7 @@ chrome.tabs.onUpdated.addListener((_tabId, info, tab) => {
 let nextRuleId = 1000;
 const refererHosts = new Set();
 
-async function fetchWithReferer(url, referer) {
-  let origin = "";
-  let host = "";
-  try {
-    if (referer) origin = new URL(referer).origin + "/";
-    host = new URL(url).hostname;
-  } catch {}
-
-  if (!host || !origin || !chrome.declarativeNetRequest || !refererHosts.has(host)) {
-    const direct = await fetch(url);
-    if (direct.ok || !origin || !host || !chrome.declarativeNetRequest) return direct;
-  }
-
+async function fetchWithDnrHeaders(url, host, refererValue) {
   const ruleId = nextRuleId++;
   if (nextRuleId > 9999) nextRuleId = 1000;
   await chrome.declarativeNetRequest.updateSessionRules({
@@ -120,7 +108,10 @@ async function fetchWithReferer(url, referer) {
         priority: 1,
         action: {
           type: "modifyHeaders",
-          requestHeaders: [{ header: "Referer", operation: "set", value: origin }],
+          requestHeaders: [
+            { header: "Referer", operation: "set", value: refererValue },
+            { header: "Accept", operation: "set", value: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8" },
+          ],
         },
         condition: {
           requestDomains: [host],
@@ -130,34 +121,98 @@ async function fetchWithReferer(url, referer) {
       },
     ],
   });
-  let response;
   try {
-    response = await fetch(url, { cache: "no-store" });
-    if (response.ok) refererHosts.add(host);
+    return await fetch(url, { credentials: "include", cache: "no-store" });
   } finally {
     await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [ruleId] }).catch(() => {});
+  }
+}
+
+function isHtmlResponse(response) {
+  const ct = (response.headers?.get("content-type") || "").toLowerCase();
+  return ct.includes("text/html") || ct.includes("application/xhtml");
+}
+
+async function fetchWithReferer(url, referer) {
+  let origin = "";
+  let host = "";
+  try {
+    if (referer) origin = new URL(referer).origin + "/";
+    host = new URL(url).hostname;
+  } catch {}
+
+  if (!host || !origin || !chrome.declarativeNetRequest || !refererHosts.has(host)) {
+    const direct = await fetch(url, { credentials: "include", cache: "force-cache" });
+    if ((direct.ok && !isHtmlResponse(direct)) || !origin || !host || !chrome.declarativeNetRequest) {
+      return direct;
+    }
+  }
+
+  let response = await fetchWithDnrHeaders(url, host, origin);
+  if ((!response.ok || isHtmlResponse(response)) && referer && referer !== origin) {
+    response = await fetchWithDnrHeaders(url, host, referer);
+  }
+  if (response.ok && !isHtmlResponse(response)) {
+    refererHosts.add(host);
   }
   return response;
 }
 
+function sniffImageMime(bytes, rawMime = "") {
+  if (bytes.length >= 4) {
+    if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return "image/png";
+    if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+    if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) return "image/gif";
+    if (
+      bytes.length >= 12 &&
+      bytes[0] === 0x52 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x46 &&
+      bytes[3] === 0x46 &&
+      bytes[8] === 0x57 &&
+      bytes[9] === 0x45 &&
+      bytes[10] === 0x42 &&
+      bytes[11] === 0x50
+    ) {
+      return "image/webp";
+    }
+    if (
+      bytes.length >= 12 &&
+      bytes[4] === 0x66 &&
+      bytes[5] === 0x74 &&
+      bytes[6] === 0x79 &&
+      bytes[7] === 0x70
+    ) {
+      const brand = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]);
+      if (brand === "avif" || brand === "avis" || brand === "mif1" || brand === "msf1") return "image/avif";
+    }
+  }
+  const clean = String(rawMime || "").split(";")[0].trim().toLowerCase();
+  if (clean === "image/jpg") return "image/jpeg";
+  if (clean.startsWith("image/")) return clean;
+  return "";
+}
+
 async function blobToDataUrl(blob, fallbackMime = "image/jpeg") {
   const bytes = new Uint8Array(await blob.arrayBuffer());
+  if (!bytes.length) throw new Error("Empty image response (0 bytes)");
+  const mime = sniffImageMime(bytes, blob.type);
+  if (!mime) {
+    const preview = new TextDecoder("utf-8", { fatal: false }).decode(bytes.subarray(0, 48)).replace(/\s+/g, " ").trim();
+    throw new Error(`Non-image response (${blob.type || "unknown"}, ${bytes.length}B: ${preview.slice(0, 32)})`);
+  }
   let binary = "";
   const chunk = 0x8000;
   for (let i = 0; i < bytes.length; i += chunk) {
     binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
   }
-  const rawMime = (blob.type || "").split(";")[0].trim().toLowerCase();
-  const mime =
-    rawMime === "image/jpeg" || rawMime === "image/png" || rawMime === "image/webp"
-      ? rawMime
-      : fallbackMime;
-  return `data:${mime};base64,${btoa(binary)}`;
+  return `data:${mime || fallbackMime};base64,${btoa(binary)}`;
 }
 
 async function fetchImageAsDataUrl(url, referer, { compactJpeg = false } = {}) {
   const response = await fetchWithReferer(url, referer);
   if (!response.ok) throw new Error(`Image fetch HTTP ${response.status}`);
+  if (isHtmlResponse(response)) throw new Error("Image blocked by site/CDN (HTML response)");
   const blob = await response.blob();
   if (compactJpeg && typeof createImageBitmap === "function" && typeof OffscreenCanvas === "function") {
     try {

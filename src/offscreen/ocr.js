@@ -1496,9 +1496,64 @@ function refineBubbleContours(lums, bgId, bgArea, width, height, accepted, bubbl
   }
 }
 
+// Measure outer-ring background darkness/brightness around a cluster to distinguish
+// solid dark panels (e.g. black narration strips), faint/subtle light backgrounds, and mid-tone screentone.
+function analyzeOuterSurround(data, lums, width, height, cluster) {
+  const pad = Math.min(18, Math.max(10, Math.round((cluster.medH || 16) * 0.65)));
+  const x0 = Math.max(0, cluster.x - pad);
+  const y0 = Math.max(0, cluster.y - pad);
+  const x1 = Math.min(width - 1, cluster.x + cluster.w + pad);
+  const y1 = Math.min(height - 1, cluster.y + cluster.h + pad);
+  const ix0 = Math.max(0, cluster.x - 3);
+  const iy0 = Math.max(0, cluster.y - 3);
+  const ix1 = Math.min(width - 1, cluster.x + cluster.w + 3);
+  const iy1 = Math.min(height - 1, cluster.y + cluster.h + 3);
+
+  const outerLums = [];
+  let darkCount = 0;
+  let darkR = 0;
+  let darkG = 0;
+  let darkB = 0;
+
+  const step = Math.max(1, Math.floor(Math.max(x1 - x0, y1 - y0) / 140));
+  for (let y = y0; y <= y1; y += step) {
+    const row = y * width;
+    for (let x = x0; x <= x1; x += step) {
+      if (x >= ix0 && x <= ix1 && y >= iy0 && y <= iy1) continue;
+      const p = row + x;
+      const lum = lums[p];
+      outerLums.push(lum);
+      if (lum < 48) {
+        darkCount += 1;
+        if (data) {
+          const o = p * 4;
+          darkR += data[o];
+          darkG += data[o + 1];
+          darkB += data[o + 2];
+        }
+      }
+    }
+  }
+  if (!outerLums.length) {
+    return { darkRatio: 0, medianLum: 255, darkRgb: [0, 0, 0] };
+  }
+  outerLums.sort((a, b) => a - b);
+  const medianLum = outerLums[outerLums.length >> 1];
+  const darkRatio = darkCount / outerLums.length;
+  const darkRgb =
+    darkCount > 0 && data
+      ? [Math.round(darkR / darkCount), Math.round(darkG / darkCount), Math.round(darkB / darkCount)]
+      : [0, 0, 0];
+  return { darkRatio, medianLum, darkRgb };
+}
+
 // Classify a dark-on-light cluster as normal speech bubble ("normal") vs floating dark text with
-// a white halo over gray/shaded artwork ("halo").
+// a white halo over gray/shaded/black artwork ("halo").
 function classifyDarkOnLight(lums, whiteBgId, bgArea, width, height, cluster) {
+  const surround = analyzeOuterSurround(null, lums, width, height, cluster);
+  // White-outlined black text on a solid black/dark panel (e.g. dramatic narration strip).
+  if (surround.darkRatio >= 0.52) return "halo";
+
   const pad = Math.min(10, Math.max(5, Math.round(cluster.medH * 0.55)));
   const x0 = Math.max(0, cluster.x - pad);
   const y0 = Math.max(0, cluster.y - pad);
@@ -1561,11 +1616,14 @@ function classifyDarkOnLight(lums, whiteBgId, bgArea, width, height, cluster) {
 
   if (sameBgTotal >= 30 && sameBgGray / sameBgTotal >= 0.22) return "halo";
   if (cluster.isMargin && innerTotal >= 30 && innerNonWhite / innerTotal >= 0.16) return "halo";
-  // Floating text over pure black hair (lum < 60), foliage, or shaded screentone has high innerNonWhite
-  // (unlike enclosed white speech bubbles whose tight text bbox is almost purely white).
+  // Floating text over pure black hair (lum < 60), foliage, faint siding/clouds, or shaded screentone
+  // has non-white artwork inside its tight bbox (unlike enclosed white speech bubbles).
   if (!cluster.isMargin && innerTotal >= 30) {
     const nonWhiteRatio = innerNonWhite / innerTotal;
-    if (bgArea?.[bid] < cluster.w * cluster.h * 2.4 && nonWhiteRatio >= 0.18) return "halo";
+    const area = Math.max(1, cluster.w * cluster.h);
+    const isOpen = (bgArea?.[bid] || 0) > area * 8;
+    if (isOpen && nonWhiteRatio >= 0.08) return "halo";
+    if (bgArea?.[bid] < area * 2.4 && nonWhiteRatio >= 0.18) return "halo";
     if (nonWhiteRatio >= 0.26) return "halo";
   }
   return "normal";
@@ -1640,9 +1698,20 @@ function buildInpaintDataUrl(data, lums, width, height, whiteBgId, whiteBgArea, 
         }
       }
     } else if (style === "halo" || style === "sfx") {
-      // Erase dark glyphs + their attached white halo (including anti-aliased fringe),
-      // then seamlessly fill from surrounding artwork/tone via 8-way inverse-distance interpolation.
-      const haloPad = Math.min(10, Math.max(5, Math.round(cluster.medH * 0.45)));
+      // Adaptive halo inpainting:
+      // 1) Solid dark panel (black narration strip): expand haloPad generously to absorb thick white outlines
+      //    and fill directly with the pure dark background RGB (zero gray blobs or leftover English strokes).
+      // 2) Subtle/faint light background (clouds, sky, faint wall siding): keep haloPad tight (2-4px) so
+      //    only letter strokes + immediate fringe are erased, preserving 95% of subtle background line-art.
+      // 3) Mid-tone screentone: moderate haloPad + balanced 8-way inverse-distance interpolation.
+      const surround = analyzeOuterSurround(data, lums, width, height, cluster);
+      const isSolidDarkPanel = surround.darkRatio >= 0.52;
+      const isLightSubtleBg = !isSolidDarkPanel && surround.medianLum >= 165;
+      const haloPad = isSolidDarkPanel
+        ? Math.min(20, Math.max(10, Math.round(cluster.medH * 0.65)))
+        : isLightSubtleBg
+          ? Math.min(4, Math.max(2, Math.round(cluster.medH * 0.18)))
+          : Math.min(8, Math.max(4, Math.round(cluster.medH * 0.35)));
       const x0 = Math.max(0, cluster.x - haloPad - 3);
       const y0 = Math.max(0, cluster.y - haloPad - 3);
       const x1 = Math.min(width - 1, cluster.x + cluster.w + haloPad + 3);
@@ -1682,7 +1751,13 @@ function buildInpaintDataUrl(data, lums, width, height, whiteBgId, whiteBgArea, 
         head += 1;
         const cd = dist[(cy - y0) * lw + (cx - x0)];
         if (cd >= haloPad) continue;
-        const minHaloLum = cd >= haloPad - 2 ? 195 : 220;
+        const minHaloLum = isSolidDarkPanel
+          ? 95
+          : isLightSubtleBg
+            ? 232
+            : cd >= haloPad - 2
+              ? 195
+              : 218;
         const neighbors = [
           [cx - 1, cy],
           [cx + 1, cy],
@@ -1702,8 +1777,7 @@ function buildInpaintDataUrl(data, lums, width, height, whiteBgId, whiteBgArea, 
         }
       }
 
-      // Close isolated bright counters inside letters and absorb 1px anti-aliased white halo fringe
-      // so the 8-way interpolator samples the true background artwork (e.g. black hair) rather than white rings.
+      // Close isolated bright counters inside letters and absorb anti-aliased fringe.
       const closed = eraseMask.slice();
       for (let ly = 1; ly < lh - 1; ly++) {
         for (let lx = 1; lx < lw - 1; lx++) {
@@ -1712,15 +1786,53 @@ function buildInpaintDataUrl(data, lums, width, height, whiteBgId, whiteBgArea, 
           const count =
             eraseMask[li - 1] + eraseMask[li + 1] + eraseMask[li - lw] + eraseMask[li + lw];
           const lum = lums[(y0 + ly) * width + (x0 + lx)];
-          if ((count >= 3 && lum >= 145) || (count >= 1 && lum >= 175)) closed[li] = 1;
+          if (isSolidDarkPanel) {
+            if ((count >= 2 && lum >= 55) || (count >= 1 && lum >= 95)) closed[li] = 1;
+          } else if (isLightSubtleBg) {
+            if (count >= 3 && lum >= 160) closed[li] = 1;
+          } else if ((count >= 3 && lum >= 145) || (count >= 1 && lum >= 180)) {
+            closed[li] = 1;
+          }
         }
+      }
+
+      if (isSolidDarkPanel) {
+        const [dr, dg, db] = surround.darkRgb;
+        // Erase the entire padded text bbox to the solid dark panel color so no un-claimed
+        // short words (e.g. "to", "I'M", "A") or thick white outlines ever bleed through.
+        const bx0 = Math.max(0, cluster.x - 6);
+        const by0 = Math.max(0, cluster.y - 5);
+        const bx1 = Math.min(width - 1, cluster.x + cluster.w + 6);
+        const by1 = Math.min(height - 1, cluster.y + cluster.h + 5);
+        for (let gy = by0; gy <= by1; gy++) {
+          const row = gy * width;
+          for (let gx = bx0; gx <= bx1; gx++) {
+            const o = (row + gx) * 4;
+            out[o] = dr;
+            out[o + 1] = dg;
+            out[o + 2] = db;
+            out[o + 3] = 255;
+          }
+        }
+        for (let ly = 0; ly < lh; ly++) {
+          const gy = y0 + ly;
+          for (let lx = 0; lx < lw; lx++) {
+            if (!closed[ly * lw + lx]) continue;
+            const o = (gy * width + (x0 + lx)) * 4;
+            out[o] = dr;
+            out[o + 1] = dg;
+            out[o + 2] = db;
+            out[o + 3] = 255;
+          }
+        }
+        continue;
       }
 
       const isErased = (gx, gy) => {
         if (gx < x0 || gx > x1 || gy < y0 || gy > y1) return false;
         return closed[(gy - y0) * lw + (gx - x0)] === 1;
       };
-      const maxRay = 56;
+      const maxRay = isLightSubtleBg ? 24 : 36;
       const dirs = [
         [0, -1, 1],
         [0, 1, 1],
@@ -1767,13 +1879,14 @@ function buildInpaintDataUrl(data, lums, width, height, whiteBgId, whiteBgArea, 
             }
           }
           if (!samples.length) continue;
-          const hasLight = samples.some((s) => s.lum >= 100);
+          const lightCount = samples.filter((s) => s.lum >= 110).length;
+          const mostlyLight = lightCount >= samples.length * 0.65;
           let wSum = 0;
           let rSum = 0;
           let gSum = 0;
           let bSum = 0;
           for (const s of samples) {
-            const w = (1 / Math.pow(s.dist, 1.35)) * (hasLight && s.lum < 100 ? 0.1 : 1);
+            const w = (1 / Math.pow(s.dist, 1.45)) * (mostlyLight && s.lum < 90 ? 0.25 : 1);
             wSum += w;
             rSum += s.r * w;
             gSum += s.g * w;
@@ -2705,7 +2818,56 @@ function mergeAdjacentHaloClusters(clusters, lums, bgId, bgArea, width, height) 
   return merged;
 }
 
-export async function ocrImage({ dataUrl, sourceLang }) {
+// Heuristic filter to skip non-dialogue wall posters, stickers, and clipped background signs
+// (e.g. mixed giant title + tiny credit print on screentone posters, or clipped lowercase wall words).
+function isLikelyPosterOrSign(cluster, tight, text, confidence, style, isOpenPanel, rawNoiseRatio) {
+  const trimmed = String(text || "").trim();
+  if (!trimmed) return true;
+  if (CJK.test(trimmed)) return false;
+
+  const words = trimmed.split(/\s+/).filter(Boolean);
+  const alphaOnly = trimmed.replace(/[^A-Za-z]/g, "");
+
+  // Clipped 1-word all-lowercase fragment (e.g. "ace" from a wall sign "Place" partially covered by hair).
+  // Genuine English manga speech bubbles are uppercase or capitalized, except rare interjections.
+  const COMMON_LOWER_INTERJECTIONS = /^(yes|no|oh|ah|ok|uh|hm|hmm|hey|why|who|huh|wow|ugh|tsk|oof|heh|eh|um|ow|ya|yo|ha|hi|me|my|so|do|go|up|in|on|it|is|if|or|to|we|he|be|by|at|as|an|of|no\.|oh\.|ok\.|hm\.)$/;
+  if (
+    words.length === 1 &&
+    alphaOnly.length >= 2 &&
+    alphaOnly.length <= 5 &&
+    trimmed === trimmed.toLowerCase() &&
+    !COMMON_LOWER_INTERJECTIONS.test(alphaOnly) &&
+    (isOpenPanel || style === "halo" || (tight.w <= 65 && tight.h <= 65))
+  ) {
+    return true;
+  }
+
+  // Only inspect non-enclosed / halo / screentone surfaces for poster signatures.
+  if (style !== "halo" && !isOpenPanel) return false;
+
+  // Measure glyph height spread inside the cluster: wall posters mix large display titles with
+  // tiny credits/subtitles, whereas manga narration uses a uniform font height.
+  const heights = (tight.blobs || [])
+    .filter((b) => b.h >= 4 && b.w >= 2)
+    .map((b) => b.h)
+    .sort((a, b) => a - b);
+  let heightSpread = 1;
+  if (heights.length >= 6) {
+    const p25 = Math.max(1, heights[Math.floor(heights.length * 0.25)]);
+    const p90 = heights[Math.min(heights.length - 1, Math.floor(heights.length * 0.9))];
+    heightSpread = p90 / p25;
+  }
+
+  // Shaded/screentone poster with mixed display + tiny credit text and degraded OCR confidence.
+  if (style === "halo" && heightSpread >= 2.05 && confidence < 89) return true;
+  // Hand-drawn/noisy poster text over illustrations (e.g. mascot + promo copy, low conf or noisy).
+  if (style === "halo" && confidence < 85 && (rawNoiseRatio >= 0.12 || /\d{3,}/.test(trimmed) || words.length >= 4)) {
+    return true;
+  }
+  return false;
+}
+
+export async function ocrImage({ dataUrl, sourceLang, bubblesOnly = false }) {
   const langs = OCR_LANG_BY_SOURCE[sourceLang] || "eng";
   let worker = null;
   let activePsm = null;
@@ -2861,10 +3023,13 @@ export async function ocrImage({ dataUrl, sourceLang }) {
         color = "#ffffff";
       }
 
+      const bgAreaVal = cluster.mode === "dark-on-light" ? darkPass.bgArea?.[cluster.bgId] || 0 : 0;
+      const clusterArea = Math.max(1, cluster.w * cluster.h);
       const isOpenPanel =
         cluster.isMargin ||
         (cluster.mode === "dark-on-light" &&
-          (darkPass.bgArea?.[cluster.bgId] || 0) > Math.max(1, cluster.w * cluster.h) * 8);
+          (bgAreaVal > clusterArea * 8 ||
+            (bgAreaVal > width * height * 0.11 && bgAreaVal > clusterArea * 2.0)));
       if (isLikelySfx(text, isOpenPanel)) continue;
       // Reject katakana/artwork noise misread as short words + digits in open panels (e.g. "wer 7. wer 7").
       if (isOpenPanel && /\b[A-Za-z]{1,4}\s+\d\b/.test(text) && confidence < 86) continue;
@@ -2874,17 +3039,53 @@ export async function ocrImage({ dataUrl, sourceLang }) {
       if (tight.mode === "dark-on-light") {
         style = classifyDarkOnLight(lums, darkPass.bgId, darkPass.bgArea, width, height, tight);
       }
+
+      // Always apply smart poster/sign filter first (skips wall posters, clipped signs, stickers).
+      if (isLikelyPosterOrSign(cluster, tight, text, confidence, style, isOpenPanel, rawNoiseRatio)) {
+        continue;
+      }
+
+      // Option 1: Strict "Speech Bubbles Only" mode keeps enclosed speech bubbles (normal white
+      // or inverted black) and skips floating narration, wall posters, signs, and background text.
+      if (bubblesOnly) {
+        const isCompactBubbleBg =
+          cluster.mode !== "dark-on-light" || !isOpenPanel || bgAreaVal <= width * height * 0.05;
+        const isEnclosedBubble =
+          !cluster.isMargin && isCompactBubbleBg && (style === "normal" || style === "inverted");
+        if (!isEnclosedBubble) continue;
+      }
+
       // For clean enclosed bubbles, erase all original cluster blobs (including tiny ellipses "..." or
       // thin italic "I" that Tesseract may not emit a TSV box for) while keeping artwork/icons untouched.
+      // Never expand open-panel non-bubble narrations across the panel background (prevents drifting onto artwork).
+      const isTrulyEnclosed = !cluster.isMargin && !isOpenPanel;
+      const inpaintStyle = style;
+      let renderStyle = style;
+      if (style === "halo" && analyzeOuterSurround(null, lums, width, height, tight).darkRatio >= 0.52) {
+        renderStyle = "inverted";
+        color = "#ffffff";
+      }
       const eraseCluster =
-        !cluster.isMargin && style === "normal" && rawNoiseRatio < 0.36
+        isTrulyEnclosed && inpaintStyle === "normal" && rawNoiseRatio < 0.36
           ? { ...tight, blobs: cluster.blobs }
           : tight;
       const bgMap = tight.mode === "dark-on-light" ? darkPass.bgId : lightPass.bgId;
       let box;
-      if (tight.mode === "dark-on-light" && style === "normal") {
-        box = expandInsideBg(bgMap, width, height, tight);
-      } else if (style === "halo") {
+      if (tight.mode === "dark-on-light" && inpaintStyle === "normal" && isTrulyEnclosed) {
+        const expanded = expandInsideBg(bgMap, width, height, tight);
+        const tightArea = Math.max(1, tight.w * tight.h);
+        const exploded =
+          (tight.w >= 130 && expanded.width > tight.w * 2.15) ||
+          (tightArea >= 12000 && expanded.width * expanded.height > tightArea * 3.4);
+        box = exploded
+          ? {
+              x: Math.max(0, tight.x - 4),
+              y: Math.max(0, tight.y - 3),
+              width: Math.min(width - Math.max(0, tight.x - 4), tight.w + 8),
+              height: Math.min(height - Math.max(0, tight.y - 3), tight.h + 6),
+            }
+          : expanded;
+      } else if (inpaintStyle === "halo" || !isTrulyEnclosed) {
         const padX = Math.min(6, Math.max(3, Math.round(tight.medH * 0.25)));
         const padY = Math.min(5, Math.max(2, Math.round(tight.medH * 0.2)));
         const bx = Math.max(0, tight.x - padX);
@@ -2935,15 +3136,42 @@ export async function ocrImage({ dataUrl, sourceLang }) {
         contour: null,
         shape: "rect",
         confidence,
-        style,
+        style: renderStyle,
         color,
       });
-      accepted.push({ cluster: eraseCluster, style, fillRgb });
+      accepted.push({ cluster: eraseCluster, style: inpaintStyle, fillRgb });
       rawParts.push(text);
     }
   }
 
   // Sound effects (SFX) are intentionally excluded from translation so panel artwork remains clean.
+
+  if (bubbles.length > 0) {
+    // Post-pass poster/logo sign filter using page-median dialogue glyph height:
+    // Drop oversized low-confidence 1-2 word halo signs/logos (e.g. "GIG To" from a "GIGA" wall poster)
+    // before refining contours and building the inpaint mask.
+    const prelimNormalH = bubbles
+      .filter((b) => b.style === "normal")
+      .map((b) => b.glyphHeight)
+      .sort((a, b) => a - b);
+    const prelimMedH = prelimNormalH.length ? prelimNormalH[prelimNormalH.length >> 1] : 0;
+    if (prelimMedH >= 8) {
+      for (let i = bubbles.length - 1; i >= 0; i--) {
+        const b = bubbles[i];
+        const wordCount = b.text.trim().split(/\s+/).filter(Boolean).length;
+        const isOversizedHaloSign =
+          b.style === "halo" &&
+          b.confidence < 88 &&
+          b.glyphHeight >= Math.round(prelimMedH * 1.75) &&
+          wordCount <= 2;
+        if (isOversizedHaloSign) {
+          bubbles.splice(i, 1);
+          accepted.splice(i, 1);
+          rawParts.splice(i, 1);
+        }
+      }
+    }
+  }
 
   if (bubbles.length > 0) {
     // Refine enclosed bubble geometry with lobe-aware contour profiles before sorting.

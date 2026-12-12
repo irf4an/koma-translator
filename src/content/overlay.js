@@ -36,6 +36,7 @@ const CSS = `${UI_THEME_CSS}
   justify-content: center;
   overflow: hidden;
   pointer-events: auto;
+  cursor: pointer;
   font-family: var(--mt-family);
   font-size: var(--mt-font);
   font-weight: 400;
@@ -134,7 +135,15 @@ const CSS = `${UI_THEME_CSS}
     -1.5px  1.5px 0 #111,
      1.5px  1.5px 0 #111;
 }
-.mt-bubble[data-mode="original"] { background: transparent; color: transparent; }
+.mt-bubble[data-mode="original"] {
+  background: transparent !important;
+  color: transparent !important;
+  text-shadow: none !important;
+}
+.mt-bubble[data-mode="original"]:hover {
+  outline: 1.5px dashed rgba(180, 24, 61, 0.78);
+  background: rgba(180, 24, 61, 0.08) !important;
+}
 .mt-bubble[dir="rtl"] { direction: rtl; }
 .mt-bubble:hover { outline: 1px dashed var(--mt-border); }
 .mt-tooltip {
@@ -509,6 +518,8 @@ export function buildBubbles(container, entries, settings, { inpaint = false } =
   for (const box of resolved) {
     const bubble = document.createElement("div");
     bubble.className = "mt-bubble";
+    bubble.dataset.bubbleIndex = String(box.index);
+    bubble.dataset.mode = "translated";
     if (inpaint) bubble.dataset.inpaint = "1";
     if (box.entry.style && box.entry.style !== "normal") bubble.dataset.style = box.entry.style;
     const effectiveWeight =
@@ -724,13 +735,16 @@ export function attachTooltip(container) {
   let tip = null;
   const show = (event) => {
     const bubble = event.target.closest?.(".mt-bubble");
-    if (!bubble?.dataset.original) return;
+    if (!bubble) return;
+    const isOriginal = bubble.dataset.mode === "original";
+    const text = isOriginal ? t("clickTranslateHint") : bubble.dataset.original;
+    if (!text) return;
     if (!tip) {
       tip = document.createElement("div");
       tip.className = "mt-tooltip";
       (document.querySelector(`.${ROOT_CLASS}`) || document.documentElement).appendChild(tip);
     }
-    tip.textContent = bubble.dataset.original;
+    tip.textContent = text;
     tip.hidden = false;
     const rect = bubble.getBoundingClientRect();
     const width = tip.offsetWidth;
@@ -743,6 +757,24 @@ export function attachTooltip(container) {
   container.addEventListener("mouseover", show);
   container.addEventListener("mouseout", hide);
   return hide;
+}
+
+export function attachBubbleToggle(container, onToggle) {
+  const onClick = (event) => {
+    const bubble = event.target.closest?.(".mt-bubble");
+    if (!bubble) return;
+    const sel = window.getSelection?.();
+    if (sel && String(sel).trim().length > 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const idx = Number(bubble.dataset.bubbleIndex);
+    if (!Number.isInteger(idx)) return;
+    const nextOriginal = bubble.dataset.mode !== "original";
+    bubble.dataset.mode = nextOriginal ? "original" : "translated";
+    onToggle?.(idx, nextOriginal, bubble);
+  };
+  container.addEventListener("click", onClick);
+  return () => container.removeEventListener("click", onClick);
 }
 
 export function createImageActions(
