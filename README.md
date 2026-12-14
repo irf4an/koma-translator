@@ -24,51 +24,6 @@
   <a href="#license">License</a>
 </p>
 
-<details>
-<summary><strong>Baca dalam Bahasa Indonesia</strong></summary>
-
-### Kenapa Koma Translator
-
-Kebanyakan ekstensi penerjemah manga membatasi pembacaan lewat kuota kredit mingguan atau API key berbayar bahkan sebelum satu chapter selesai dibaca. Koma Translator membalik model tersebut agar membaca tetap gratis dan praktis:
-
-- **Tanpa kredit, tanpa paywall.** Mode lokal berjalan tanpa server dan tanpa kuota pemakaian. Baca satu chapter atau seratus chapter.
-- **Tanpa setup rumit.** Pasang ekstensi, aktifkan situs, lalu klik **Translate**. API key sepenuhnya opsional.
-- **PaddleOCR (`PP-OCRv5`) di perangkat.** Menggantikan OCR lawas yang sering meleset dengan deteksi dan pengenalan baris teks berbasis neural langsung di offscreen runtime Chrome.
-- **Konteks satu halaman penuh.** Mengirim seluruh balon dialog di satu halaman secara berurutan alih-alih per baris terpisah, sehingga kata ganti dan nada percakapan tetap nyambung antar panel.
-- **Nyaman untuk baca santai.** Aturan dialog bahasa Indonesia yang natural, font komik bawaan, serta penyaringan efek suara (SFX) otomatis agar gambar panel tetap bersih.
-- **Privat.** Tanpa akun, tanpa pelacakan, tanpa telemetri, dan kunci BYOK tersimpan lokal hanya di storage browser kamu.
-- **Gratis untuk penggunaan pribadi,** di bawah [PolyForm Noncommercial License 1.0.0](LICENSE).
-
-### Fitur Utama
-
-- **OCR & Deteksi:** Deteksi neural per halaman dengan `PP-OCRv5` (`det.onnx`), rute pengenalan ganda (`en_rec.onnx` + `rec_multi.onnx`) dengan pemulihan karakter tunggal dan fallback Tesseract WASM untuk kolom vertikal CJK, serta filter SFX otomatis dan mode **Speech Bubbles Only**.
-- **Terjemahan & Konteks:** Terjemahan kontekstual 1 halaman sekaligus (`[0..N]`) dengan fallback otomatis 3 lapis saat penyedia mengalami rate-limit, normalisasi dialog Indonesia yang natural, serta deteksi bahasa default otomatis.
-- **Overlay Pembaca:** Penggantian balon teks otomatis dengan font komik (`CC Wild Words`, `Bangers`, `Comic Neue`, `Komika Axis`, `Noto Sans`), **klik balon untuk kembalikan ke teks asli**, tooltip hover teks OCR asli, tombol **Re-Translate** & **Download**, serta cache lokal 7 hari.
-- **AI Engine (BYOK — Opsional):** Bisa beralih ke `BYOK AI (Vision + Translate)` menggunakan API key **Gemini**, **OpenAI**, **OpenRouter**, atau endpoint custom yang kompatibel dengan OpenAI, lengkap dengan uji koneksi bawaan.
-- **Tema & Bahasa:** Tiga tema komik (**Classic Paper**, **Shounen Cobalt**, **Shoujo Iris**) dan antarmuka dwibahasa (**English** / **Bahasa Indonesia**).
-
-### Instalasi dari Source
-
-Membutuhkan [Bun](https://bun.sh/) (atau Node.js 20+) dan Google Chrome / Chromium (v116+).
-
-```bash
-git clone https://github.com/irf4an/koma-translator.git
-cd koma-translator
-bun install
-bun run setup
-bun run build
-```
-
-1. Buka `chrome://extensions` di Chrome.
-2. Aktifkan **Developer mode** (Mode pengembang).
-3. Klik **Load unpacked** lalu pilih folder `koma-translator`.
-
-### Lisensi
-
-Kode sumber proyek ini dilisensikan di bawah **[PolyForm Noncommercial License 1.0.0](LICENSE)** — gratis untuk penggunaan pribadi, edukasi, dan non-komersial. Penggunaan komersial, penjualan ulang, sistem kredit berbayar, dan monetisasi tidak diperbolehkan. Lihat [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) untuk lisensi model, runtime, dan font pihak ketiga.
-
-</details>
-
 ---
 
 ## Showcase
