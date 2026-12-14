@@ -1,3 +1,8 @@
+
+
+
+
+
 <p align="center">
   <img src="img/icon128.png" width="96" height="96" alt="Koma Translator icon: two overlapping comic speech bubbles" />
 </p>
@@ -27,7 +32,7 @@
 ---
 
 ## Showcase
-
+https://github.com/user-attachments/assets/6555099a-501a-4134-bef3-d14a8af311f7
 <p align="center">
   <a href="docs/Koma-Translator.mp4">
     <img src="docs/showcase-poster.png" width="840" alt="Koma Translator showcase video preview — click to watch" />
