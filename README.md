@@ -1,8 +1,3 @@
-
-
-
-
-
 <p align="center">
   <img src="img/icon128.png" width="96" height="96" alt="Koma Translator icon: two overlapping comic speech bubbles" />
 </p>
@@ -32,16 +27,8 @@
 ---
 
 ## Showcase
-https://github.com/user-attachments/assets/6555099a-501a-4134-bef3-d14a8af311f7
-<p align="center">
-  <a href="docs/Koma-Translator.mp4">
-    <img src="docs/showcase-poster.png" width="840" alt="Koma Translator showcase video preview — click to watch" />
-  </a>
-</p>
 
-<p align="center">
-  <a href="https://github.com/irf4an/koma-translator/raw/main/docs/Koma-Translator.mp4">Watch / Download Full Demo Video (1080p MP4)</a>
-</p>
+https://github.com/user-attachments/assets/6555099a-501a-4134-bef3-d14a8af311f7
 
 ---
 
@@ -77,18 +64,18 @@ What Koma Translator does, area by area, and where you find each control.
 
 - **Page-level neural detection.** Scans manga pages once with `PP-OCRv5` (`det.onnx`) via `onnxruntime-web` to locate dialogue lines inside speech bubbles. *Automatic*
 - **Dual recognition routing.** Uses `en_rec.onnx` for crisp English spacing and `rec_multi.onnx` for multilingual/CJK text, with single-character blob recovery (such as standalone `"I"` or `"!"`) and lazy Tesseract WASM fallback for vertical CJK columns. *Automatic*
-- **SFX / onomatopoeia exclusion.** Ignores floating sound effects so background art and dramatic panels are never covered by oversized text boxes. *Automatic*
+- **SFX & background text filtering.** Ignores floating sound effects and posters so artwork stays clean, plus an optional **Speech Bubbles Only** mode. *Settings › Reader Tools*
 
 ### Translation & Context
 
-- **1-page contextual translation.** Packs all bubbles `[0..N]` on a page into a single indexed context call so dialogue flows naturally from panel to panel, with automatic batch fallback if needed. *Translate tab*
+- **1-page contextual translation.** Packs all bubbles `[0..N]` on a page into a single indexed context call so dialogue flows naturally from panel to panel, with automatic 3-tier fallback if a provider rate-limits. *Translate tab*
 - **Natural Indonesian dialogue.** Normalizes stiff machine phrasing into casual conversational Indonesian when targeting Indonesian (`id`). *Translate › Target language*
 - **Smart defaults.** Automatically defaults Indonesian Chrome/timezone users to Indonesian (`id`), while supporting English, Japanese, Korean, Simplified/Traditional Chinese, Indonesian, and `Auto` source detection. *Translate tab*
 
 ### Reader Overlay
 
 - **Clean bubble replacement.** Masks original text inside each bubble and redraws translated text with auto-fitted comic fonts (`CC Wild Words`, `Bangers`, `Comic Neue`, `Komika Axis`, `Noto Sans`). *Settings › Text*
-- **Hover tooltips.** Point at any translated bubble to inspect the original OCR text in a compact dark tooltip. *Settings › Reader Tools*
+- **Click-to-revert & hover tooltips.** Click any translated bubble to toggle back to the original panel text, or hover to inspect the original OCR text in a compact dark tooltip. *Settings › Reader Tools*
 - **Quick view & page controls.** Switch between **Translated** and **Original** views, trigger per-page **Re-Translate**, or **Download** the translated page image. *Settings › Reader Tools*
 - **7-day local cache.** Reopening a translated chapter loads instantly from local cache, with one-click clearing anytime. *Translate › Clear translation cache*
 
