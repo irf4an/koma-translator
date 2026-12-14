@@ -16,11 +16,26 @@
 </p>
 
 <p align="center">
+  <a href="#showcase">Showcase</a> ·
   <a href="#why-koma-translator">Why Koma Translator</a> ·
   <a href="#interface">Interface</a> ·
   <a href="#features">Features</a> ·
   <a href="#install-from-source">Install</a> ·
   <a href="#license">License</a>
+</p>
+
+---
+
+## Showcase
+
+<p align="center">
+  <a href="docs/Koma-Translator.mp4">
+    <img src="docs/showcase-poster.png" width="840" alt="Koma Translator showcase video preview — click to watch" />
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/irf4an/koma-translator/raw/main/docs/Koma-Translator.mp4">Watch / Download Full Demo Video (1080p MP4)</a>
 </p>
 
 ---
