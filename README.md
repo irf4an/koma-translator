@@ -16,6 +16,10 @@
 </p>
 
 <p align="center">
+  <strong>English</strong> · <a href="README.id.md">Bahasa Indonesia</a>
+</p>
+
+<p align="center">
   <a href="#showcase">Showcase</a> ·
   <a href="#why-koma-translator">Why Koma Translator</a> ·
   <a href="#interface">Interface</a> ·
