@@ -93,7 +93,7 @@ export const PREFERENCE_KEY = {
 };
 
 export const ENGINE_MODES = [
-  ["local", "Local (PaddleOCR + Context)"],
+  ["local", "Local (ONNX Bubble AI + PaddleOCR)"],
   ["byok", "BYOK AI (Vision + Translate)"],
 ];
 

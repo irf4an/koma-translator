@@ -3,6 +3,7 @@
 // and generates a transparent inpaint overlay.
 import { MAX_IMAGE_HEIGHT, MAX_IMAGE_WIDTH, MESSAGE, MIN_OCR_CONFIDENCE, OCR_LANG_BY_SOURCE } from "../shared/consts.js";
 import { detectPageLines, ensurePaddleReady, recognizeClusterWithPaddle } from "./paddle-ocr.js";
+import { detectComicBubbles, ensureBubbleDetectorReady } from "./bubble-detector.js";
 
 let workerPromise = null;
 let workerLang = null;
@@ -3214,8 +3215,203 @@ function buildUnclaimedPaddleClusters(paddleLines, claimedLines, bubbles, lums, 
   return out;
 }
 
-export async function ocrImage({ dataUrl, sourceLang, bubblesOnly = false }) {
+function buildClusterFromAiRegion(region, lums, darkPass, lightPass, width, height) {
+  const tb = region.textBox;
+  const bb = region.bubbleBox;
+  const x0 = Math.max(0, Math.min(width - 1, Math.max(bb.x, tb.x - 2)));
+  const y0 = Math.max(0, Math.min(height - 1, Math.max(bb.y, tb.y - 2)));
+  const x1 = Math.max(x0 + 1, Math.min(width - 1, Math.min(bb.x + bb.w - 1, tb.x + tb.w + 2)));
+  const y1 = Math.max(y0 + 1, Math.min(height - 1, Math.min(bb.y + bb.h - 1, tb.y + tb.h + 2)));
+  const rw = x1 - x0 + 1;
+  const rh = y1 - y0 + 1;
+
+  // Estimate polarity (dark-on-light vs light-on-dark) from interior luminance distribution.
+  let sampleTotal = 0;
+  let darkPx = 0;
+  let brightPx = 0;
+  const bgVotesDark = new Map();
+  const bgVotesLight = new Map();
+  const step = Math.max(1, Math.floor(Math.max(rw, rh) / 96));
+  for (let y = y0; y <= y1; y += step) {
+    const row = y * width;
+    for (let x = x0; x <= x1; x += step) {
+      const p = row + x;
+      const lum = lums[p];
+      sampleTotal += 1;
+      if (lum < 120) darkPx += 1;
+      if (lum >= 185) brightPx += 1;
+      const dId = darkPass.bgId[p];
+      if (dId > 0) bgVotesDark.set(dId, (bgVotesDark.get(dId) || 0) + 1);
+      const lId = lightPass.bgId[p];
+      if (lId > 0) bgVotesLight.set(lId, (bgVotesLight.get(lId) || 0) + 1);
+    }
+  }
+  const isLightOnDark = sampleTotal > 0 && darkPx / sampleTotal >= 0.52 && brightPx / sampleTotal >= 0.08;
+  const mode = isLightOnDark ? "light-on-dark" : "dark-on-light";
+
+  let domBg = 0;
+  let domVotes = 0;
+  const votes = isLightOnDark ? bgVotesLight : bgVotesDark;
+  for (const [id, cnt] of votes) {
+    if (cnt > domVotes) {
+      domVotes = cnt;
+      domBg = id;
+    }
+  }
+  const bgAreaMap = isLightOnDark ? lightPass.bgArea : darkPass.bgArea;
+  const bgA = bgAreaMap?.[domBg] || 0;
+  const isCompactBg = domBg > 0 && bgA > 0 && bgA <= width * height * 0.14;
+
+  // Extract glyph blobs strictly inside [x0..x1, y0..y1] matching the region polarity.
+  const visited = new Uint8Array(rw * rh);
+  const qx = new Int32Array(rw * rh);
+  const qy = new Int32Array(rw * rh);
+  const blobs = [];
+  const maxBlobW = Math.max(48, Math.round(rw * 0.88));
+  const maxBlobH = Math.max(48, Math.round(rh * 0.88));
+
+  const isInk = (lum) => (isLightOnDark ? lum >= 165 : lum < 178);
+
+  for (let ly = 0; ly < rh; ly++) {
+    const gy = y0 + ly;
+    const row = gy * width;
+    for (let lx = 0; lx < rw; lx++) {
+      const li = ly * rw + lx;
+      if (visited[li]) continue;
+      if (!isInk(lums[row + x0 + lx])) continue;
+      let hd = 0;
+      let tl = 0;
+      visited[li] = 1;
+      qx[tl] = lx;
+      qy[tl++] = ly;
+      let bMinX = x0 + lx;
+      let bMaxX = x0 + lx;
+      let bMinY = gy;
+      let bMaxY = gy;
+      let fgSum = 0;
+      let continuesOutside = false;
+      while (hd < tl) {
+        const cx = qx[hd];
+        const cy = qy[hd++];
+        const gx = x0 + cx;
+        const gyy = y0 + cy;
+        fgSum += lums[gyy * width + gx];
+        if (gx < bMinX) bMinX = gx;
+        if (gx > bMaxX) bMaxX = gx;
+        if (gyy < bMinY) bMinY = gyy;
+        if (gyy > bMaxY) bMaxY = gyy;
+        if (
+          !continuesOutside &&
+          (cx === 0 || cx === rw - 1 || cy === 0 || cy === rh - 1)
+        ) {
+          if (cx === 0 && gx > 0 && isInk(lums[gyy * width + (gx - 1)])) continuesOutside = true;
+          else if (cx === rw - 1 && gx + 1 < width && isInk(lums[gyy * width + (gx + 1)])) continuesOutside = true;
+          else if (cy === 0 && gyy > 0 && isInk(lums[(gyy - 1) * width + gx])) continuesOutside = true;
+          else if (cy === rh - 1 && gyy + 1 < height && isInk(lums[(gyy + 1) * width + gx])) continuesOutside = true;
+        }
+        for (let dy = -1; dy <= 1; dy++) {
+          const ny = cy + dy;
+          if (ny < 0 || ny >= rh) continue;
+          const nrow = (y0 + ny) * width;
+          for (let dx = -1; dx <= 1; dx++) {
+            if (!dx && !dy) continue;
+            const nx = cx + dx;
+            if (nx < 0 || nx >= rw) continue;
+            const ni = ny * rw + nx;
+            if (visited[ni]) continue;
+            if (!isInk(lums[nrow + x0 + nx])) continue;
+            visited[ni] = 1;
+            qx[tl] = nx;
+            qy[tl++] = ny;
+          }
+        }
+      }
+      const bw = bMaxX - bMinX + 1;
+      const bh = bMaxY - bMinY + 1;
+      if (tl < 4 || (bw <= 2 && bh <= 2)) continue;
+      // Skip giant border/frame strokes or curved bubble outlines crossing the ROI perimeter.
+      if (bw > maxBlobW && bh > maxBlobH) continue;
+      if (continuesOutside && (bw >= 12 || bh >= 12 || tl >= 45)) continue;
+      const pxArr = new Int32Array(tl);
+      for (let k = 0; k < tl; k++) {
+        pxArr[k] = (y0 + qy[k]) * width + (x0 + qx[k]);
+      }
+      blobs.push({
+        x: bMinX,
+        y: bMinY,
+        w: bw,
+        h: bh,
+        bgId: domBg,
+        bgMargin: !isCompactBg,
+        avgBg: isLightOnDark ? 20 : 250,
+        avgFg: fgSum / Math.max(1, tl),
+        pixels: pxArr,
+      });
+    }
+  }
+
+  const hs = blobs.filter((b) => b.h >= 5).map((b) => b.h).sort((a, b) => a - b);
+  const medH = hs.length ? hs[hs.length >> 1] : Math.max(10, Math.min(28, Math.round(rh * 0.25)));
+  const capH = hs.length ? hs[Math.min(hs.length - 1, Math.floor(hs.length * 0.85))] : medH;
+
+  return {
+    mode,
+    isMargin: region.kind !== "bubble" || !isCompactBg,
+    bgId: domBg,
+    x: tb.x,
+    y: tb.y,
+    w: tb.w,
+    h: tb.h,
+    medH,
+    capH,
+    blobs,
+    fromAiBubble: true,
+    aiKind: region.kind,
+    aiBubbleBox: region.bubbleBox,
+    aiScore: region.score,
+  };
+}
+
+function assignPaddleLinesToAiRegions(paddleLines, aiRegions) {
+  const assigned = aiRegions.map(() => []);
+  if (!paddleLines?.length || !aiRegions?.length) return assigned;
+
+  for (const line of paddleLines) {
+    const cx = line.x + line.w * 0.5;
+    const cy = line.y + line.h * 0.5;
+    const lineArea = Math.max(1, line.w * line.h);
+    let bestIdx = -1;
+    let bestCov = 0;
+    let bestArea = Infinity;
+
+    for (let i = 0; i < aiRegions.length; i++) {
+      const bb = aiRegions[i].bubbleBox;
+      const pad = 4;
+      const rx0 = bb.x - pad;
+      const ry0 = bb.y - pad;
+      const rx1 = bb.x + bb.w + pad;
+      const ry1 = bb.y + bb.h + pad;
+      const ix = Math.max(0, Math.min(rx1, line.x + line.w) - Math.max(rx0, line.x));
+      const iy = Math.max(0, Math.min(ry1, line.y + line.h) - Math.max(ry0, line.y));
+      const cov = (ix * iy) / lineArea;
+      const centerIn = cx >= rx0 && cx <= rx1 && cy >= ry0 && cy <= ry1;
+      if (!centerIn && cov < 0.45) continue;
+
+      const area = Math.max(1, bb.w * bb.h);
+      if (cov > bestCov + 0.05 || (Math.abs(cov - bestCov) <= 0.05 && area < bestArea)) {
+        bestCov = cov;
+        bestArea = area;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx >= 0) assigned[bestIdx].push(line);
+  }
+  return assigned;
+}
+
+export async function ocrImage({ dataUrl, sourceLang, bubblesOnly = false, engineMode = "local" }) {
   const langs = OCR_LANG_BY_SOURCE[sourceLang] || "eng";
+  const useAiBubbleEngine = engineMode !== "heuristic";
   let worker = null;
   let activePsm = null;
   const ensureTesseractWorker = async (psm = "6") => {
@@ -3240,36 +3436,95 @@ export async function ocrImage({ dataUrl, sourceLang, bubblesOnly = false }) {
   }
 
   const darkPass = detectByPolarity(data, lums, width, height, "dark-on-light");
-  darkPass.clusters = mergeAdjacentHaloClusters(
-    darkPass.clusters,
-    lums,
-    darkPass.bgId,
-    darkPass.bgArea,
-    width,
-    height,
-  );
   const lightPass = detectByPolarity(data, lums, width, height, "light-on-dark");
-  const allClusters = [...darkPass.clusters, ...lightPass.clusters];
-
-  // Process compact enclosed speech bubbles first (smallest area first) so tight bubbles
-  // always claim their DBNet text lines before surrounding giant artwork/speedline clusters.
-  const clusterPriority = (c) => {
-    if (c.mode !== "dark-on-light") return 2;
-    const bgA = darkPass.bgArea?.[c.bgId] || 0;
-    return !c.isMargin && bgA > 0 && bgA <= width * height * 0.14 ? 0 : 1;
-  };
-  allClusters.sort((a, b) => {
-    const pa = clusterPriority(a);
-    const pb = clusterPriority(b);
-    if (pa !== pb) return pa - pb;
-    return a.w * a.h - b.w * b.h;
-  });
 
   let paddleLines = null;
   try {
     paddleLines = await detectPageLines(canvas, width, height);
   } catch {
     paddleLines = null;
+  }
+
+  let allClusters = [];
+  let aiRegions = null;
+  if (useAiBubbleEngine) {
+    try {
+      aiRegions = await detectComicBubbles(canvas, width, height, { bubblesOnly });
+    } catch (err) {
+      console.warn("[manga-translator] ONNX bubble detector failed, falling back to heuristic:", err);
+      aiRegions = null;
+    }
+  }
+
+  if (aiRegions) {
+    const assignedLines = assignPaddleLinesToAiRegions(paddleLines, aiRegions);
+    for (let i = 0; i < aiRegions.length; i++) {
+      const region = aiRegions[i];
+      const regionLines = assignedLines[i];
+      const bb = region.bubbleBox;
+
+      // Expand textBox to cover ALL PaddleOCR DBNet lines inside bubbleBox so partial
+      // text_bubble detections never chop off bottom/top dialogue lines.
+      let effectiveTextBox = region.textBox;
+      if (regionLines.length) {
+        const safeInset = region.kind === "bubble" ? 2 : 0;
+        const bx0 = Math.max(0, bb.x + safeInset);
+        const by0 = Math.max(0, bb.y + safeInset);
+        const bx1 = Math.min(width, bb.x + bb.w - safeInset);
+        const by1 = Math.min(height, bb.y + bb.h - safeInset);
+        let ux0 = region.hasTextDet ? region.textBox.x : Infinity;
+        let uy0 = region.hasTextDet ? region.textBox.y : Infinity;
+        let ux1 = region.hasTextDet ? region.textBox.x + region.textBox.w : -Infinity;
+        let uy1 = region.hasTextDet ? region.textBox.y + region.textBox.h : -Infinity;
+        for (const l of regionLines) {
+          if (l.x < ux0) ux0 = l.x;
+          if (l.y < uy0) uy0 = l.y;
+          if (l.x + l.w > ux1) ux1 = l.x + l.w;
+          if (l.y + l.h > uy1) uy1 = l.y + l.h;
+        }
+        const cx0 = Math.max(bx0, Math.floor(ux0));
+        const cy0 = Math.max(by0, Math.floor(uy0));
+        const cx1 = Math.min(bx1, Math.ceil(ux1));
+        const cy1 = Math.min(by1, Math.ceil(uy1));
+        if (cx1 > cx0 + 4 && cy1 > cy0 + 4) {
+          effectiveTextBox = { x: cx0, y: cy0, w: cx1 - cx0, h: cy1 - cy0 };
+        }
+      }
+
+      const expandedRegion = { ...region, textBox: effectiveTextBox };
+      const cluster = buildClusterFromAiRegion(expandedRegion, lums, darkPass, lightPass, width, height);
+      // If DBNet missed lines inside an AI-detected bubble, synthesize a fallback crop box from textBox.
+      if (!regionLines.length && region.kind === "bubble" && effectiveTextBox.w >= 12 && effectiveTextBox.h >= 12) {
+        cluster.aiPaddleLines = [{ x: effectiveTextBox.x, y: effectiveTextBox.y, w: effectiveTextBox.w, h: effectiveTextBox.h }];
+      } else {
+        cluster.aiPaddleLines = regionLines;
+      }
+      allClusters.push(cluster);
+    }
+  } else {
+    darkPass.clusters = mergeAdjacentHaloClusters(
+      darkPass.clusters,
+      lums,
+      darkPass.bgId,
+      darkPass.bgArea,
+      width,
+      height,
+    );
+    allClusters = [...darkPass.clusters, ...lightPass.clusters];
+
+    // Process compact enclosed speech bubbles first (smallest area first) so tight bubbles
+    // always claim their DBNet text lines before surrounding giant artwork/speedline clusters.
+    const clusterPriority = (c) => {
+      if (c.mode !== "dark-on-light") return 2;
+      const bgA = darkPass.bgArea?.[c.bgId] || 0;
+      return !c.isMargin && bgA > 0 && bgA <= width * height * 0.14 ? 0 : 1;
+    };
+    allClusters.sort((a, b) => {
+      const pa = clusterPriority(a);
+      const pb = clusterPriority(b);
+      if (pa !== pb) return pa - pb;
+      return a.w * a.h - b.w * b.h;
+    });
   }
 
   const bubbles = [];
@@ -3301,9 +3556,10 @@ export async function ocrImage({ dataUrl, sourceLang, bubblesOnly = false }) {
 
     let skipCluster = false;
     let allowTesseractFallback = !paddleLines;
-    if (paddleLines) {
+    const activePaddleLines = cluster.fromAiBubble ? cluster.aiPaddleLines : paddleLines;
+    if (activePaddleLines?.length) {
       try {
-        const pRes = await recognizeClusterWithPaddle(canvas, paddleLines, cluster, {
+        const pRes = await recognizeClusterWithPaddle(canvas, activePaddleLines, cluster, {
           sourceLang,
           claimedLines,
           pageState,
@@ -3387,14 +3643,21 @@ export async function ocrImage({ dataUrl, sourceLang, bubblesOnly = false }) {
       color = "#ffffff";
     }
 
+    const isAiSpeechBubble = cluster.fromAiBubble && cluster.aiKind === "bubble";
     const bgAreaVal = cluster.mode === "dark-on-light" ? darkPass.bgArea?.[cluster.bgId] || 0 : 0;
     const clusterArea = Math.max(1, cluster.w * cluster.h);
-    const isOpenPanel =
-      cluster.isMargin ||
-      (cluster.mode === "dark-on-light" &&
-        (bgAreaVal > clusterArea * 8 ||
-          (bgAreaVal > width * height * 0.11 && bgAreaVal > clusterArea * 2.0)));
-    if (cluster.fromPaddleFallback && (confidence < 84 || rawNoiseRatio >= 0.12)) return;
+    const isOpenPanel = isAiSpeechBubble
+      ? false
+      : cluster.isMargin ||
+        (cluster.mode === "dark-on-light" &&
+          (bgAreaVal > clusterArea * 8 ||
+            (bgAreaVal > width * height * 0.11 && bgAreaVal > clusterArea * 2.0)));
+    if (cluster.fromPaddleFallback) {
+      const enclosedFallback = !cluster.isMargin && !isOpenPanel;
+      const minConf = enclosedFallback ? 68 : 84;
+      const maxNoise = enclosedFallback ? 0.22 : 0.12;
+      if (confidence < minConf || rawNoiseRatio >= maxNoise) return;
+    }
     if (isLikelySfx(text, isOpenPanel)) return;
     // Reject katakana/artwork noise misread as short words + digits in open panels (e.g. "wer 7. wer 7").
     if (isOpenPanel && /\b[A-Za-z]{1,4}\s+\d\b/.test(text) && confidence < 86) return;
@@ -3402,17 +3665,20 @@ export async function ocrImage({ dataUrl, sourceLang, bubblesOnly = false }) {
 
     const tight = tightenClusterToWords(cluster, words, crop.pad, crop.scale);
     if (tight.mode === "dark-on-light") {
-      style = classifyDarkOnLight(lums, darkPass.bgId, darkPass.bgArea, width, height, tight);
+      style = isAiSpeechBubble && cluster.aiScore >= 0.65
+        ? "normal"
+        : classifyDarkOnLight(lums, darkPass.bgId, darkPass.bgArea, width, height, tight);
     }
 
-    // Always apply smart poster/sign filter first (skips wall posters, clipped signs, stickers).
-    if (isLikelyPosterOrSign(cluster, tight, text, confidence, style, isOpenPanel, rawNoiseRatio)) {
+    // Always apply smart poster/sign filter first (skips wall posters, clipped signs, stickers),
+    // trusting high-confidence AI speech bubble detections.
+    if (!isAiSpeechBubble && isLikelyPosterOrSign(cluster, tight, text, confidence, style, isOpenPanel, rawNoiseRatio)) {
       return;
     }
 
     // Option 1: Strict "Speech Bubbles Only" mode keeps enclosed speech bubbles (normal white
     // or inverted black) and skips floating narration, wall posters, signs, and background text.
-    if (bubblesOnly) {
+    if (bubblesOnly && !isAiSpeechBubble) {
       const isCompactBubbleBg =
         cluster.mode !== "dark-on-light" || !isOpenPanel || bgAreaVal <= width * height * 0.05;
       const isEnclosedBubble =
@@ -3423,7 +3689,7 @@ export async function ocrImage({ dataUrl, sourceLang, bubblesOnly = false }) {
     // For clean enclosed bubbles, erase all original cluster blobs (including tiny ellipses "..." or
     // thin italic "I" that Tesseract may not emit a TSV box for) while keeping artwork/icons untouched.
     // Never expand open-panel non-bubble narrations across the panel background (prevents drifting onto artwork).
-    const isTrulyEnclosed = !cluster.isMargin && !isOpenPanel;
+    const isTrulyEnclosed = isAiSpeechBubble || (!cluster.isMargin && !isOpenPanel);
     const inpaintStyle = style;
     let renderStyle = style;
     if (style === "halo" && analyzeOuterSurround(null, lums, width, height, tight).darkRatio >= 0.52) {
@@ -3436,7 +3702,29 @@ export async function ocrImage({ dataUrl, sourceLang, bubblesOnly = false }) {
         : tight;
     const bgMap = tight.mode === "dark-on-light" ? darkPass.bgId : lightPass.bgId;
     let box;
-    if (tight.mode === "dark-on-light" && inpaintStyle === "normal" && isTrulyEnclosed) {
+    if (isAiSpeechBubble && cluster.aiBubbleBox) {
+      const ab = cluster.aiBubbleBox;
+      const insetX = Math.min(18, Math.max(4, Math.round(ab.w * 0.1)));
+      const insetY = Math.min(18, Math.max(4, Math.round(ab.h * 0.1)));
+      const aiSafe = {
+        x: Math.min(tight.x, ab.x + insetX),
+        y: Math.min(tight.y, ab.y + insetY),
+        width: Math.max(tight.w, ab.w - insetX * 2),
+        height: Math.max(tight.h, ab.h - insetY * 2),
+      };
+      if (tight.mode === "dark-on-light" && inpaintStyle === "normal" && tight.bgId > 0) {
+        const expanded = expandInsideBg(bgMap, width, height, tight);
+        const cx1 = Math.max(ab.x + 2, expanded.x);
+        const cy1 = Math.max(ab.y + 2, expanded.y);
+        const cx2 = Math.min(ab.x + ab.w - 2, expanded.x + expanded.width);
+        const cy2 = Math.min(ab.y + ab.h - 2, expanded.y + expanded.height);
+        box = cx2 - cx1 >= Math.max(16, tight.w * 0.9) && cy2 - cy1 >= Math.max(14, tight.h * 0.9)
+          ? { x: cx1, y: cy1, width: cx2 - cx1, height: cy2 - cy1 }
+          : aiSafe;
+      } else {
+        box = aiSafe;
+      }
+    } else if (tight.mode === "dark-on-light" && inpaintStyle === "normal" && isTrulyEnclosed) {
       const expanded = expandInsideBg(bgMap, width, height, tight);
       const tightArea = Math.max(1, tight.w * tight.h);
       const exploded =
@@ -3521,8 +3809,9 @@ export async function ocrImage({ dataUrl, sourceLang, bubblesOnly = false }) {
     await processCluster(cluster);
   }
 
-  // Second pass: recover any irregular-shape speech bubbles (cloud, spiky, starburst, fused bold)
-  // detected by PP-OCRv5 DBNet that detectByPolarity's connected-component pass skipped.
+  // Second pass: recover any speech bubbles missed by the primary pass (e.g. narrow/small
+  // 4-koma bubbles that scored below RT-DETR's 640px threshold, or irregular bubbles skipped by
+  // connected-component clustering) using unclaimed PP-OCRv5 DBNet lines (960px).
   if (paddleLines?.length) {
     const fallbackClusters = buildUnclaimedPaddleClusters(
       paddleLines,
@@ -3651,5 +3940,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 // Pre-warm detection and English recognition ONNX sessions in the background
 // so the user's first page translation skips cold model initialization.
 setTimeout(() => {
-  ensurePaddleReady("en").catch(() => {});
+  ensurePaddleReady("en")
+    .then(() => ensureBubbleDetectorReady())
+    .catch(() => {});
 }, 50);

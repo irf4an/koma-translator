@@ -1,6 +1,15 @@
 // Detect manga/comic images on a page and keep track of what is already handled.
 import { MIN_LENGTH_OF_IMAGE, MIN_LENGTH_OF_IMAGE_MOBILE } from "../shared/consts.js";
 import { isCanvasPopulated } from "./image.js";
+import {
+  classifyPageUrl,
+  isDecorativeHref,
+  isCardOrChromeMeta,
+  isReaderContainerMeta,
+  filterCardGridItems,
+  isStrongReaderRect,
+  hasVerticalComicStrip,
+} from "./chapter-gate.js";
 
 const MARK = "data-mt-owner";
 const SKIP_TAGS = new Set(["svg", "input", "textarea", "select"]);
@@ -18,6 +27,24 @@ function isPlaceholderSrc(src) {
   return false;
 }
 
+function elementMetaString(el) {
+  if (!el || el.nodeType !== Node.ELEMENT_NODE) return "";
+  const cls = typeof el.className === "string" ? el.className : el.getAttribute?.("class") || "";
+  const id = el.id || "";
+  const alt = el.getAttribute?.("alt") || "";
+  const role = el.getAttribute?.("data-role") || "";
+  return `${cls} ${id} ${alt} ${role}`;
+}
+
+function hasReaderAncestor(el) {
+  let cur = el;
+  while (cur && cur !== document.documentElement) {
+    if (isReaderContainerMeta(elementMetaString(cur))) return true;
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
 function isUiOverlayOrHidden(el, rect) {
   const limit = minSide();
   // Desktop manga pages are never tiny <=200x200 UI icons/toasts (e.g. Manga Plus 140x140 mode toast).
@@ -28,7 +55,10 @@ function isUiOverlayOrHidden(el, rect) {
   let cur = el;
   while (cur && cur !== document.documentElement) {
     const cs = getComputedStyle(cur);
-    if (cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity) <= 0.05) {
+    if (cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity) <= 0.15) {
+      return true;
+    }
+    if (cs.filter && /blur\(/i.test(cs.filter)) {
       return true;
     }
     if (cs.position === "fixed" || cs.position === "sticky") {
@@ -40,6 +70,50 @@ function isUiOverlayOrHidden(el, rect) {
   return false;
 }
 
+function isDecorativeOrNonMangaElement(el, rect, kind) {
+  if (el.closest?.("header, nav, footer, aside")) return true;
+
+  const vw = window.innerWidth || 1280;
+  const inReader = hasReaderAncestor(el);
+
+  if (kind === "bg") {
+    if (el.tagName === "A") return true;
+    // Hero/banner containers holding synopsis or title text are decorative backdrops, not manga pages.
+    if (!inReader && el.children.length > 0 && (el.textContent || "").trim().length > 35) {
+      return true;
+    }
+  }
+
+  const anchor = el.closest?.("a[href]");
+  if (anchor) {
+    const looksLikeClickToNextPage =
+      kind === "img" &&
+      rect.width >= 420 &&
+      rect.height >= 450 &&
+      !isDecorativeHref(anchor.href, location.origin);
+    if (!looksLikeClickToNextPage) return true;
+  }
+
+  // Inspect element and immediate wrappers for cover/poster/thumb/backdrop/card/recommend markers.
+  let cur = el;
+  for (let depth = 0; cur && cur !== document.body && depth <= 2; depth += 1) {
+    const meta = elementMetaString(cur);
+    if (isCardOrChromeMeta(meta)) {
+      if (!inReader) return true;
+      // Even inside a page with reader markup, small cover/recommend widgets are not chapter pages.
+      if (rect.width < 420 || rect.height < 420) return true;
+    }
+    cur = cur.parentElement;
+  }
+
+  // Desktop standalone cover cards / thumbnails outside an explicit reader container.
+  if (vw >= 900 && !inReader && kind !== "canvas" && rect.width < 280 && rect.height < 380) {
+    return true;
+  }
+
+  return false;
+}
+
 function isVisible(img) {
   if (!img.isConnected) return false;
   const rect = img.getBoundingClientRect();
@@ -48,7 +122,8 @@ function isVisible(img) {
   const limit = minSide();
   if (pageWidth < limit || pageHeight < limit) return false;
   if (rect.width < limit / 2 || rect.height < limit / 2) return false;
-  return !isUiOverlayOrHidden(img, rect);
+  if (isUiOverlayOrHidden(img, rect)) return false;
+  return !isDecorativeOrNonMangaElement(img, rect, "img");
 }
 
 function backgroundImageUrl(el) {
@@ -65,7 +140,8 @@ function isVisibleCanvas(canvas) {
   const limit = minSide();
   if (canvas.width < limit || canvas.height < limit) return false;
   if (rect.width < limit / 2 || rect.height < limit / 2) return false;
-  return !isUiOverlayOrHidden(canvas, rect);
+  if (isUiOverlayOrHidden(canvas, rect)) return false;
+  return !isDecorativeOrNonMangaElement(canvas, rect, "canvas");
 }
 
 export function isTargetReady(target) {
@@ -100,16 +176,69 @@ function candidateTargets(root, { includeMarked = false } = {}) {
     if (!includeMarked && canvas.hasAttribute(MARK)) continue;
     if (isVisibleCanvas(canvas)) out.push({ kind: "canvas", el: canvas, url: "" });
   }
-  for (const el of root.querySelectorAll("div[style*='background'], section[style*='background'], a[style*='background']")) {
+  for (const el of root.querySelectorAll("div[style*='background'], section[style*='background']")) {
     if (SKIP_TAGS.has(el.tagName.toLowerCase())) continue;
     if (!includeMarked && el.hasAttribute(MARK)) continue;
     const bg = backgroundImageUrl(el);
     if (!bg) continue;
     const rect = el.getBoundingClientRect();
     if (rect.width < minSide() / 2 || rect.height < minSide() / 2) continue;
+    if (isUiOverlayOrHidden(el, rect)) continue;
+    if (isDecorativeOrNonMangaElement(el, rect, "bg")) continue;
     out.push({ kind: "bg", el, url: bg.url });
   }
-  return out;
+  const vw = window.innerWidth || 1280;
+  const measured = out.map((target) => {
+    const rect = target.el.getBoundingClientRect();
+    return {
+      target,
+      top: rect.top + window.scrollY,
+      left: rect.left + window.scrollX,
+      width: rect.width,
+      height: rect.height,
+    };
+  });
+  return filterCardGridItems(measured, vw).map((item) => item.target);
+}
+
+export function hasReaderContainer(doc = document) {
+  const root = doc?.body || doc?.documentElement;
+  if (!root) return false;
+  const nodes = root.querySelectorAll(
+    "[id*='reader' i], [class*='reader' i], [id*='chapter' i], [class*='chapter' i], [class*='viewer' i], [class*='reading-content' i], [class*='manga-page' i], [class*='comic-page' i]",
+  );
+  for (const node of nodes) {
+    if (!isReaderContainerMeta(elementMetaString(node))) continue;
+    const rect = node.getBoundingClientRect();
+    if (rect.width >= 260 && rect.height >= 260) return true;
+  }
+  return false;
+}
+
+export function shouldTranslatePage(urlString = location.href, targets = null) {
+  const urlKind = classifyPageUrl(urlString);
+  if (urlKind === "non_reader") return false;
+  if (urlKind === "reader") return true;
+
+  // Layer 3 structural verification for unknown/custom URLs.
+  if (hasReaderContainer(document)) return true;
+  const list = targets || collectAllTargets();
+  if (!list.length) return false;
+
+  const vw = window.innerWidth || 1280;
+  const rects = [];
+  for (const target of list) {
+    const r = target.el.getBoundingClientRect();
+    const box = {
+      top: r.top + window.scrollY,
+      left: r.left + window.scrollX,
+      width: r.width,
+      height: r.height,
+    };
+    if (isStrongReaderRect(box, vw, { isCanvas: target.kind === "canvas" })) return true;
+    rects.push(box);
+  }
+  return hasVerticalComicStrip(rects, vw);
 }
 
 export function collectTargets() {

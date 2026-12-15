@@ -245,17 +245,18 @@ async function render(root) {
     ]);
 
     const isByok = settings[PREFERENCE_KEY.ENGINE_MODE] === "byok";
+    const engineMode = isByok ? "byok" : "local";
     const providerKey = settings[PREFERENCE_KEY.BYOK_PROVIDER] || "gemini";
     const providerEntry = BYOK_PROVIDERS.find(([code]) => code === providerKey) || BYOK_PROVIDERS[0];
 
     const byokBody = [
       settingRow(
         el("span", {}, t("engineMode")),
-        select(ENGINE_MODES, isByok ? "byok" : "local", async (value) => {
+        select(ENGINE_MODES, engineMode, async (value) => {
           await setSettings({ [PREFERENCE_KEY.ENGINE_MODE]: value });
           render(root);
         }),
-        ENGINE_MODES.find(([code]) => code === (isByok ? "byok" : "local"))?.[1],
+        ENGINE_MODES.find(([code]) => code === engineMode)?.[1],
       ),
     ];
 

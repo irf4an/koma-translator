@@ -7,12 +7,14 @@ const ORT_DST = path.join(ROOT, "vendor", "ort");
 const ORT_SRC = path.join(ROOT, "node_modules", "onnxruntime-web", "dist");
 
 const HF_BASE = "https://huggingface.co/snowfluke/ppu-paddle-ocr-models/resolve/main";
+const HF_BUBBLE_BASE = "https://huggingface.co/ogkalu/comic-text-and-bubble-detector/resolve/main";
 const MODEL_FILES = [
   ["det.onnx", `${HF_BASE}/detection/PP-OCRv5_mobile_det_infer.onnx`],
   ["rec_multi.onnx", `${HF_BASE}/recognition/PP-OCRv5_mobile_rec_infer.onnx`],
   ["dict_multi.txt", `${HF_BASE}/recognition/ppocrv5_dict.txt`],
   ["en_rec.onnx", `${HF_BASE}/recognition/multi/en/v5/en_PP-OCRv5_mobile_rec_infer.onnx`],
   ["en_dict.txt", `${HF_BASE}/recognition/multi/en/v5/ppocrv5_en_dict.txt`],
+  ["bubble_det.onnx", `${HF_BUBBLE_BASE}/detector-v4-s_int8.onnx`],
 ];
 
 const ORT_FILES = [

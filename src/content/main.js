@@ -14,7 +14,9 @@ import {
   markTarget,
   isTargetReady,
   targetSignature,
+  shouldTranslatePage,
 } from "./detect.js";
+import { classifyPageUrl } from "./chapter-gate.js";
 import { elementToCanvas, downscale, toDataUrl } from "./image.js";
 import { refineByokBubblesAndInpaint } from "./byok-inpaint.js";
 import {
@@ -39,7 +41,7 @@ import {
 import { translateTexts, isRtl } from "./translate.js";
 
 const OWNER_ID = `mt-${Math.random().toString(36).slice(2, 10)}`;
-const CACHE_PREFIX = "mt-cache-v25:";
+const CACHE_PREFIX = "mt-cache-v27:";
 const ANY_CACHE_PREFIX = /^mt-cache-v\d+:/;
 const MAX_CACHE_ENTRIES = 30;
 const LOOKAHEAD_PAGES = 1;
@@ -154,7 +156,11 @@ async function writeCache(key, value) {
 }
 
 async function ensureReady() {
-  if (state.settings) return;
+  if (state.settings) {
+    state.drawer?.show();
+    state.drawer?.sync(state.settings, state.viewMode);
+    return;
+  }
   state.settings = await getSettings();
   pruneCache();
   setUiLang(state.settings[PREFERENCE_KEY.SYSTEM_LANGUAGE]);
@@ -271,6 +277,23 @@ function pruneDetachedOverlays() {
   }
 }
 
+function enterStandby() {
+  state.abort?.abort();
+  state.abort = null;
+  clearTimeout(state.retryTimer);
+  state.retryTimer = null;
+  for (const [el, entry] of state.overlays) {
+    entry.hideTooltip?.();
+    entry.layerHandle?.destroy();
+    el.removeAttribute("data-mt-owner");
+  }
+  state.overlays.clear();
+  state.inFlight.clear();
+  state.pendingCount = 0;
+  state.badge?.hide();
+  state.drawer?.hide();
+}
+
 function handleRouteChangeIfNeeded() {
   if (location.href === state.lastHref) return false;
   state.lastHref = location.href;
@@ -286,6 +309,10 @@ function handleRouteChangeIfNeeded() {
   state.overlays.clear();
   state.inFlight.clear();
   state.pendingCount = 0;
+  if (classifyPageUrl(location.href) === "non_reader") {
+    state.badge?.hide();
+    state.drawer?.hide();
+  }
   return true;
 }
 
@@ -426,8 +453,9 @@ async function handleTarget(target, { force = false, background = false } = {}) 
       return;
     }
     const scaled = downscale(canvas);
+    const engineMode = state.settings[PREFERENCE_KEY.ENGINE_MODE] || "local";
     const useByok =
-      state.settings[PREFERENCE_KEY.ENGINE_MODE] === "byok" &&
+      engineMode === "byok" &&
       Boolean(state.settings[PREFERENCE_KEY.BYOK_API_KEY]?.trim());
     const bubblesOnly = Boolean(state.settings[PREFERENCE_KEY.BUBBLES_ONLY]);
     const engineTag = useByok
@@ -750,6 +778,20 @@ async function pumpWindow() {
   if (!state.active) return;
   handleRouteChangeIfNeeded();
   pruneDetachedOverlays();
+
+  const urlKind = classifyPageUrl(location.href);
+  if (urlKind === "non_reader") {
+    enterStandby();
+    return;
+  }
+  if (urlKind === "unknown") {
+    const probe = collectAllTargets();
+    if (!shouldTranslatePage(location.href, probe)) {
+      enterStandby();
+      return;
+    }
+  }
+
   if (state.pumping) {
     state.repumpRequested = true;
     return;
@@ -764,7 +806,13 @@ async function pumpWindow() {
 
   try {
     while (state.active && !state.abort.signal.aborted) {
-      if (handleRouteChangeIfNeeded()) continue;
+      if (handleRouteChangeIfNeeded()) {
+        if (classifyPageUrl(location.href) === "non_reader") {
+          enterStandby();
+          break;
+        }
+        continue;
+      }
       pruneDetachedOverlays();
       const { target, isAnchor, hasUnready, total } = pickNextWindowTarget();
       if (!target) {
@@ -799,7 +847,6 @@ async function pumpWindow() {
 }
 
 async function runAll() {
-  await ensureReady();
   await startObserving();
   if (!state.active) {
     const host = hostOf(location.href);
@@ -809,6 +856,10 @@ async function runAll() {
       return;
     }
     state.active = true;
+  }
+  if (classifyPageUrl(location.href) === "non_reader") {
+    enterStandby();
+    return;
   }
   if (state.abort) state.abort.abort();
   state.abort = new AbortController();
@@ -845,7 +896,6 @@ async function stopAll() {
 
 async function startObserving() {
   if (state.stopObserver) return;
-  await ensureReady();
   const onNavOrViewport = () => {
     if (!state.active) return;
     handleRouteChangeIfNeeded();
@@ -853,10 +903,15 @@ async function startObserving() {
     pumpWindow();
   };
   const stopViewport = observeViewportChanges(onNavOrViewport);
+  // Catch SPA history.pushState / replaceState navigations even if DOM settled before URL changed.
+  const hrefPoll = setInterval(() => {
+    if (state.active && location.href !== state.lastHref) onNavOrViewport();
+  }, 500);
   window.addEventListener("popstate", onNavOrViewport);
   window.addEventListener("hashchange", onNavOrViewport);
   state.stopObserver = () => {
     stopViewport();
+    clearInterval(hrefPoll);
     window.removeEventListener("popstate", onNavOrViewport);
     window.removeEventListener("hashchange", onNavOrViewport);
   };
@@ -867,7 +922,6 @@ async function boot() {
   if (!host) return;
   if (!(await isAllowed(host))) return;
   state.active = true;
-  await ensureReady();
   await startObserving();
   await pumpWindow();
 }

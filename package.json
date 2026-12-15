@@ -6,8 +6,8 @@
   "scripts": {
     "setup": "node scripts/fetch-models.mjs",
     "build": "bun scripts/build.mjs",
-    "test": "node tests/typography.test.mjs && node tests/translate.test.mjs && node tests/e2e.mjs",
-    "test:unit": "node tests/typography.test.mjs && node tests/translate.test.mjs",
+    "test": "node tests/typography.test.mjs && node tests/translate.test.mjs && node tests/chapter-gate.test.mjs && node tests/bubble-detector.test.mjs && node tests/e2e.mjs",
+    "test:unit": "node tests/typography.test.mjs && node tests/translate.test.mjs && node tests/chapter-gate.test.mjs && node tests/bubble-detector.test.mjs",
     "eval:visual": "node tests/visual-eval.mjs"
   },
   "dependencies": {
