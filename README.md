@@ -4,9 +4,9 @@
 
 <h1 align="center">Koma Translator</h1>
 
-<p align="center"><strong>Read manga across languages with zero credits and zero setup.</strong></p>
+<p align="center"><strong>Read manga, manhwa, and manhua across languages with zero credits and zero setup.</strong></p>
 
-<p align="center">A local-first Chrome extension that translates manga speech bubbles directly over the page using on-device <strong>ONNX Bubble AI (RT-DETR)</strong>, <strong>PaddleOCR (PP-OCRv5) ONNX</strong>, and 1-page contextual translation. No credit caps, no subscriptions, no mandatory API keys, no analytics.</p>
+<p align="center">A local-first Chrome extension that translates manga, manhwa, and manhua speech bubbles directly over the page using on-device <strong>ONNX Bubble AI (RT-DETR)</strong>, <strong>PaddleOCR (PP-OCRv5) ONNX</strong>, and contextual translation (free Google Translate or your own LLM). No credit caps, no subscriptions, no mandatory API keys, no analytics.</p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Chrome-Manifest%20V3-4285F4" alt="Chrome Manifest V3" />
@@ -35,13 +35,14 @@ https://github.com/user-attachments/assets/6555099a-501a-4134-bef3-d14a8af311f7
 
 ## Why Koma Translator
 
-Most manga translator extensions lock reading behind weekly credit limits or paid API keys before you even finish a chapter. Koma Translator flips that model so reading stays free and effortless:
+Most comic translator extensions lock reading behind weekly credit limits or paid API keys before you even finish a chapter. Koma Translator flips that model so reading stays free and effortless:
 
+- **Manga, Manhwa & Manhua ready.** Supports Japanese manga, Korean manhwa/webtoons, Chinese manhua, and English scanlations — handling standard oval bubbles, jagged shout balloons, double bubbles, dark-panel monologues, and full-color open-margin manhwa panels.
 - **No credits, no paywalls.** Local mode runs with zero servers and zero usage quotas. Read one chapter or a hundred.
 - **No setup required.** Install the extension, toggle a site on, and click **Translate**. API keys are completely optional.
-- **On-device ONNX Bubble AI + PaddleOCR (`PP-OCRv5`).** Combines an RT-DETR comic bubble detector (`bubble_det.onnx`) with neural text-line detection and recognition inside Chrome's offscreen runtime — separating double bubbles and manhwa bubbles cleanly.
-- **Whole-page context.** Sends all bubbles on a page together in reading order instead of isolated lines, keeping pronouns and tone consistent across panels.
-- **Built for casual reading.** Natural Indonesian dialogue rules, comic lettering fonts, and automatic sound-effect filtering so artwork stays clean.
+- **On-device ONNX Bubble AI + PaddleOCR (`PP-OCRv5`).** Combines an RT-DETR comic bubble detector (`bubble_det.onnx`) with neural text-line detection and recognition inside Chrome's offscreen runtime — keeping speech bubbles accurate without uploading images to third-party vision servers.
+- **Whole-page & cross-page context.** Sends all bubbles on a page together in reading order (plus recent chapter lines in LLM mode), keeping character names, pronouns, and tone consistent across panels.
+- **Built for casual reading.** Natural Indonesian dialogue presets (`Casual`, `Slang`, `Neutral`), comic lettering fonts, and automatic sound-effect filtering so artwork stays clean.
 - **Private.** No user accounts, no tracking, no telemetry, and BYOK keys stay strictly in your browser storage.
 - **Free for personal use,** under the [PolyForm Noncommercial License 1.0.0](LICENSE).
 
@@ -63,15 +64,15 @@ What Koma Translator does, area by area, and where you find each control.
 
 ### OCR & Detection
 
-- **AI speech-bubble detection.** Runs an on-device RT-DETR INT8 model (`bubble_det.onnx`, ~10.6 MB) via `onnxruntime-web` to locate speech bubbles, bubble text, and free text separately — keeping double bubbles split and manhwa open-margin bubbles intact, with automatic heuristic fallback if unavailable. *Automatic*
-- **Page-level neural text detection & dual recognition.** Combines `PP-OCRv5` (`det.onnx`) with `en_rec.onnx` for crisp English spacing and `rec_multi.onnx` for multilingual/CJK text, plus unclaimed-line recovery for narrow 4-koma bubbles and lazy Tesseract WASM fallback for vertical CJK columns. *Automatic*
-- **SFX & background text filtering.** Ignores floating sound effects and posters so artwork stays clean, plus an optional **Speech Bubbles Only** mode powered by the bubble AI classifier. *Settings › Reader Tools*
+- **AI speech-bubble detection for manga, manhwa & manhua.** Runs an on-device RT-DETR INT8 model (`bubble_det.onnx`, ~10.6 MB) via `onnxruntime-web` to locate speech bubbles, bubble text, and free text separately — splitting double bubbles cleanly, preserving jagged/spiky balloons and full-color manhwa/manhua panels, with automatic heuristic fallback if unavailable. *Automatic*
+- **Page-level neural text detection & dual recognition.** Combines `PP-OCRv5` (`det.onnx`) with `en_rec.onnx` for crisp English spacing and `rec_multi.onnx` for Japanese, Korean (Hangul), Chinese (Simplified/Traditional), and stylized display lettering, plus local region re-detection for hollow/outlined fonts, dark-panel polarity detection, and lazy Tesseract WASM fallback for vertical CJK columns. *Automatic*
+- **SFX & background text filtering.** Ignores floating sound effects and posters so artwork stays clean, plus a smart **Speech Bubbles Only** mode that keeps real comic dialogue and dark-panel monologues while filtering ambient signage. *Settings › Reader Tools*
 
 ### Translation & Context
 
-- **1-page contextual translation.** Packs all bubbles `[0..N]` on a page into a single indexed context call so dialogue flows naturally from panel to panel, with automatic 3-tier fallback if a provider rate-limits. *Translate tab*
-- **Natural Indonesian dialogue.** Normalizes stiff machine phrasing into casual conversational Indonesian when targeting Indonesian (`id`). *Translate › Target language*
-- **Smart defaults.** Automatically defaults Indonesian Chrome/timezone users to Indonesian (`id`), while supporting English, Japanese, Korean, Simplified/Traditional Chinese, Indonesian, and `Auto` source detection. *Translate tab*
+- **1-page contextual translation.** Packs all bubbles `[0..N]` on a page into a single indexed context call so dialogue flows naturally from panel to panel, with automatic 3-tier fallback if Google Translate rate-limits. *Translate tab*
+- **Natural Indonesian dialogue.** Normalizes stiff machine phrasing into conversational Indonesian when targeting Indonesian (`id`), with selectable dialogue tone (**Casual `aku/kamu`**, **Slang `gue/elo`**, or **Neutral**) in LLM mode. *Translate › Target language / Settings › Translation Engine*
+- **Multi-script comic support.** Supports Japanese (Manga), Korean (Manhwa), Simplified & Traditional Chinese (Manhua), English, Indonesian, and `Auto` source detection, with automatic Indonesian defaults for Indonesian Chrome/timezone users. *Translate tab*
 
 ### Reader Overlay
 
@@ -81,10 +82,11 @@ What Koma Translator does, area by area, and where you find each control.
 - **Quick view & page controls.** Switch between **Translated** and **Original** views, trigger per-page **Re-Translate**, or **Download** the translated page image. *Settings › Reader Tools*
 - **7-day local cache.** Reopening a translated chapter loads instantly from local cache, with one-click clearing anytime. *Translate › Clear translation cache*
 
-### AI Engine (BYOK — Optional)
+### Translation Engine (Optional LLM / BYOK)
 
-- **1-shot Vision + Translate.** Switch from `Local (ONNX Bubble AI + PaddleOCR)` to `BYOK AI (Vision + Translate)` to use your own **Gemini**, **OpenAI**, **OpenRouter**, or custom OpenAI-compatible endpoint. *Settings › AI Engine (BYOK)*
-- **Built-in connection test.** Verify your API key and model latency directly from Settings before translating. *Settings › AI Engine (BYOK)*
+- **Hybrid Local OCR + LLM Translate.** Switch from `Local OCR + Google Translate` to `Local OCR + LLM Translate` to keep fast on-device OCR & inpainting while sending only compact page text JSON (~10x fewer tokens than Vision APIs) to your chosen LLM. *Settings › Translation Engine*
+- **Six ready-to-use provider presets.** Built-in presets for **Groq Free Tier** (`openai/gpt-oss-20b` & `openai/gpt-oss-120b`), **Google Gemini** (`gemini-3.5-flash-lite`), **OpenRouter**, **Ollama Local** (no API key required), **OpenAI**, and any **Custom** OpenAI-compatible endpoint. *Settings › Translation Engine*
+- **Chapter context memory & dialogue style.** Carries the last ~6 translated lines from previous pages in the same chapter so character voice and pronouns stay consistent, paired with selectable **Casual**, **Slang**, and **Neutral** dialogue styles and a built-in **Test Connection** check. *Settings › Translation Engine*
 
 ### Themes & Localization
 
