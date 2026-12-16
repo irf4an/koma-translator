@@ -1,7 +1,7 @@
-// Service worker: owns the offscreen OCR document, BYOK Vision API calls, context menu, and per-site toggles.
+// Service worker: owns the offscreen OCR document, BYOK LLM text translation, context menu, and per-site toggles.
 import { MESSAGE } from "../shared/consts.js";
 import { hostOf, toggleAllowed, isAllowed, getSettings } from "../shared/storage.js";
-import { runByokVisionTranslate, testByokConnection } from "./byok.js";
+import { runByokTextTranslate, testByokConnection } from "./byok.js";
 
 const OFFSCREEN_PATH = "src/offscreen/offscreen.html";
 const MENU_ID = "mt-toggle-site";
@@ -248,25 +248,19 @@ async function handleOcrRequest(message, sender) {
   return response;
 }
 
-async function handleByokRequest(message, sender) {
-  let payload = message.payload || {};
-  if (!payload.dataUrl && payload.imageUrl) {
-    const referer = sender?.tab?.url || sender?.url || "";
-    const dataUrl = await fetchImageAsDataUrl(payload.imageUrl, referer, { compactJpeg: true });
-    payload = { ...payload, dataUrl };
-  }
+async function handleByokTranslate(message) {
+  const payload = message.payload || {};
   const settings = await getSettings();
-  const result = await runByokVisionTranslate({
+  const result = await runByokTextTranslate({
     provider: settings.byokProvider,
     apiKey: settings.byokApiKey,
     model: settings.byokModel,
     baseUrl: settings.byokBaseUrl,
-    dataUrl: payload.dataUrl,
-    width: payload.width,
-    height: payload.height,
+    texts: payload.texts || [],
     sourceLang: payload.sourceLang,
     targetLang: payload.targetLang,
-    includeSource: Boolean(settings.shouldShowTooltips),
+    tone: settings.byokTone || "casual",
+    previousContext: payload.previousContext || [],
   });
   return { ok: true, result };
 }
@@ -316,8 +310,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
     return true;
   }
-  if (message?.target === "background" && message.type === MESSAGE.BYOK_VISION) {
-    handleByokRequest(message, sender)
+  if (message?.target === "background" && message.type === MESSAGE.BYOK_TRANSLATE) {
+    handleByokTranslate(message)
       .then((response) => sendResponse(response))
       .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
     return true;

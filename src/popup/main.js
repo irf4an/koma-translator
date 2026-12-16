@@ -3,11 +3,13 @@ import {
   BYOK_PROVIDERS,
   ENGINE_MODES,
   FONT_FAMILIES,
+  GROQ_MODELS,
   MESSAGE,
   PREFERENCE_KEY,
   SOURCE_LANGS,
   SYSTEM_LANGS,
   TARGET_LANGS,
+  TRANSLATION_TONES,
 } from "../shared/consts.js";
 import { getSettings, setSettings, hostOf, isAllowed, toggleAllowed } from "../shared/storage.js";
 import { setUiLang, t } from "../shared/i18n.js";
@@ -229,9 +231,14 @@ async function render(root) {
       el(
         "p",
         { className: "note" },
-        settings[PREFERENCE_KEY.ENGINE_MODE] === "byok" && settings[PREFERENCE_KEY.BYOK_API_KEY]?.trim()
-          ? t("quotaNoteByok")
-          : t("quotaNote"),
+        (() => {
+          if (settings[PREFERENCE_KEY.ENGINE_MODE] !== "byok") return t("quotaNote");
+          const prov =
+            BYOK_PROVIDERS.find(([c]) => c === (settings[PREFERENCE_KEY.BYOK_PROVIDER] || "groq")) ||
+            BYOK_PROVIDERS[0];
+          const ready = !prov[5] || Boolean(settings[PREFERENCE_KEY.BYOK_API_KEY]?.trim());
+          return ready ? t("quotaNoteByok") : t("byokMissingKey");
+        })(),
       ),
     ]);
   } else {
@@ -246,8 +253,10 @@ async function render(root) {
 
     const isByok = settings[PREFERENCE_KEY.ENGINE_MODE] === "byok";
     const engineMode = isByok ? "byok" : "local";
-    const providerKey = settings[PREFERENCE_KEY.BYOK_PROVIDER] || "gemini";
+    const providerKey = settings[PREFERENCE_KEY.BYOK_PROVIDER] || "groq";
     const providerEntry = BYOK_PROVIDERS.find(([code]) => code === providerKey) || BYOK_PROVIDERS[0];
+    const requiresKey = Boolean(providerEntry[5]);
+    const defaultBaseUrl = providerEntry[4] || "";
 
     const byokBody = [
       settingRow(
@@ -262,10 +271,17 @@ async function render(root) {
 
     if (isByok) {
       const apiKeyUrl = providerEntry[3] || "";
+      const isOllama = providerKey === "ollama";
+      const showBaseUrl = providerKey === "custom" || isOllama;
+      const toneValue = settings[PREFERENCE_KEY.BYOK_TONE] || "casual";
+      const toneOptions = TRANSLATION_TONES.map(([code]) => [
+        code,
+        t(code === "slang" ? "byokToneSlang" : code === "neutral" ? "byokToneNeutral" : "byokToneCasual"),
+      ]);
       const apiKeyInput = el("input", {
         type: "password",
         className: "input",
-        placeholder: "sk-... / AIza...",
+        placeholder: requiresKey ? "gsk_... / AIza... / sk-..." : isOllama ? "Optional (local)" : "Optional / sk-...",
         value: settings[PREFERENCE_KEY.BYOK_API_KEY] || "",
         oninput: (event) => {
           uiState.byokTestState = "";
@@ -274,14 +290,24 @@ async function render(root) {
         },
         onchange: (event) => setSettings({ [PREFERENCE_KEY.BYOK_API_KEY]: event.target.value.trim() }),
       });
-      const modelInput = el("input", {
-        type: "text",
-        className: "input",
-        placeholder: providerEntry[2],
-        value: settings[PREFERENCE_KEY.BYOK_MODEL] || providerEntry[2],
-        onchange: (event) =>
-          setSettings({ [PREFERENCE_KEY.BYOK_MODEL]: event.target.value.trim() || providerEntry[2] }),
-      });
+      const isGroq = providerKey === "groq";
+      const groqModelVal = GROQ_MODELS.some(([code]) => code === settings[PREFERENCE_KEY.BYOK_MODEL])
+        ? settings[PREFERENCE_KEY.BYOK_MODEL]
+        : GROQ_MODELS[0][0];
+      const modelInput = isGroq
+        ? select(GROQ_MODELS, groqModelVal, (value) => {
+            uiState.byokTestState = "";
+            uiState.byokTestMsg = "";
+            setSettings({ [PREFERENCE_KEY.BYOK_MODEL]: value });
+          })
+        : el("input", {
+            type: "text",
+            className: "input",
+            placeholder: providerEntry[2],
+            value: settings[PREFERENCE_KEY.BYOK_MODEL] || providerEntry[2],
+            onchange: (event) =>
+              setSettings({ [PREFERENCE_KEY.BYOK_MODEL]: event.target.value.trim() || providerEntry[2] }),
+          });
       let baseUrlInput = null;
 
       byokBody.push(
@@ -294,24 +320,33 @@ async function render(root) {
               const nextProv = BYOK_PROVIDERS.find(([c]) => c === value) || BYOK_PROVIDERS[0];
               uiState.byokTestState = "";
               uiState.byokTestMsg = "";
-              await setSettings({
+              const patch = {
                 [PREFERENCE_KEY.BYOK_PROVIDER]: value,
                 [PREFERENCE_KEY.BYOK_MODEL]: nextProv[2],
-              });
+              };
+              if (value === "ollama" || value === "custom") {
+                patch[PREFERENCE_KEY.BYOK_BASE_URL] = nextProv[4] || "";
+              }
+              await setSettings(patch);
               render(root);
             },
           ),
         ),
+        settingRow(
+          el("span", {}, t("byokTone")),
+          select(toneOptions, toneValue, (value) => setSettings({ [PREFERENCE_KEY.BYOK_TONE]: value })),
+        ),
         settingRow(el("span", {}, t("byokApiKey")), apiKeyInput),
         settingRow(el("span", {}, t("byokModel")), modelInput),
       );
-      if (providerKey === "custom") {
+      if (showBaseUrl) {
         baseUrlInput = el("input", {
           type: "url",
           className: "input",
-          placeholder: "https://api.openai.com/v1",
-          value: settings[PREFERENCE_KEY.BYOK_BASE_URL] || "",
-          onchange: (event) => setSettings({ [PREFERENCE_KEY.BYOK_BASE_URL]: event.target.value.trim() }),
+          placeholder: defaultBaseUrl || "https://api.openai.com/v1",
+          value: settings[PREFERENCE_KEY.BYOK_BASE_URL] || defaultBaseUrl,
+          onchange: (event) =>
+            setSettings({ [PREFERENCE_KEY.BYOK_BASE_URL]: event.target.value.trim() || defaultBaseUrl }),
         });
         byokBody.push(settingRow(el("span", {}, t("byokBaseUrl")), baseUrlInput));
       }
@@ -360,13 +395,15 @@ async function render(root) {
                   },
                 );
               });
+              const resolvedModel = res.model || model;
+              modelInput.value = resolvedModel;
               await setSettings({
                 [PREFERENCE_KEY.BYOK_API_KEY]: key,
-                [PREFERENCE_KEY.BYOK_MODEL]: model,
+                [PREFERENCE_KEY.BYOK_MODEL]: resolvedModel,
                 ...(baseUrlInput ? { [PREFERENCE_KEY.BYOK_BASE_URL]: baseUrl } : {}),
               });
               uiState.byokTestState = "ok";
-              uiState.byokTestMsg = `${t("byokTestOk")} (${res.model}, ${res.latencyMs}ms)`;
+              uiState.byokTestMsg = `${t("byokTestOk")} (${resolvedModel}, ${res.latencyMs}ms)`;
               testStatusEl.className = "byok-test-msg is-ok";
               testStatusEl.textContent = uiState.byokTestMsg;
             } catch (error) {
@@ -382,6 +419,7 @@ async function render(root) {
         t("byokTestBtn"),
       );
 
+      const missingRequiredKey = requiresKey && !settings[PREFERENCE_KEY.BYOK_API_KEY]?.trim();
       byokBody.push(
         el("div", { className: "byok-actions" }, [
           testBtn,
@@ -394,15 +432,15 @@ async function render(root) {
                   target: "_blank",
                   rel: "noopener noreferrer",
                 },
-                t("byokGetKey"),
+                isOllama ? t("byokGetOllama") : t("byokGetKey"),
               )
             : null,
         ]),
         testStatusEl,
         el(
           "p",
-          { className: `note${!settings[PREFERENCE_KEY.BYOK_API_KEY]?.trim() ? " note-warn" : ""}` },
-          !settings[PREFERENCE_KEY.BYOK_API_KEY]?.trim() ? t("byokMissingKey") : t("byokHint"),
+          { className: `note${missingRequiredKey ? " note-warn" : ""}` },
+          missingRequiredKey ? t("byokMissingKey") : isOllama ? t("byokOllamaHint") : t("byokHint"),
         ),
       );
     } else {

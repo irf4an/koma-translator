@@ -18,7 +18,6 @@ import {
 } from "./detect.js";
 import { classifyPageUrl } from "./chapter-gate.js";
 import { elementToCanvas, downscale, toDataUrl } from "./image.js";
-import { refineByokBubblesAndInpaint } from "./byok-inpaint.js";
 import {
   injectStyles,
   ensureRoot,
@@ -38,10 +37,10 @@ import {
   createBadge,
   statusText,
 } from "./overlay.js";
-import { translateTexts, isRtl } from "./translate.js";
+import { translateTexts, translateTextsWithByok, isRtl } from "./translate.js";
 
 const OWNER_ID = `mt-${Math.random().toString(36).slice(2, 10)}`;
-const CACHE_PREFIX = "mt-cache-v27:";
+const CACHE_PREFIX = "mt-cache-v31:";
 const ANY_CACHE_PREFIX = /^mt-cache-v\d+:/;
 const MAX_CACHE_ENTRIES = 30;
 const LOOKAHEAD_PAGES = 1;
@@ -62,6 +61,7 @@ const state = {
   retryTimer: null,
   pendingCount: 0,
   lastHref: location.href,
+  chapterContext: [],
   stopObserver: null,
 };
 
@@ -71,27 +71,6 @@ function log(...args) {
 
 function cacheKey(url, from, to, size, engineTag = "local") {
   return `${CACHE_PREFIX}${engineTag}|${from}|${to}|${size}|${url}`;
-}
-
-// Downscale + JPEG-compress manga image for BYOK Vision to minimize vision token usage
-// while keeping speech-bubble lettering sharp.
-function toCompactByokJpeg(canvas) {
-  const maxW = 1024;
-  const maxH = 1440;
-  const scale = Math.min(1, maxW / Math.max(1, canvas.width), maxH / Math.max(1, canvas.height));
-  if (scale >= 0.99) {
-    return canvas.toDataURL("image/jpeg", 0.78);
-  }
-  const tmp = document.createElement("canvas");
-  tmp.width = Math.max(1, Math.round(canvas.width * scale));
-  tmp.height = Math.max(1, Math.round(canvas.height * scale));
-  const ctx = tmp.getContext("2d");
-  ctx.fillStyle = "#ffffff";
-  ctx.fillRect(0, 0, tmp.width, tmp.height);
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = "high";
-  ctx.drawImage(canvas, 0, 0, tmp.width, tmp.height);
-  return tmp.toDataURL("image/jpeg", 0.78);
 }
 
 async function readCache(key) {
@@ -203,7 +182,9 @@ function isRateLimitError(error) {
 
 function showFailureStatus(error) {
   if (!state.badge) return;
-  if (isRateLimitError(error)) {
+  const msg = String(error?.message || error || "");
+  const isLlmMode = state.settings?.[PREFERENCE_KEY.ENGINE_MODE] === "byok";
+  if (isRateLimitError(error) && !isLlmMode) {
     state.badge.show({
       status: STATUS.FAILED,
       text: t("rateLimited"),
@@ -212,7 +193,7 @@ function showFailureStatus(error) {
     });
     return;
   }
-  setStatus(STATUS.FAILED, 0, String(error?.message || error));
+  setStatus(STATUS.FAILED, 0, msg);
 }
 
 function paceDelay(ms, signal) {
@@ -290,6 +271,7 @@ function enterStandby() {
   state.overlays.clear();
   state.inFlight.clear();
   state.pendingCount = 0;
+  state.chapterContext = [];
   state.badge?.hide();
   state.drawer?.hide();
 }
@@ -309,6 +291,7 @@ function handleRouteChangeIfNeeded() {
   state.overlays.clear();
   state.inFlight.clear();
   state.pendingCount = 0;
+  state.chapterContext = [];
   if (classifyPageUrl(location.href) === "non_reader") {
     state.badge?.hide();
     state.drawer?.hide();
@@ -454,19 +437,18 @@ async function handleTarget(target, { force = false, background = false } = {}) 
     }
     const scaled = downscale(canvas);
     const engineMode = state.settings[PREFERENCE_KEY.ENGINE_MODE] || "local";
-    const useByok =
-      engineMode === "byok" &&
-      Boolean(state.settings[PREFERENCE_KEY.BYOK_API_KEY]?.trim());
+    const useLlm = engineMode === "byok";
     const bubblesOnly = Boolean(state.settings[PREFERENCE_KEY.BUBBLES_ONLY]);
-    const engineTag = useByok
-      ? `byok:${state.settings[PREFERENCE_KEY.BYOK_PROVIDER] || "gemini"}:${state.settings[PREFERENCE_KEY.BYOK_MODEL] || ""}`
+    const tone = state.settings[PREFERENCE_KEY.BYOK_TONE] || "casual";
+    const engineTag = useLlm
+      ? `llm:${state.settings[PREFERENCE_KEY.BYOK_PROVIDER] || "groq"}:${state.settings[PREFERENCE_KEY.BYOK_MODEL] || ""}:${tone}:${bubblesOnly ? "b" : "a"}`
       : bubblesOnly
         ? "local:bubbles"
         : "local";
 
     let dataUrl = null;
     try {
-      dataUrl = useByok ? toCompactByokJpeg(scaled) : toDataUrl(scaled);
+      dataUrl = toDataUrl(scaled);
     } catch (error) {
       // Cross-origin <img> taints canvas; background service worker will fetch it via host_permissions.
       if (!target.url) throw error;
@@ -493,79 +475,57 @@ async function handleTarget(target, { force = false, background = false } = {}) 
     }
 
     try {
-      let translated;
-      let sourceWidth = scaled.width;
-      let sourceHeight = scaled.height;
-      let inpaintDataUrl = null;
+      // Both engines share the same local ONNX Bubble AI + PaddleOCR + inpainting pipeline;
+      // Engine 2 ("Local OCR + LLM Translate") sends only the extracted 1-page text JSON to the LLM.
+      const ocr = await new Promise((resolve, reject) => {
+        chrome.runtime.sendMessage(
+          {
+            target: "background",
+            type: MESSAGE.OFFSCREEN_OCR,
+            payload: {
+              dataUrl,
+              imageUrl: dataUrl ? undefined : target.url,
+              width: scaled.width,
+              height: scaled.height,
+              sourceLang: from,
+              bubblesOnly,
+            },
+          },
+          (response) => {
+            if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
+            else if (!response?.ok) reject(new Error(response?.error || "OCR failed"));
+            else resolve(response.result);
+          },
+        );
+      });
 
-      if (useByok) {
-        // 1-shot BYOK Vision + Translate: bypasses Tesseract OCR and Google Translate completely.
-        const byokRes = await new Promise((resolve, reject) => {
-          chrome.runtime.sendMessage(
-            {
-              target: "background",
-              type: MESSAGE.BYOK_VISION,
-              payload: {
-                dataUrl,
-                imageUrl: dataUrl ? undefined : target.url,
-                width: scaled.width,
-                height: scaled.height,
-                sourceLang: from,
-                targetLang: to,
-              },
-            },
-            (response) => {
-              if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
-              else if (!response?.ok) reject(new Error(response?.error || "BYOK Vision failed"));
-              else resolve(response.result);
-            },
-          );
-        });
-        translated = byokRes.bubbles || [];
-        sourceWidth = byokRes.sourceWidth || scaled.width;
-        sourceHeight = byokRes.sourceHeight || scaled.height;
-        if (!translated.length) {
-          if (force) clearTargetOverlay(target.el);
-          ensureActionOnlyOverlay(target);
-          return;
+      if (!ocr.bubbles.length) {
+        if (force) clearTargetOverlay(target.el);
+        ensureActionOnlyOverlay(target);
+        return;
+      }
+
+      const translated = useLlm
+        ? await translateTextsWithByok(ocr.bubbles, {
+            from,
+            to,
+            previousContext: state.chapterContext,
+            signal: state.abort?.signal,
+          })
+        : await translateTexts(ocr.bubbles, { from, to, signal: state.abort?.signal });
+
+      const sourceWidth = ocr.sourceWidth || scaled.width;
+      const sourceHeight = ocr.sourceHeight || scaled.height;
+      const inpaintDataUrl = ocr.inpaintDataUrl || null;
+
+      if (useLlm && translated.length) {
+        // Keep last 6 dialogue pairs from this page as lightweight cross-page chapter context.
+        const pagePairs = translated
+          .filter((b) => b.style !== "sfx" && b.text && b.translated)
+          .map((b) => ({ s: b.text, t: b.translated }));
+        if (pagePairs.length) {
+          state.chapterContext = pagePairs.slice(-6);
         }
-        const cleanBase = dataUrl ? scaled : await fetchCleanBaseImage(target).catch(() => null);
-        const refined = refineByokBubblesAndInpaint(cleanBase, sourceWidth, sourceHeight, translated);
-        translated = refined.bubbles;
-        inpaintDataUrl = refined.inpaintDataUrl;
-      } else {
-        const ocr = await new Promise((resolve, reject) => {
-          chrome.runtime.sendMessage(
-            {
-              target: "background",
-              type: MESSAGE.OFFSCREEN_OCR,
-              payload: {
-                dataUrl,
-                imageUrl: dataUrl ? undefined : target.url,
-                width: scaled.width,
-                height: scaled.height,
-                sourceLang: from,
-                bubblesOnly,
-              },
-            },
-            (response) => {
-              if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
-              else if (!response?.ok) reject(new Error(response?.error || "OCR failed"));
-              else resolve(response.result);
-            },
-          );
-        });
-
-        if (!ocr.bubbles.length) {
-          if (force) clearTargetOverlay(target.el);
-          ensureActionOnlyOverlay(target);
-          return;
-        }
-
-        translated = await translateTexts(ocr.bubbles, { from, to, signal: state.abort?.signal });
-        sourceWidth = ocr.sourceWidth || scaled.width;
-        sourceHeight = ocr.sourceHeight || scaled.height;
-        inpaintDataUrl = ocr.inpaintDataUrl || null;
       }
 
       if (!target.el.isConnected || location.href !== state.lastHref) return;
@@ -873,6 +833,7 @@ async function runAll() {
     el.removeAttribute("data-mt-owner");
   }
   state.overlays.clear();
+  state.chapterContext = [];
   await pumpWindow();
 }
 
@@ -890,6 +851,7 @@ async function stopAll() {
   state.overlays.clear();
   state.inFlight.clear();
   state.pendingCount = 0;
+  state.chapterContext = [];
   state.badge?.hide();
   state.drawer?.hide();
 }
@@ -964,6 +926,7 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
     changes[PREFERENCE_KEY.ENGINE_MODE] ||
     changes[PREFERENCE_KEY.BYOK_PROVIDER] ||
     changes[PREFERENCE_KEY.BYOK_MODEL] ||
+    changes[PREFERENCE_KEY.BYOK_TONE] ||
     changes[PREFERENCE_KEY.BUBBLES_ONLY]
   ) {
     const host = hostOf(location.href);

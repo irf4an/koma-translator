@@ -83,12 +83,9 @@ export function downscale(source, { maxWidth = MAX_IMAGE_WIDTH, maxHeight = MAX_
   return canvas;
 }
 
-export function toDataUrl(canvas, quality = 0.95) {
-  // Prefer lossless PNG for standard manga pages so crisp lettering and thin bubble outlines
-  // are never softened by lossy WebP/JPEG compression before local Tesseract OCR.
-  if (canvas.width * canvas.height <= 2_600_000 && Math.max(canvas.width, canvas.height) <= 4096) {
-    return canvas.toDataURL("image/png");
-  }
+export function toDataUrl(canvas, quality = 0.94) {
+  // High-quality WebP encodes 4-6x faster than lossless PNG on the main thread and cuts
+  // IPC payload size dramatically while keeping lettering sharp for neural ONNX OCR.
   const type = Math.max(canvas.width, canvas.height) > 16383 ? "image/jpeg" : "image/webp";
   return canvas.toDataURL(type, quality);
 }

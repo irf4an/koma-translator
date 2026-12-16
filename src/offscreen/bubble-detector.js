@@ -17,6 +17,7 @@ const LABEL_TEXT_FREE = 2;
 let bubbleInitPromise = null;
 let bubbleSess = null;
 let scratchCanvas = null;
+let inputTensorBuf = null;
 
 function runtimeUrl(path) {
   return typeof chrome !== "undefined" && chrome?.runtime?.getURL ? chrome.runtime.getURL(path) : path;
@@ -144,10 +145,17 @@ export function groupAiDetections(rawDets, width, height, { bubblesOnly = false 
       const cy = tb.y + tb.h * 0.5;
       const centerIn = cx >= b.x && cx <= b.x + b.w && cy >= b.y && cy <= b.y + b.h;
       const cov = intersectArea(b, tb) / Math.max(1, boxArea(tb));
-      if (centerIn || cov >= 0.5) {
-        inside.push(tb);
-        usedTextBubbles.add(tb);
+      if (!centerIn && cov < 0.5) continue;
+      // Do not let a single bubble claim a giant merged text_bubble that spans across
+      // two staggered/double bubbles; let each bubble resolve its own PaddleOCR lines instead.
+      if (cov < 0.72) {
+        const spansSibling = bubbles.some(
+          (ob) => ob !== b && intersectArea(ob, tb) / Math.max(1, boxArea(tb)) >= 0.25,
+        );
+        if (spansSibling) continue;
       }
+      inside.push(tb);
+      usedTextBubbles.add(tb);
     }
 
     let textBox;
@@ -233,12 +241,14 @@ export async function detectComicBubbles(sourceCanvas, width, height, { bubblesO
   const px = ctx.getImageData(0, 0, INPUT_SIZE, INPUT_SIZE).data;
 
   const plane = INPUT_SIZE * INPUT_SIZE;
-  const floatData = new Float32Array(3 * plane);
+  if (!inputTensorBuf) inputTensorBuf = new Float32Array(3 * plane);
+  const floatData = inputTensorBuf;
+  const inv255 = 1 / 255;
   for (let i = 0; i < plane; i++) {
-    const o = i * 4;
-    floatData[i] = px[o] / 255;
-    floatData[plane + i] = px[o + 1] / 255;
-    floatData[plane * 2 + i] = px[o + 2] / 255;
+    const o = i << 2;
+    floatData[i] = px[o] * inv255;
+    floatData[plane + i] = px[o + 1] * inv255;
+    floatData[(plane << 1) + i] = px[o + 2] * inv255;
   }
 
   const feeds = {

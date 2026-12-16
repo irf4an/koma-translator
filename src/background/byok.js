@@ -1,6 +1,7 @@
-// Token-efficient 1-shot BYOK Vision + Translate client (Gemini, OpenAI, OpenRouter, Custom).
-// Reads speech bubbles and translates them in a single compact JSON API call, bypassing
-// both local Tesseract OCR and Google Translate.
+// Token-efficient 1-page JSON LLM text translator for hybrid "Local OCR + LLM Translate" mode.
+// Supports Groq (Free Tier), Gemini (Google AI), OpenRouter, Ollama (Local), OpenAI, and Custom
+// OpenAI-compatible endpoints. Zero image/vision upload; strict errors (no silent Google fallback).
+import { BYOK_PROVIDERS } from "../shared/consts.js";
 
 const LANG_NAME = {
   auto: "auto-detected source language",
@@ -26,100 +27,6 @@ const LANG_NAME = {
   nl: "Dutch",
 };
 
-const STYLE_MAP = {
-  n: "normal",
-  s: "sfx",
-  i: "inverted",
-  o: "outlined",
-  h: "halo",
-};
-
-// Pure onomatopoeia / sound effects skipped even if a model labels them as normal bubbles.
-const BYOK_PURE_SFX_TOKENS = new Set([
-  "sfx", "bam", "bang", "boom", "pow", "wham", "slam", "smack", "slap", "snap",
-  "crack", "crash", "crunch", "click", "rattle", "rumble", "rustle", "clatter",
-  "swish", "whoosh", "woosh", "swoosh", "fwoosh", "splash", "drip", "thud", "thump",
-  "whump", "whumf", "creak", "clack", "clank", "clang", "clink", "ting", "kling", "klang",
-  "krak", "krrk", "shing", "fwip", "fwish", "boing", "bonk", "doink", "thwack",
-  "sizzle", "skid", "screech", "squeak", "squeal", "plop", "splosh", "splat", "squish",
-  "squelch", "bloop", "glug", "whir", "honk", "chirp", "tweet", "bark", "woof", "meow",
-  "vroom", "broom", "vrrm", "brm", "brmm", "brmmm", "brmmmm", "bwo", "vo", "voo", "vooo",
-  "klik", "krek", "brak", "ktak", "ngung", "kruru", "kururu", "guk", "plak", "duar", "dor",
-  "wush", "byur", "bip", "kring", "dengung", "klotak", "gemeratak", "gemuruh", "derit",
-  "decit", "gleg", "srup", "uhuk", "klek", "krik", "srek", "duk", "dug", "deg", "dag",
-  "bz", "bzz", "zzt", "zz", "zzz", "hum", "hiss", "fizz", "buzz", "beep", "boop",
-  "ding", "dong", "tick", "tock", "badump", "doki", "chomp", "slurp", "munch", "gobble",
-  "snore", "hic", "burp", "grr", "grrr", "shh", "shhh", "pfft", "tsk",
-]);
-
-function isPureSfxByokItem(source, translated, style, targetLang) {
-  if (style === "sfx") return true;
-  const checkText = (raw) => {
-    const clean = String(raw || "").trim();
-    if (!clean) return false;
-    if (
-      targetLang !== "ja" &&
-      clean.length <= 12 &&
-      /^[\u30A0-\u30FF\u30FC\u3000\s!！?？…・.]+$/.test(clean) &&
-      /[\u30A1-\u30F6]/.test(clean)
-    ) {
-      return true;
-    }
-    const tokens = clean.toLowerCase().match(/[a-z]+/g);
-    if (!tokens || tokens.length === 0 || tokens.length > 3) return false;
-    // Do not filter prose that includes sentence commas/semicolons unless it is pure SFX tokens.
-    return tokens.every((tok) => {
-      if (BYOK_PURE_SFX_TOKENS.has(tok)) return true;
-      const squashed2 = tok.replace(/(.)\1{2,}$/g, "$1$1");
-      if (BYOK_PURE_SFX_TOKENS.has(squashed2)) return true;
-      const squashed1 = tok.replace(/(.)\1+/g, "$1");
-      if (BYOK_PURE_SFX_TOKENS.has(squashed1)) return true;
-      return false;
-    });
-  };
-  return checkText(translated) || checkText(source);
-}
-
-function buildCompactPrompt(sourceLang, targetLang, { includeSource = true } = {}) {
-  const src = LANG_NAME[sourceLang] || sourceLang || "auto";
-  const dst = LANG_NAME[targetLang] || targetLang || "Indonesian";
-  const idStyle =
-    targetLang === "id"
-      ? " Natural casual Indonesian manga dialogue (aku/kamu, keep subjects)."
-      : " Natural manga dialogue.";
-  const schema = includeSource
-    ? `{"items":[{"b":[y1,x1,y2,x2],"s":"orig","t":"trans","k":"n|i|o"}]}`
-    : `{"items":[{"b":[y1,x1,y2,x2],"t":"trans","k":"n|i|o"}]}`;
-  return (
-    `OCR & translate ONLY spoken dialogue, thoughts, and narration boxes from ${src} to ${dst}.${idStyle} ` +
-    `STRICTLY SKIP all sound effects / SFX / onomatopoeia (even inside sound bubbles, jagged bursts, or floating on artwork). ` +
-    `Return ONLY JSON: ${schema}. ` +
-    `b=0..1000 normalized box tightly around text inside bubble; k: n=normal,i=white-on-dark,o=outlined dialogue/title; ` +
-    `add "it":1 if italic, "bd":1 if bold. Empty: {"items":[]}.`
-  );
-}
-
-function parseDataUrl(dataUrl) {
-  const m = String(dataUrl || "").match(/^data:([^;,]+)(?:;[^,]*)*;base64,(.+)$/);
-  if (!m) throw new Error("Invalid image data URL");
-  const rawMime = m[1].toLowerCase().trim();
-  const mime =
-    rawMime === "image/jpeg" || rawMime === "image/png" || rawMime === "image/webp"
-      ? rawMime
-      : "image/jpeg";
-  return { mime, base64: m[2] };
-}
-
-function extractApiError(errText, status, prefix) {
-  try {
-    const j = JSON.parse(errText);
-    const msg = j?.error?.message || j?.message || errText;
-    return `${prefix} HTTP ${status}: ${String(msg).slice(0, 180)}`;
-  } catch {
-    return `${prefix} HTTP ${status}: ${String(errText || "").slice(0, 180)}`;
-  }
-}
-
 const GEMINI_SAFETY_SETTINGS = [
   { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" },
   { category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_NONE" },
@@ -127,9 +34,95 @@ const GEMINI_SAFETY_SETTINGS = [
   { category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_NONE" },
 ];
 
-export function parseByokResponse(rawText, width, height, targetLang = "id") {
+export function resolveProviderConfig(provider, model, baseUrl) {
+  const entry = BYOK_PROVIDERS.find(([code]) => code === provider) || BYOK_PROVIDERS[0];
+  const [code, label, defaultModel, , defaultBaseUrl, requiresKey] = entry;
+  let resolvedModel = String(model || "").trim() || defaultModel;
+  // Auto-migrate retired Groq Llama 3.x IDs moved to Enterprise-only tier.
+  if (code === "groq" && /^(?:llama-3\.3-70b-versatile|llama-3\.1-8b-instant)$/i.test(resolvedModel)) {
+    resolvedModel = defaultModel;
+  }
+  const resolvedBaseUrl =
+    code === "custom" || code === "ollama"
+      ? String(baseUrl || "").trim() || defaultBaseUrl
+      : defaultBaseUrl;
+  return {
+    code,
+    label,
+    model: resolvedModel,
+    baseUrl: resolvedBaseUrl,
+    requiresKey: Boolean(requiresKey),
+  };
+}
+
+function toneInstruction(targetLang, tone) {
+  if (targetLang === "id") {
+    if (tone === "slang") {
+      return (
+        "Use natural, punchy Indonesian manga slang (gue/elo or gua/lu, natural particles like sih/kok/dong/nih where fitting). " +
+        "Translate idioms, sports terms, and banter by real meaning, NEVER word-for-word (e.g. basketball 'two more baskets' -> 'dua poin lagi', not 'dua keranjang lagi')."
+      );
+    }
+    if (tone === "neutral") {
+      return (
+        "Use clean, natural semi-formal Indonesian dialogue (neutral aku/kamu or saya/Anda matching speaker politeness). " +
+        "Translate idioms and domain terms naturally by meaning, never stiffly literal."
+      );
+    }
+    return (
+      "Use natural, expressive casual Indonesian manga dialogue (aku/kamu, fansub quality, concise to fit speech bubbles). " +
+      "Translate idioms, sports terms, and exclamations by real meaning, NEVER literally (e.g. basketball 'two more baskets' -> 'dua poin lagi', not 'dua keranjang lagi')."
+    );
+  }
+  if (tone === "slang") {
+    return "Use energetic, casual colloquial manga dialogue suitable for shonen/comedy. Keep lines concise to fit speech bubbles.";
+  }
+  if (tone === "neutral") {
+    return "Use clean, natural semi-formal dialogue matching speaker tone. Keep lines concise to fit speech bubbles.";
+  }
+  return "Use natural, idiomatic manga dialogue (fansub quality). Keep lines concise to fit speech bubbles.";
+}
+
+export function buildTextTranslatePrompt({
+  texts,
+  sourceLang = "auto",
+  targetLang = "id",
+  tone = "casual",
+  previousContext = [],
+}) {
+  const src = LANG_NAME[sourceLang] || sourceLang || "auto-detected language";
+  const dst = LANG_NAME[targetLang] || targetLang || "Indonesian";
+  const payload = {
+    items: texts.map((s, i) => ({ i, s: String(s || "") })),
+  };
+  const cleanPrev = Array.isArray(previousContext)
+    ? previousContext
+        .filter((p) => p && (p.s || p.t))
+        .slice(-6)
+        .map((p) => ({ s: String(p.s || "").slice(0, 120), t: String(p.t || "").slice(0, 120) }))
+    : [];
+  if (cleanPrev.length) payload.prev = cleanPrev;
+
+  const prevNote = cleanPrev.length
+    ? 'Use "prev" ONLY as read-only context from the previous page (consistent character names, gender, and tone). Do NOT include "prev" in your output. '
+    : "";
+
+  return (
+    `You are an expert manga translator translating speech bubbles from ${src} to ${dst}. ` +
+    `${toneInstruction(targetLang, tone)} ` +
+    `${prevNote}` +
+    `Translate EVERY item in "items" keeping the exact same index "i" and total count (${texts.length}). ` +
+    `Keep character names natural, fix obvious minor OCR typos from context if clear, and keep each line brief enough for a manga bubble. ` +
+    `Return ONLY valid JSON with no markdown or explanation: {"items":[{"i":0,"t":"translation"},...]}.\n\n` +
+    `INPUT:\n${JSON.stringify(payload)}`
+  );
+}
+
+export function parseByokTextResponse(rawText, expectedCount) {
   let cleaned = String(rawText || "").trim();
-  if (!cleaned) return [];
+  if (!cleaned) throw new Error("LLM returned an empty response");
+  // Strip optional reasoning blocks (<think>...</think>) emitted by reasoning models.
+  cleaned = cleaned.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
   cleaned = cleaned.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
 
   let parsed;
@@ -140,9 +133,9 @@ export function parseByokResponse(rawText, width, height, targetLang = "id") {
     const startArr = cleaned.indexOf("[");
     const start =
       startObj >= 0 && (startArr < 0 || startObj < startArr) ? startObj : startArr;
-    if (start < 0) return [];
+    if (start < 0) throw new Error("LLM returned invalid JSON");
     const end = cleaned[start] === "{" ? cleaned.lastIndexOf("}") : cleaned.lastIndexOf("]");
-    if (end <= start) return [];
+    if (end <= start) throw new Error("LLM returned truncated JSON");
     parsed = JSON.parse(cleaned.slice(start, end + 1));
   }
 
@@ -150,66 +143,80 @@ export function parseByokResponse(rawText, width, height, targetLang = "id") {
     ? parsed
     : Array.isArray(parsed?.items)
       ? parsed.items
-      : Array.isArray(parsed?.bubbles)
-        ? parsed.bubbles
-        : [];
+      : Array.isArray(parsed?.translations)
+        ? parsed.translations
+        : Array.isArray(parsed?.bubbles)
+          ? parsed.bubbles
+          : null;
 
-  const out = [];
-  for (const item of list) {
-    const box = Array.isArray(item?.b) ? item.b : Array.isArray(item?.box) ? item.box : null;
-    const translated = String(item?.t ?? item?.translated ?? "").trim();
-    const source = String(item?.s ?? item?.text ?? translated).trim();
-    if (!box || box.length < 4 || !translated) continue;
-
-    const y1 = Math.max(0, Math.min(1000, Number(box[0]) || 0));
-    const x1 = Math.max(0, Math.min(1000, Number(box[1]) || 0));
-    const y2 = Math.max(0, Math.min(1000, Number(box[2]) || 0));
-    const x2 = Math.max(0, Math.min(1000, Number(box[3]) || 0));
-    if (x2 <= x1 + 4 || y2 <= y1 + 4) continue;
-
-    const x = Math.round((x1 / 1000) * width);
-    const y = Math.round((y1 / 1000) * height);
-    const bw = Math.max(20, Math.round(((x2 - x1) / 1000) * width));
-    const bh = Math.max(16, Math.round(((y2 - y1) / 1000) * height));
-    const style = STYLE_MAP[String(item?.k || "n").toLowerCase()] || "normal";
-    if (isPureSfxByokItem(source, translated, style, targetLang)) continue;
-    const isUpper = /[A-Z]{2,}/.test(source) && !/[a-z]{2,}/.test(source);
-    const linesEst = Math.max(1, Math.min(6, Math.round(source.length / Math.max(6, bw / 9))));
-    const glyphHeight = Math.max(10, Math.min(28, Math.round((bh / linesEst) * 0.56)));
-
-    out.push({
-      text: source,
-      translated: isUpper && style !== "sfx" ? translated.toUpperCase() : style === "sfx" ? translated.toUpperCase() : translated,
-      x,
-      y,
-      width: bw,
-      height: bh,
-      glyphHeight,
-      weight: item?.bd ? "bold" : style === "sfx" ? "heavy" : "normal",
-      italic: Boolean(item?.it),
-      isUpper,
-      emphasisUpper: Boolean(item?.bd),
-      shape: style === "normal" && bh > bw * 0.85 ? "oval" : "rect",
-      contour: null,
-      angleDeg: 0,
-      isLarge: style === "sfx" || style === "outlined",
-      style,
-      color: style === "inverted" || style === "outlined" ? "#ffffff" : null,
-      confidence: 95,
-    });
+  if (!list || !list.length) {
+    throw new Error("LLM JSON missing translated items");
   }
+
+  const out = new Array(expectedCount).fill("");
+  let filled = 0;
+
+  // Prefer explicit integer index "i" when present; fall back to positional order.
+  for (let pos = 0; pos < list.length; pos += 1) {
+    const entry = list[pos];
+    if (typeof entry === "string") {
+      if (pos < expectedCount && !out[pos]) {
+        out[pos] = entry.trim();
+        if (out[pos]) filled += 1;
+      }
+      continue;
+    }
+    const text = String(entry?.t ?? entry?.translated ?? entry?.text ?? "").trim();
+    const rawIdx = entry?.i ?? entry?.index ?? entry?.id;
+    const idx = Number.isInteger(rawIdx) ? rawIdx : Number.isInteger(Number(rawIdx)) && rawIdx !== "" && rawIdx != null ? Number(rawIdx) : pos;
+    if (idx >= 0 && idx < expectedCount && text) {
+      if (!out[idx]) filled += 1;
+      out[idx] = text;
+    }
+  }
+
+  // Handle 1-based indexing if a model returned i = 1..N instead of 0..N-1.
+  if (filled < expectedCount && list.every((e) => typeof e === "object" && e && Number(e.i) >= 1)) {
+    const oneBased = new Array(expectedCount).fill("");
+    let oneFilled = 0;
+    for (const entry of list) {
+      const idx = Number(entry.i) - 1;
+      const text = String(entry?.t ?? entry?.translated ?? "").trim();
+      if (idx >= 0 && idx < expectedCount && text) {
+        if (!oneBased[idx]) oneFilled += 1;
+        oneBased[idx] = text;
+      }
+    }
+    if (oneFilled > filled) return oneBased;
+  }
+
+  if (filled === 0) throw new Error("LLM returned empty translations");
   return out;
+}
+
+function extractApiError(errText, status, prefix) {
+  let detail = String(errText || "").trim();
+  try {
+    const j = JSON.parse(detail);
+    detail = String(j?.error?.message || j?.message || detail);
+  } catch {
+    // Keep raw text detail
+  }
+  detail = detail.slice(0, 180);
+  if (status === 429) return `${prefix} HTTP 429 (Rate limit / quota): ${detail}`;
+  if (status === 401 || status === 403) return `${prefix} HTTP ${status} (Invalid API key): ${detail}`;
+  return `${prefix} HTTP ${status}: ${detail}`;
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function fetchWithRetry(url, options, { retries = 2 } = {}) {
+async function fetchWithRetry(url, options, { retries = 1 } = {}) {
   let response;
   for (let attempt = 0; attempt <= retries; attempt += 1) {
     response = await fetch(url, options);
     if (response.ok) return response;
-    if ((response.status === 429 || response.status === 502 || response.status === 503 || response.status === 504) && attempt < retries) {
-      await sleep(attempt === 0 ? 1800 : 3500);
+    if ((response.status === 502 || response.status === 503 || response.status === 504) && attempt < retries) {
+      await sleep(1500);
       continue;
     }
     return response;
@@ -217,26 +224,21 @@ async function fetchWithRetry(url, options, { retries = 2 } = {}) {
   return response;
 }
 
-async function callGemini({ apiKey, model, dataUrl, prompt, textOnly = false }) {
+async function callGemini({ apiKey, model, prompt, isPing = false }) {
   const safeModel = encodeURIComponent(model || "gemini-3.5-flash-lite");
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${safeModel}:generateContent?key=${encodeURIComponent(apiKey)}`;
-  const parts = [{ text: prompt }];
-  if (!textOnly) {
-    const { mime, base64 } = parseDataUrl(dataUrl);
-    parts.push({ inlineData: { mimeType: mime, data: base64 } });
-  }
   const supportsThinkingBudget = /gemini-2\.5/i.test(model || "");
   const makeBody = (withThinking) => {
     const generationConfig = {
-      temperature: 0.1,
-      maxOutputTokens: textOnly ? 16 : 2048,
+      temperature: isPing ? 0 : 0.2,
+      maxOutputTokens: isPing ? 16 : 2048,
     };
-    if (!textOnly) generationConfig.responseMimeType = "application/json";
+    if (!isPing) generationConfig.responseMimeType = "application/json";
     if (withThinking && supportsThinkingBudget) {
       generationConfig.thinkingConfig = { thinkingBudget: 0 };
     }
     return JSON.stringify({
-      contents: [{ parts }],
+      contents: [{ parts: [{ text: prompt }] }],
       generationConfig,
       safetySettings: GEMINI_SAFETY_SETTINGS,
     });
@@ -249,7 +251,7 @@ async function callGemini({ apiKey, model, dataUrl, prompt, textOnly = false }) 
       headers: { "Content-Type": "application/json" },
       body: makeBody(true),
     },
-    { retries: textOnly ? 0 : 2 },
+    { retries: isPing ? 0 : 1 },
   );
   if (!response.ok && response.status === 400 && supportsThinkingBudget) {
     response = await fetchWithRetry(
@@ -259,7 +261,7 @@ async function callGemini({ apiKey, model, dataUrl, prompt, textOnly = false }) 
         headers: { "Content-Type": "application/json" },
         body: makeBody(false),
       },
-      { retries: textOnly ? 0 : 2 },
+      { retries: isPing ? 0 : 1 },
     );
   }
   if (!response.ok) {
@@ -283,146 +285,191 @@ async function callGemini({ apiKey, model, dataUrl, prompt, textOnly = false }) 
 }
 
 async function callOpenAiCompatible({
-  apiKey,
+  providerLabel = "LLM API",
+  providerCode = "openai",
+  apiKey = "",
   model,
   baseUrl,
-  dataUrl,
   prompt,
   isOpenRouter = false,
-  textOnly = false,
+  isPing = false,
 }) {
-  const endpoint = `${String(baseUrl || "https://api.openai.com/v1").replace(/\/+$/, "")}/chat/completions`;
-  const headers = {
-    "Content-Type": "application/json",
-    Authorization: `Bearer ${apiKey}`,
-  };
+  const cleanBase = String(baseUrl || "https://api.openai.com/v1").replace(/\/+$/, "");
+  const endpoint = cleanBase.endsWith("/chat/completions") ? cleanBase : `${cleanBase}/chat/completions`;
+  const headers = { "Content-Type": "application/json" };
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
   if (isOpenRouter) {
-    headers["HTTP-Referer"] = "https://github.com/manga-translator-clone";
-    headers["X-Title"] = "Manga Translator Clone";
+    headers["HTTP-Referer"] = "https://github.com/irf4an/koma-translator";
+    headers["X-Title"] = "Koma Translator";
   }
-  const body = {
-    model: model || "gpt-4o-mini",
-    temperature: 0.1,
-    max_tokens: textOnly ? 16 : 2048,
-    messages: [
-      {
-        role: "user",
-        content: textOnly
-          ? prompt
-          : [
-              { type: "text", text: prompt },
-              { type: "image_url", image_url: { url: dataUrl, detail: "auto" } },
-            ],
-      },
-    ],
+
+  const makeBody = (withJsonMode) => {
+    const body = {
+      model: model || "gpt-4o-mini",
+      temperature: isPing ? 0 : 0.2,
+      max_tokens: isPing ? 16 : 2048,
+      messages: [{ role: "user", content: prompt }],
+    };
+    if (withJsonMode && !isPing) body.response_format = { type: "json_object" };
+    return JSON.stringify(body);
   };
-  if (!textOnly) body.response_format = { type: "json_object" };
-  const response = await fetchWithRetry(
-    endpoint,
-    {
-      method: "POST",
-      headers,
-      body: JSON.stringify(body),
-    },
-    { retries: textOnly ? 0 : 2 },
-  );
+
+  let response;
+  try {
+    response = await fetchWithRetry(
+      endpoint,
+      { method: "POST", headers, body: makeBody(true) },
+      { retries: isPing ? 0 : 1 },
+    );
+    if (!response.ok && response.status === 400 && !isPing) {
+      // Some local/custom OpenAI-compatible models reject response_format=json_object.
+      response = await fetchWithRetry(
+        endpoint,
+        { method: "POST", headers, body: makeBody(false) },
+        { retries: 0 },
+      );
+    }
+  } catch (err) {
+    if (providerCode === "ollama") {
+      throw new Error(
+        `Cannot reach Ollama at ${cleanBase}. Make sure Ollama is running with OLLAMA_ORIGINS=*`,
+      );
+    }
+    throw err;
+  }
+
   if (!response.ok) {
     const errText = await response.text().catch(() => "");
-    throw new Error(extractApiError(errText, response.status, "AI API"));
+    throw new Error(extractApiError(errText, response.status, providerLabel));
   }
   const json = await response.json();
   return json?.choices?.[0]?.message?.content || "";
 }
 
-export async function testByokConnection({ provider = "gemini", apiKey, model, baseUrl }) {
-  const key = String(apiKey || "").trim();
-  if (!key) throw new Error("API key is empty");
-  const t0 = Date.now();
-  const prompt = "Reply OK";
-  let resolvedModel = model;
-  if (provider === "gemini") {
-    resolvedModel = model || "gemini-3.5-flash-lite";
-    await callGemini({ apiKey: key, model: resolvedModel, prompt, textOnly: true });
-  } else if (provider === "openrouter") {
-    resolvedModel = model || "google/gemini-3.5-flash-lite";
-    await callOpenAiCompatible({
-      apiKey: key,
-      model: resolvedModel,
-      baseUrl: "https://openrouter.ai/api/v1",
-      prompt,
-      isOpenRouter: true,
-      textOnly: true,
-    });
-  } else if (provider === "custom") {
-    resolvedModel = model || "gpt-4o-mini";
-    await callOpenAiCompatible({
-      apiKey: key,
-      model: resolvedModel,
-      baseUrl: baseUrl || "https://api.openai.com/v1",
-      prompt,
-      textOnly: true,
-    });
-  } else {
-    resolvedModel = model || "gpt-4o-mini";
-    await callOpenAiCompatible({
-      apiKey: key,
-      model: resolvedModel,
-      baseUrl: "https://api.openai.com/v1",
-      prompt,
-      textOnly: true,
-    });
+async function discoverOpenAiCompatibleModel({ baseUrl, apiKey = "" }) {
+  const cleanBase = String(baseUrl || "").replace(/\/+$/, "").replace(/\/chat\/completions$/, "");
+  if (!cleanBase) return null;
+  const headers = {};
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+  const res = await fetch(`${cleanBase}/models`, { method: "GET", headers });
+  if (!res.ok) return null;
+  const json = await res.json().catch(() => null);
+  const ids = (Array.isArray(json?.data) ? json.data : [])
+    .map((m) => String(m?.id || "").trim())
+    .filter(
+      (id) =>
+        id &&
+        !/whisper|tts|audio|speech|guard|safeguard|embed|moderation|orpheus|playai|vision-preview|compound-beta/i.test(id),
+    );
+  if (!ids.length) return null;
+  const preferred = [
+    /gpt-oss-20b/i,
+    /gpt-oss-120b/i,
+    /qwen3/i,
+    /qwen/i,
+    /llama-4/i,
+    /llama-3\.3/i,
+    /llama/i,
+    /gemini.*flash-lite/i,
+    /gpt-4o-mini/i,
+  ];
+  for (const rx of preferred) {
+    const hit = ids.find((id) => rx.test(id));
+    if (hit) return hit;
   }
-  return { ok: true, model: resolvedModel, latencyMs: Date.now() - t0 };
+  return ids[0];
 }
 
-export async function runByokVisionTranslate({
-  provider = "gemini",
+export async function testByokConnection({ provider = "groq", apiKey, model, baseUrl }) {
+  const cfg = resolveProviderConfig(provider, model, baseUrl);
+  const key = String(apiKey || "").trim();
+  if (cfg.requiresKey && !key) {
+    throw new Error(`${cfg.label} API key is empty`);
+  }
+  const t0 = Date.now();
+  const prompt = "Reply OK";
+  let activeModel = cfg.model;
+  if (cfg.code === "gemini") {
+    await callGemini({ apiKey: key, model: activeModel, prompt, isPing: true });
+  } else {
+    try {
+      await callOpenAiCompatible({
+        providerLabel: cfg.label,
+        providerCode: cfg.code,
+        apiKey: key,
+        model: activeModel,
+        baseUrl: cfg.baseUrl,
+        prompt,
+        isOpenRouter: cfg.code === "openrouter",
+        isPing: true,
+      });
+    } catch (err) {
+      // If a provider retired/renamed a model ID (HTTP 404 / model_not_found), auto-discover
+      // an active chat model from /models and verify it so users never get stuck on stale IDs.
+      if (/HTTP 404|model_not_found|does not exist/i.test(String(err?.message || ""))) {
+        const discovered = await discoverOpenAiCompatibleModel({ baseUrl: cfg.baseUrl, apiKey: key }).catch(() => null);
+        if (discovered && discovered !== activeModel) {
+          activeModel = discovered;
+          await callOpenAiCompatible({
+            providerLabel: cfg.label,
+            providerCode: cfg.code,
+            apiKey: key,
+            model: activeModel,
+            baseUrl: cfg.baseUrl,
+            prompt,
+            isOpenRouter: cfg.code === "openrouter",
+            isPing: true,
+          });
+          return { ok: true, model: activeModel, latencyMs: Date.now() - t0, autoDetected: true };
+        }
+      }
+      throw err;
+    }
+  }
+  return { ok: true, model: activeModel, latencyMs: Date.now() - t0 };
+}
+
+export async function runByokTextTranslate({
+  provider = "groq",
   apiKey,
   model,
   baseUrl,
-  dataUrl,
-  width,
-  height,
+  texts = [],
   sourceLang = "auto",
   targetLang = "id",
-  includeSource = true,
+  tone = "casual",
+  previousContext = [],
 }) {
-  if (!apiKey?.trim()) throw new Error("BYOK API key is not configured");
-  const prompt = buildCompactPrompt(sourceLang, targetLang, { includeSource });
+  if (!Array.isArray(texts) || !texts.length) return { translations: [] };
+  const cfg = resolveProviderConfig(provider, model, baseUrl);
+  const key = String(apiKey || "").trim();
+  if (cfg.requiresKey && !key) {
+    throw new Error(`${cfg.label} API key is not configured (Settings -> Local OCR + LLM Translate)`);
+  }
+
+  const prompt = buildTextTranslatePrompt({
+    texts,
+    sourceLang,
+    targetLang,
+    tone,
+    previousContext,
+  });
+
   let rawText = "";
-  if (provider === "gemini") {
-    rawText = await callGemini({ apiKey: apiKey.trim(), model: model || "gemini-3.5-flash-lite", dataUrl, prompt });
-  } else if (provider === "openrouter") {
-    rawText = await callOpenAiCompatible({
-      apiKey: apiKey.trim(),
-      model: model || "google/gemini-3.5-flash-lite",
-      baseUrl: "https://openrouter.ai/api/v1",
-      dataUrl,
-      prompt,
-      isOpenRouter: true,
-    });
-  } else if (provider === "custom") {
-    rawText = await callOpenAiCompatible({
-      apiKey: apiKey.trim(),
-      model,
-      baseUrl: baseUrl || "https://api.openai.com/v1",
-      dataUrl,
-      prompt,
-    });
+  if (cfg.code === "gemini") {
+    rawText = await callGemini({ apiKey: key, model: cfg.model, prompt });
   } else {
     rawText = await callOpenAiCompatible({
-      apiKey: apiKey.trim(),
-      model: model || "gpt-4o-mini",
-      baseUrl: "https://api.openai.com/v1",
-      dataUrl,
+      providerLabel: cfg.label,
+      providerCode: cfg.code,
+      apiKey: key,
+      model: cfg.model,
+      baseUrl: cfg.baseUrl,
       prompt,
+      isOpenRouter: cfg.code === "openrouter",
     });
   }
 
-  const bubbles = parseByokResponse(rawText, width, height, targetLang);
-  return {
-    bubbles,
-    sourceWidth: width,
-    sourceHeight: height,
-  };
+  const translations = parseByokTextResponse(rawText, texts.length);
+  return { translations };
 }

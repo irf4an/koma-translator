@@ -31,4 +31,16 @@ const onlyBubbles = groupAiDetections(raw, 900, 1250, { bubblesOnly: true });
 assert.equal(onlyBubbles.length, 2, "bubblesOnly should exclude text_free");
 assert.ok(onlyBubbles.every((r) => r.kind === "bubble"));
 
+// Staggered double spiky bubble: a giant text_bubble spanning BOTH bubbles must NOT be stolen by one bubble.
+const staggered = [
+  { label: 0, score: 0.82, x1: 33, y1: 86, x2: 168, y2: 308 },  // lower-left bubble
+  { label: 0, score: 0.80, x1: 83, y1: 27, x2: 242, y2: 224 },  // upper-right bubble
+  { label: 1, score: 0.85, x1: 59, y1: 51, x2: 205, y2: 277 },  // giant merged text_bubble spanning both
+];
+const stagRegions = groupAiDetections(staggered, 246, 309, { bubblesOnly: false });
+const lowerLeft = stagRegions.find((r) => r.bubbleBox.x === 33);
+assert.ok(lowerLeft, "Lower-left bubble present");
+assert.equal(lowerLeft.hasTextDet, false, "Lower-left bubble must not steal giant cross-bubble text_bubble");
+assert.ok(lowerLeft.textBox.y >= lowerLeft.bubbleBox.y, "Lower-left textBox must stay inside its bubbleBox");
+
 console.log("PASS bubble-detector unit tests");

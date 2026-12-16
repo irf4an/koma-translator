@@ -90,18 +90,33 @@ export const PREFERENCE_KEY = {
   BYOK_API_KEY: "byokApiKey",
   BYOK_MODEL: "byokModel",
   BYOK_BASE_URL: "byokBaseUrl",
+  BYOK_TONE: "byokTone",
 };
 
 export const ENGINE_MODES = [
-  ["local", "Local (ONNX Bubble AI + PaddleOCR)"],
-  ["byok", "BYOK AI (Vision + Translate)"],
+  ["local", "Local OCR + Google Translate"],
+  ["byok", "Local OCR + LLM Translate"],
 ];
 
+// [code, label, defaultModel, apiKeyUrl, defaultBaseUrl, requiresKey]
 export const BYOK_PROVIDERS = [
-  ["gemini", "Gemini (Google AI)", "gemini-3.5-flash-lite", "https://aistudio.google.com/app/apikey"],
-  ["openai", "OpenAI", "gpt-4o-mini", "https://platform.openai.com/api-keys"],
-  ["openrouter", "OpenRouter", "google/gemini-3.5-flash-lite", "https://openrouter.ai/keys"],
-  ["custom", "Custom (OpenAI API)", "gpt-4o-mini", "https://platform.openai.com/docs/api-reference"],
+  ["groq", "Groq (Free Tier)", "openai/gpt-oss-20b", "https://console.groq.com/keys", "https://api.groq.com/openai/v1", true],
+  ["gemini", "Gemini (Google AI)", "gemini-3.5-flash-lite", "https://aistudio.google.com/app/apikey", "", true],
+  ["openrouter", "OpenRouter", "google/gemini-3.5-flash-lite", "https://openrouter.ai/keys", "https://openrouter.ai/api/v1", true],
+  ["ollama", "Ollama (Local)", "qwen2.5:7b", "https://ollama.com/download", "http://localhost:11434/v1", false],
+  ["openai", "OpenAI", "gpt-4o-mini", "https://platform.openai.com/api-keys", "https://api.openai.com/v1", true],
+  ["custom", "Custom (OpenAI API)", "gpt-4o-mini", "https://platform.openai.com/docs/api-reference", "https://api.openai.com/v1", false],
+];
+
+export const GROQ_MODELS = [
+  ["openai/gpt-oss-20b", "GPT-OSS 20B (Fast)"],
+  ["openai/gpt-oss-120b", "GPT-OSS 120B (Smart)"],
+];
+
+export const TRANSLATION_TONES = [
+  ["casual", "Casual (aku/kamu)"],
+  ["slang", "Slang (gue/elo)"],
+  ["neutral", "Neutral / Semi-formal"],
 ];
 
 export const DEFAULT_VALUE = {
@@ -117,10 +132,11 @@ export const DEFAULT_VALUE = {
   [PREFERENCE_KEY.SYSTEM_LANGUAGE]: "auto",
   [PREFERENCE_KEY.UI_THEME]: "classic",
   [PREFERENCE_KEY.ENGINE_MODE]: "local",
-  [PREFERENCE_KEY.BYOK_PROVIDER]: "gemini",
+  [PREFERENCE_KEY.BYOK_PROVIDER]: "groq",
   [PREFERENCE_KEY.BYOK_API_KEY]: "",
-  [PREFERENCE_KEY.BYOK_MODEL]: "gemini-3.5-flash-lite",
+  [PREFERENCE_KEY.BYOK_MODEL]: "openai/gpt-oss-20b",
   [PREFERENCE_KEY.BYOK_BASE_URL]: "",
+  [PREFERENCE_KEY.BYOK_TONE]: "casual",
 };
 
 export const FONT_FAMILIES = [
@@ -157,7 +173,7 @@ export const MESSAGE = {
   CANCEL_ALL: "cancel_all",
   OFFSCREEN_OCR: "offscreen_ocr",
   OFFSCREEN_READY: "offscreen_ready",
-  BYOK_VISION: "byok_vision",
+  BYOK_TRANSLATE: "byok_translate",
   BYOK_TEST: "byok_test",
   STATE_CHANGED: "state_changed",
 };

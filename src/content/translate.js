@@ -300,12 +300,12 @@ function preserveInterrobang(source, translated) {
   return translated;
 }
 
-function normalizeOutputCase(translated, entry, { sourceAllCaps, sourceMixedCase, pageAllCaps, to }) {
+function normalizeOutputCase(translated, entry, { sourceAllCaps, sourceMixedCase, pageAllCaps, to, skipCasualize = false }) {
   let text = String(translated ?? "").trim();
   if (!text) return "";
   text = preserveInterrobang(entry.text, text);
   const apiTo = toApiLang(to);
-  if (apiTo === "id") text = casualizeIndonesian(text);
+  if (apiTo === "id" && !skipCasualize) text = casualizeIndonesian(text);
   if (!LATIN_TARGET.test(apiTo)) return text;
   const isDisplay = entry.style === "sfx" || entry.style === "inverted" || entry.style === "outlined" || entry.isLarge;
   if (sourceAllCaps || isDisplay) {
@@ -761,6 +761,79 @@ export async function translateTexts(entries, { from, to, signal }) {
   }
   await flush();
   return results;
+}
+
+// Hybrid "Local OCR + LLM Translate": sends 1-page compact bubble text JSON to the background
+// BYOK LLM client with optional previous-page context. Strict error policy (never silently
+// falls back to Google Translate on rate limits, auth errors, or network failure).
+export async function translateTextsWithByok(entries, { from, to, previousContext = [], signal } = {}) {
+  if (!Array.isArray(entries) || !entries.length) return [];
+  if (signal?.aborted) throw new DOMException("aborted", "AbortError");
+
+  let latinCount = 0;
+  let upperCount = 0;
+  const upperFlags = entries.map((entry) => {
+    const letters = (entry.text || "").match(LATIN_LETTER) || [];
+    const upper = isMostlyUpperLatin(entry.text || "");
+    if (letters.length >= 2) {
+      latinCount += 1;
+      if (upper) upperCount += 1;
+    }
+    return upper;
+  });
+  const mixedFlags = entries.map((entry) => isClearlyMixedCaseLatin(entry.text || ""));
+  const pageAllCaps = latinCount >= 2 && upperCount / latinCount >= 0.6;
+  const detectedSrc = detectDominantSourceLang(entries, from);
+
+  const prepared = entries.map((item, idx) => {
+    const flat = String(item.text || "").replace(/\s*\n+\s*/g, " ").trim();
+    return upperFlags[idx] ? toSentenceCaseInput(flat) : flat;
+  });
+
+  const response = await new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException("aborted", "AbortError"));
+      return;
+    }
+    const onAbort = () => reject(new DOMException("aborted", "AbortError"));
+    signal?.addEventListener("abort", onAbort, { once: true });
+    chrome.runtime.sendMessage(
+      {
+        target: "background",
+        type: MESSAGE.BYOK_TRANSLATE,
+        payload: {
+          texts: prepared,
+          sourceLang: detectedSrc,
+          targetLang: toApiLang(to),
+          previousContext,
+        },
+      },
+      (res) => {
+        signal?.removeEventListener("abort", onAbort);
+        if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
+        else if (!res?.ok) reject(new Error(res?.error || "LLM translation failed"));
+        else resolve(res.result);
+      },
+    );
+  });
+
+  if (signal?.aborted) throw new DOMException("aborted", "AbortError");
+  const translations = Array.isArray(response?.translations) ? response.translations : [];
+
+  return entries.map((item, index) => {
+    const sourceAllCaps = upperFlags[index];
+    const sourceMixedCase = mixedFlags[index];
+    const rawOut = translations[index] || prepared[index] || "";
+    const normalized = normalizeOutputCase(
+      rawOut,
+      { ...item, text: prepared[index] },
+      { sourceAllCaps, sourceMixedCase, pageAllCaps, to, skipCasualize: true },
+    );
+    const isDisplay = item.style === "sfx" || item.style === "inverted" || item.style === "outlined" || item.isLarge;
+    const isUpper = Boolean(sourceAllCaps || isDisplay || (!sourceMixedCase && pageAllCaps));
+    const emphasisUpper = Boolean(sourceAllCaps && !pageAllCaps && !isDisplay);
+    return { ...item, translated: normalized, isUpper, emphasisUpper };
+  });
 }
 
 export function isRtl(code) {

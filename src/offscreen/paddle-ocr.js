@@ -37,6 +37,10 @@ let detSess = null;
 const recLoaders = new Map(); // "en" | "multi" -> Promise<{ recSess, dict, recH }>
 let detScratchCanvas = null;
 let recScratchCanvas = null;
+let detTensorBuf = null;
+let detVisBuf = null;
+let detQueueBuf = null;
+let recTensorBuf = null;
 
 function runtimeUrl(path) {
   return typeof chrome !== "undefined" && chrome?.runtime?.getURL ? chrome.runtime.getURL(path) : path;
@@ -135,7 +139,7 @@ export async function ensurePaddleReady(sourceLang = "auto") {
 export async function detectPageLines(sourceCanvas, width, height) {
   const session = await ensureDetReady();
   const ort = globalThis.ort;
-  const maxSide = 960;
+  const maxSide = 800;
   const scale = Math.min(maxSide / Math.max(1, width), maxSide / Math.max(1, height), 1);
   const detW = Math.max(32, Math.round((width * scale) / 32) * 32);
   const detH = Math.max(32, Math.round((height * scale) / 32) * 32);
@@ -148,13 +152,24 @@ export async function detectPageLines(sourceCanvas, width, height) {
   const rgba = dctx.getImageData(0, 0, detW, detH).data;
 
   const area = detW * detH;
-  const tensorData = new Float32Array(3 * area);
+  const tensorLen = 3 * area;
+  if (!detTensorBuf || detTensorBuf.length < tensorLen) {
+    detTensorBuf = new Float32Array(tensorLen);
+  }
+  const tensorData = detTensorBuf.length === tensorLen ? detTensorBuf : detTensorBuf.subarray(0, tensorLen);
+  const inv255 = 1 / 255;
+  const invStd0 = 1 / DET_STD[0];
+  const invStd1 = 1 / DET_STD[1];
+  const invStd2 = 1 / DET_STD[2];
+  const m0 = DET_MEAN[0];
+  const m1 = DET_MEAN[1];
+  const m2 = DET_MEAN[2];
   for (let i = 0; i < area; i += 1) {
-    const o = i * 4;
+    const o = i << 2;
     // PaddleOCR DBNet expects BGR planar tensor normalized with ImageNet mean/std.
-    tensorData[i] = (rgba[o + 2] / 255 - DET_MEAN[0]) / DET_STD[0];
-    tensorData[area + i] = (rgba[o + 1] / 255 - DET_MEAN[1]) / DET_STD[1];
-    tensorData[2 * area + i] = (rgba[o] / 255 - DET_MEAN[2]) / DET_STD[2];
+    tensorData[i] = (rgba[o + 2] * inv255 - m0) * invStd0;
+    tensorData[area + i] = (rgba[o + 1] * inv255 - m1) * invStd1;
+    tensorData[(area << 1) + i] = (rgba[o] * inv255 - m2) * invStd2;
   }
 
   const inputName = session.inputNames[0];
@@ -164,8 +179,11 @@ export async function detectPageLines(sourceCanvas, width, height) {
   });
   const prob = outputs[outputName].data;
 
-  const vis = new Uint8Array(area);
-  const queue = new Int32Array(area);
+  if (!detVisBuf || detVisBuf.length < area) detVisBuf = new Uint8Array(area);
+  else detVisBuf.fill(0, 0, area);
+  if (!detQueueBuf || detQueueBuf.length < area) detQueueBuf = new Int32Array(area);
+  const vis = detVisBuf;
+  const queue = detQueueBuf;
   const lines = [];
 
   for (let i = 0; i < area; i += 1) {
@@ -257,25 +275,30 @@ export async function recognizeLineBox(sourceCanvas, box, { invert = false, recK
 
   const pr = rctx.getImageData(0, 0, rw, recH).data;
   const area = rw * recH;
-  const recArr = new Float32Array(3 * area);
+  const recLen = 3 * area;
+  if (!recTensorBuf || recTensorBuf.length < recLen) {
+    recTensorBuf = new Float32Array(recLen);
+  }
+  const recArr = recTensorBuf.length === recLen ? recTensorBuf : recTensorBuf.subarray(0, recLen);
+  const inv1275 = 1 / 127.5;
 
   if (invert) {
     // Invert light-on-dark crops so text strokes become dark on a crisp light backdrop.
     for (let i = 0; i < area; i += 1) {
-      const o = i * 4;
+      const o = i << 2;
       const lum = (pr[o] * 77 + pr[o + 1] * 150 + pr[o + 2] * 29) >> 8;
       const v = lum >= 220 ? 255 : Math.max(0, Math.min(255, Math.round((255 - lum) * 1.1)));
-      const norm = (v / 255 - 0.5) / 0.5;
+      const norm = v * inv1275 - 1;
       recArr[i] = norm;
       recArr[area + i] = norm;
-      recArr[2 * area + i] = norm;
+      recArr[(area << 1) + i] = norm;
     }
   } else {
     for (let i = 0; i < area; i += 1) {
-      const o = i * 4;
-      recArr[i] = (pr[o + 2] / 255 - 0.5) / 0.5;
-      recArr[area + i] = (pr[o + 1] / 255 - 0.5) / 0.5;
-      recArr[2 * area + i] = (pr[o] / 255 - 0.5) / 0.5;
+      const o = i << 2;
+      recArr[i] = pr[o + 2] * inv1275 - 1;
+      recArr[area + i] = pr[o + 1] * inv1275 - 1;
+      recArr[(area << 1) + i] = pr[o] * inv1275 - 1;
     }
   }
 
@@ -585,8 +608,20 @@ export async function recognizeClusterWithPaddle(
   }
 
   const isLightOnDark = cluster.mode === "light-on-dark";
-  const splitMatched = matched.length
-    ? splitTallLineBoxesWithBlobs(matched, cluster, sourceCanvas.width, sourceCanvas.height, sourceLang)
+  // Exclude tall vertical side-SFX strips (e.g. vertical "STOMP" / "DASH" right beside a spiky
+  // English bubble) from horizontal dialogue clusters without dropping normal single-char "I" lines.
+  let filteredMatched = matched;
+  if (matched.length >= 2) {
+    const horiz = matched.filter((l) => l.w >= l.h * 1.15);
+    if (horiz.length >= 1) {
+      const hSorted = horiz.map((l) => l.h).sort((a, b) => a - b);
+      const medHorizH = hSorted[hSorted.length >> 1];
+      const cleaned = matched.filter((l) => !(l.h > l.w * 1.65 && l.h >= medHorizH * 1.75));
+      if (cleaned.length >= 1) filteredMatched = cleaned;
+    }
+  }
+  const splitMatched = filteredMatched.length
+    ? splitTallLineBoxesWithBlobs(filteredMatched, cluster, sourceCanvas.width, sourceCanvas.height, sourceLang)
     : [];
   let targetLines = splitMatched.length ? mergeHorizontalFragmentsInCluster(splitMatched) : [];
 
@@ -595,9 +630,18 @@ export async function recognizeClusterWithPaddle(
   if (targetLines.length && Array.isArray(cluster.blobs) && cluster.blobs.length) {
     const refH = Math.max(6, cluster.capH || cluster.medH || 12);
     const minRecovH = Math.max(5, refH * 0.45);
+    let minLineY = Infinity;
+    let maxLineY = -Infinity;
+    for (const line of targetLines) {
+      if (line.y < minLineY) minLineY = line.y;
+      if (line.y + line.h > maxLineY) maxLineY = line.y + line.h;
+    }
+    const maxVerticalGap = Math.max(20, Math.round(refH * 1.45));
     const uncovered = cluster.blobs.filter((blob) => {
       if (blob.h < minRecovH || blob.w < 2) return false;
       if (cluster.mode === "dark-on-light" && blob.avgFg != null && blob.avgFg >= 150) return false;
+      // Ignore distant blobs (such as detached spiky bubble peaks far above/below the dialogue).
+      if (blob.y + blob.h < minLineY - maxVerticalGap || blob.y > maxLineY + maxVerticalGap) return false;
       const by1 = blob.y;
       const by2 = blob.y + blob.h;
       return !targetLines.some((line) => {
@@ -649,7 +693,7 @@ export async function recognizeClusterWithPaddle(
   if (!targetLines.length) return { words: null, skippedClaimed: false, allowTesseractFallback: false };
 
   targetLines.sort((a, b) => a.y - b.y || a.x - b.x);
-  const words = [];
+  const recognizedLines = [];
 
   for (let li = 0; li < targetLines.length; li += 1) {
     const lineBox = targetLines[li];
@@ -684,9 +728,73 @@ export async function recognizeClusterWithPaddle(
       }
     }
     if (!res.text) continue;
-
     const tokens = res.text.split(/\s+/).filter(Boolean);
-    const totalChars = Math.max(1, res.text.replace(/\s+/g, "").length);
+    if (!tokens.length) continue;
+    recognizedLines.push({ lineBox, text: res.text, confidence: res.confidence, tokens });
+  }
+
+  // Drop stray leading/trailing single-digit OCR artifacts caused by sharp spiky bubble peaks
+  // (e.g. a pointed top spike misread as "4" right above "THE FLY SWATTER!!").
+  if (recognizedLines.length >= 2) {
+    const heights = recognizedLines.map((r) => r.lineBox.h).sort((a, b) => a - b);
+    const medLineH = Math.max(8, heights[heights.length >> 1]);
+    const LEADING_DIGIT_FOLLOW = /^(?:THE|A|AN|I|IT|HE|SHE|WE|THEY|YOU|MY|OUR|HIS|HER|THIS|THAT|WHAT|WHO|WHY|HOW|WHEN|WHERE|OH|AH|NO|YES|WAIT|HEY|STOP|SO|BUT|AND|IF|DON['’]?T|CAN['’]?T|WON['’]?T)$/i;
+    const first = recognizedLines[0];
+    const second = recognizedLines[1];
+    if (first.tokens.length === 1 && /^\d$/.test(first.tokens[0])) {
+      const gap = second.lineBox.y - (first.lineBox.y + first.lineBox.h);
+      const looksLikeSpike =
+        first.confidence < 92 ||
+        (first.lineBox.w <= first.lineBox.h * 1.45 && gap > medLineH * 0.45) ||
+        LEADING_DIGIT_FOLLOW.test(second.tokens[0] || "");
+      if (looksLikeSpike) recognizedLines.shift();
+    }
+    if (recognizedLines.length >= 2) {
+      const last = recognizedLines[recognizedLines.length - 1];
+      const prev = recognizedLines[recognizedLines.length - 2];
+      if (last.tokens.length === 1 && /^\d$/.test(last.tokens[0])) {
+        const gap = last.lineBox.y - (prev.lineBox.y + prev.lineBox.h);
+        if (last.confidence < 90 || (last.lineBox.w <= last.lineBox.h * 1.45 && gap > medLineH * 0.65)) {
+          recognizedLines.pop();
+        }
+      }
+    }
+    // Drop isolated 1-3 char side-SFX fragments (e.g. vertical "STOMP" misread as "OR") that
+    // have zero horizontal overlap with the rest of the bubble's dialogue column.
+    if (recognizedLines.length >= 3) {
+      const filtered = [];
+      for (let ri = 0; ri < recognizedLines.length; ri++) {
+        const cur = recognizedLines[ri];
+        const compact = cur.text.replace(/[^A-Za-z0-9]/g, "");
+        if (compact.length > 0 && compact.length <= 3 && cur.tokens.length === 1) {
+          let oMinX = Infinity;
+          let oMaxX = -Infinity;
+          for (let oi = 0; oi < recognizedLines.length; oi++) {
+            if (oi === ri) continue;
+            const ob = recognizedLines[oi].lineBox;
+            if (ob.x < oMinX) oMinX = ob.x;
+            if (ob.x + ob.w > oMaxX) oMaxX = ob.x + ob.w;
+          }
+          const curX0 = cur.lineBox.x;
+          const curX1 = cur.lineBox.x + cur.lineBox.w;
+          const horizDisjoint = curX1 < oMinX - 4 || curX0 > oMaxX + 4;
+          if (horizDisjoint) continue;
+        }
+        filtered.push(cur);
+      }
+      if (filtered.length >= 1) {
+        recognizedLines.length = 0;
+        recognizedLines.push(...filtered);
+      }
+    }
+  }
+
+  const words = [];
+  const keptLineBoxes = [];
+  for (let li = 0; li < recognizedLines.length; li += 1) {
+    const { lineBox, text, confidence, tokens } = recognizedLines[li];
+    keptLineBoxes.push(lineBox);
+    const totalChars = Math.max(1, text.replace(/\s+/g, "").length);
     let cursor = 0;
 
     for (let wi = 0; wi < tokens.length; wi += 1) {
@@ -701,7 +809,7 @@ export async function recognizeClusterWithPaddle(
         y: Math.max(0, Math.round(lineBox.y - cluster.y)),
         width: Math.round(wWidth),
         height: Math.round(lineBox.h),
-        confidence: res.confidence,
+        confidence,
         text: tok,
       });
       cursor += tok.length;
@@ -712,7 +820,7 @@ export async function recognizeClusterWithPaddle(
   return {
     words: words.length ? words : null,
     matchedLines: matched,
-    lineBoxes: targetLines,
+    lineBoxes: keptLineBoxes,
     skippedClaimed: false,
     allowTesseractFallback: false,
   };
