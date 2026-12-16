@@ -726,6 +726,29 @@ export async function recognizeClusterWithPaddle(
           }
         }
       }
+    } else if (primaryRecKind === "en") {
+      // Hollow/outlined or heavily stylized English display fonts (e.g. "IT GO,") can be clipped
+      // or under-read by en_rec; retry those rare lines with rec_multi which handles display fonts well.
+      const compactEn = (res.text || "").replace(/\s+/g, "");
+      const aspect = lineBox.w / Math.max(1, lineBox.h);
+      const suspiciouslyShort =
+        (aspect >= 2.25 && compactEn.length <= 3) || (aspect >= 3.3 && compactEn.length <= 5);
+      if (!compactEn || res.confidence < 82 || suspiciouslyShort) {
+        const multiRes = await recognizeLineBox(sourceCanvas, lineBox, {
+          invert: isLightOnDark,
+          recKind: "multi",
+        }).catch(() => null);
+        if (multiRes?.text && !/[\u3000-\u9fff\uac00-\ud7af]/.test(multiRes.text)) {
+          const enLetters = (compactEn.match(/[A-Za-z]/g) || []).length;
+          const multiLetters = (multiRes.text.match(/[A-Za-z]/g) || []).length;
+          const betterShort = suspiciouslyShort && multiLetters > enLetters && multiRes.confidence >= 78;
+          const betterConf =
+            !suspiciouslyShort && multiLetters >= enLetters && multiRes.confidence >= res.confidence + 6;
+          if (betterShort || betterConf) {
+            res = multiRes;
+          }
+        }
+      }
     }
     if (!res.text) continue;
     const tokens = res.text.split(/\s+/).filter(Boolean);

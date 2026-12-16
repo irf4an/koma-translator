@@ -1045,7 +1045,111 @@ function buildClusterFromAiRegion(region, lums, darkPass, getLightPass, width, h
       if (dId > 0) bgVotesDark.set(dId, (bgVotesDark.get(dId) || 0) + 1);
     }
   }
-  const isLightOnDark = sampleTotal > 0 && darkPx / sampleTotal >= 0.52 && brightPx / sampleTotal >= 0.08;
+  let isLightOnDark = sampleTotal > 0 && darkPx / sampleTotal >= 0.52 && brightPx / sampleTotal >= 0.08;
+  // Distinguish true white-on-black text from black text with a thick white halo on a solid
+  // dark panel: flood-fill dark pixels from the ROI perimeter; black-on-halo-on-black leaves
+  // many isolated interior dark glyph blobs separated from the outer dark panel by their halos.
+  if (isLightOnDark && rw >= 16 && rh >= 12) {
+    const outerDark = new Uint8Array(rw * rh);
+    const dq = new Int32Array(rw * rh);
+    let dhd = 0;
+    let dtl = 0;
+    const pushOuter = (lx, ly) => {
+      const li = ly * rw + lx;
+      if (outerDark[li] || lums[(y0 + ly) * width + (x0 + lx)] >= 135) return;
+      outerDark[li] = 1;
+      dq[dtl++] = li;
+    };
+    for (let lx = 0; lx < rw; lx++) {
+      pushOuter(lx, 0);
+      pushOuter(lx, rh - 1);
+    }
+    for (let ly = 1; ly < rh - 1; ly++) {
+      pushOuter(0, ly);
+      pushOuter(rw - 1, ly);
+    }
+    while (dhd < dtl) {
+      const cur = dq[dhd++];
+      const cx = cur % rw;
+      const cy = (cur - cx) / rw;
+      const gy = y0 + cy;
+      if (cx > 0 && !outerDark[cur - 1] && lums[gy * width + (x0 + cx - 1)] < 135) {
+        outerDark[cur - 1] = 1;
+        dq[dtl++] = cur - 1;
+      }
+      if (cx + 1 < rw && !outerDark[cur + 1] && lums[gy * width + (x0 + cx + 1)] < 135) {
+        outerDark[cur + 1] = 1;
+        dq[dtl++] = cur + 1;
+      }
+      if (cy > 0 && !outerDark[cur - rw] && lums[(gy - 1) * width + (x0 + cx)] < 135) {
+        outerDark[cur - rw] = 1;
+        dq[dtl++] = cur - rw;
+      }
+      if (cy + 1 < rh && !outerDark[cur + rw] && lums[(gy + 1) * width + (x0 + cx)] < 135) {
+        outerDark[cur + rw] = 1;
+        dq[dtl++] = cur + rw;
+      }
+    }
+    let isoBlobs = 0;
+    let isoDarkPx = 0;
+    let roiBrightPx = 0;
+    const isoVis = new Uint8Array(rw * rh);
+    for (let ly = 0; ly < rh; ly++) {
+      const row = (y0 + ly) * width;
+      for (let lx = 0; lx < rw; lx++) {
+        const li = ly * rw + lx;
+        const lum = lums[row + x0 + lx];
+        if (lum >= 185) {
+          roiBrightPx += 1;
+          continue;
+        }
+        if (lum >= 135 || outerDark[li] || isoVis[li]) continue;
+        let hd = 0;
+        let tl = 0;
+        isoVis[li] = 1;
+        dq[tl++] = li;
+        let bMinX = lx;
+        let bMaxX = lx;
+        let bMinY = ly;
+        let bMaxY = ly;
+        while (hd < tl) {
+          const cur = dq[hd++];
+          const cx = cur % rw;
+          const cy = (cur - cx) / rw;
+          if (cx < bMinX) bMinX = cx;
+          if (cx > bMaxX) bMaxX = cx;
+          if (cy < bMinY) bMinY = cy;
+          if (cy > bMaxY) bMaxY = cy;
+          const gy = y0 + cy;
+          if (cx > 0 && !isoVis[cur - 1] && !outerDark[cur - 1] && lums[gy * width + (x0 + cx - 1)] < 135) {
+            isoVis[cur - 1] = 1;
+            dq[tl++] = cur - 1;
+          }
+          if (cx + 1 < rw && !isoVis[cur + 1] && !outerDark[cur + 1] && lums[gy * width + (x0 + cx + 1)] < 135) {
+            isoVis[cur + 1] = 1;
+            dq[tl++] = cur + 1;
+          }
+          if (cy > 0 && !isoVis[cur - rw] && !outerDark[cur - rw] && lums[(gy - 1) * width + (x0 + cx)] < 135) {
+            isoVis[cur - rw] = 1;
+            dq[tl++] = cur - rw;
+          }
+          if (cy + 1 < rh && !isoVis[cur + rw] && !outerDark[cur + rw] && lums[(gy + 1) * width + (x0 + cx)] < 135) {
+            isoVis[cur + rw] = 1;
+            dq[tl++] = cur + rw;
+          }
+        }
+        const bw = bMaxX - bMinX + 1;
+        const bh = bMaxY - bMinY + 1;
+        if (tl >= 6 && bh >= 5 && bw <= rw * 0.6 && bh <= rh * 0.6) {
+          isoBlobs += 1;
+          isoDarkPx += tl;
+        }
+      }
+    }
+    if (isoBlobs >= 5 && roiBrightPx > 0 && isoDarkPx >= roiBrightPx * 0.14) {
+      isLightOnDark = false;
+    }
+  }
   const mode = isLightOnDark ? "light-on-dark" : "dark-on-light";
 
   let votes = bgVotesDark;
@@ -1284,7 +1388,13 @@ export async function ocrImage({ dataUrl, sourceLang, bubblesOnly = false, engin
   let aiRegions = null;
   if (useAiBubbleEngine) {
     try {
-      aiRegions = await detectComicBubbles(canvas, width, height, { bubblesOnly });
+      // Keep high-confidence text_free detections even when bubblesOnly is enabled;
+      // dark-panel monologues and punctuated floating dialogue are verified after OCR,
+      // while wall posters, stickers, and ambient signs remain skipped.
+      aiRegions = await detectComicBubbles(canvas, width, height, { bubblesOnly: false });
+      if (bubblesOnly && aiRegions?.length) {
+        aiRegions = aiRegions.filter((r) => r.kind === "bubble" || r.score >= 0.65);
+      }
     } catch (err) {
       console.warn("[manga-translator] ONNX bubble detector failed, falling back to heuristic:", err);
       aiRegions = null;
@@ -1311,10 +1421,85 @@ export async function ocrImage({ dataUrl, sourceLang, bubblesOnly = false, engin
     // light-on-dark background labeling runs lazily only when an inverted bubble is actually present.
     darkPass = labelBackgroundRegions(data, lums, width, height, "dark-on-light");
     const assignedLines = assignPaddleLinesToAiRegions(paddleLines, aiRegions);
+    let localDetCount = 0;
+    let localDetCanvas = null;
     for (let i = 0; i < aiRegions.length; i++) {
       const region = aiRegions[i];
-      const regionLines = assignedLines[i];
+      let regionLines = assignedLines[i];
       const bb = region.bubbleBox;
+
+      // If page-scale DBNet missed part or all of a high-confidence AI text region
+      // (e.g. hollow/outlined comic lettering over heavy hatching), run a fast cropped
+      // DBNet pass strictly on that region to recover missing lines.
+      if (
+        localDetCount < 4 &&
+        region.hasTextDet &&
+        (region.score || 0) >= 0.55 &&
+        region.textBox.w >= 32 &&
+        region.textBox.h >= 40
+      ) {
+        const tb = region.textBox;
+        let needsLocalDet = regionLines.length === 0;
+        if (!needsLocalDet) {
+          let minLy = Infinity;
+          let maxLy = -Infinity;
+          for (const l of regionLines) {
+            if (l.y < minLy) minLy = l.y;
+            if (l.y + l.h > maxLy) maxLy = l.y + l.h;
+          }
+          const topGap = Math.max(0, minLy - tb.y);
+          const botGap = Math.max(0, tb.y + tb.h - maxLy);
+          const gapThresh = Math.max(26, Math.round(tb.h * 0.25));
+          if (topGap >= gapThresh || botGap >= gapThresh) needsLocalDet = true;
+        }
+        if (needsLocalDet) {
+          localDetCount += 1;
+          try {
+            const padC = 8;
+            const sx = Math.max(0, tb.x - padC);
+            const sy = Math.max(0, tb.y - padC);
+            const sw = Math.min(width - sx, tb.w + padC * 2);
+            const sh = Math.min(height - sy, tb.h + padC * 2);
+            const up = Math.min(2, Math.max(1, Math.floor(420 / Math.max(1, sw, sh))));
+            if (!localDetCanvas) localDetCanvas = document.createElement("canvas");
+            localDetCanvas.width = sw * up;
+            localDetCanvas.height = sh * up;
+            const lctx = localDetCanvas.getContext("2d");
+            lctx.drawImage(canvas, sx, sy, sw, sh, 0, 0, localDetCanvas.width, localDetCanvas.height);
+            const localLines = await detectPageLines(localDetCanvas, localDetCanvas.width, localDetCanvas.height);
+            if (localLines?.length) {
+              const mergedLines = [...regionLines];
+              for (const ll of localLines) {
+                const rawX = sx + Math.floor(ll.x / up);
+                const rawY = sy + Math.floor(ll.y / up);
+                const rawW = Math.max(4, Math.ceil(ll.w / up));
+                const rawH = Math.max(4, Math.ceil(ll.h / up));
+                const mappedX = Math.max(Math.max(0, tb.x - 2), rawX - 3);
+                const mappedX2 = Math.min(Math.min(width, tb.x + tb.w + 2), rawX + rawW + 3);
+                const mapped = {
+                  x: mappedX,
+                  y: Math.max(0, rawY),
+                  w: Math.max(4, mappedX2 - mappedX),
+                  h: Math.min(height - Math.max(0, rawY), rawH),
+                  score: ll.score,
+                };
+                const mcx = mapped.x + mapped.w * 0.5;
+                const mcy = mapped.y + mapped.h * 0.5;
+                if (mcx < tb.x - 4 || mcx > tb.x + tb.w + 4 || mcy < tb.y - 4 || mcy > tb.y + tb.h + 4) continue;
+                const dup = mergedLines.some((ex) => {
+                  const iy = Math.max(0, Math.min(ex.y + ex.h, mapped.y + mapped.h) - Math.max(ex.y, mapped.y));
+                  const ix = Math.max(0, Math.min(ex.x + ex.w, mapped.x + mapped.w) - Math.max(ex.x, mapped.x));
+                  const minH = Math.max(1, Math.min(ex.h, mapped.h));
+                  const minW = Math.max(1, Math.min(ex.w, mapped.w));
+                  return iy / minH >= 0.45 && ix / minW >= 0.35;
+                });
+                if (!dup) mergedLines.push(mapped);
+              }
+              regionLines = mergedLines;
+            }
+          } catch {}
+        }
+      }
 
       // Build effectiveTextBox from assigned PaddleOCR DBNet lines; only union with RT-DETR's
       // textBox when it stays cleanly inside this bubbleBox and does not bleed into a sibling bubble.
@@ -1547,14 +1732,34 @@ export async function ocrImage({ dataUrl, sourceLang, bubblesOnly = false, engin
       return;
     }
 
-    // Option 1: Strict "Speech Bubbles Only" mode keeps enclosed speech bubbles (normal white
-    // or inverted black) and skips floating narration, wall posters, signs, and background text.
+    const haloDarkSurround =
+      style === "halo" && analyzeOuterSurround(null, lums, width, height, tight).darkRatio >= 0.52;
+
+    // Option 1: "Speech Bubbles Only" mode keeps enclosed speech bubbles plus unmistakably
+    // real manga monologues/dialogue (solid dark-panel narration or high-confidence punctuated
+    // multi-word dialogue), while skipping wall posters, signs, stickers, and ambient labels.
     if (bubblesOnly && !isAiSpeechBubble) {
       const isCompactBubbleBg =
         cluster.mode !== "dark-on-light" || !isOpenPanel || bgAreaVal <= width * height * 0.05;
       const isEnclosedBubble =
         !cluster.isMargin && isCompactBubbleBg && (style === "normal" || style === "inverted");
-      if (!isEnclosedBubble) return;
+      const wordCount = text.trim().split(/\s+/).filter(Boolean).length;
+      const alphaLen = text.replace(/[^A-Za-z\u00c0-\u024f]/g, "").length;
+      const isCjkText = CJK.test(text);
+      const isHighConfFree =
+        cluster.fromAiBubble && cluster.aiKind === "text_free" && (cluster.aiScore || 0) >= 0.68;
+      const isDarkPanelMonologue =
+        isHighConfFree &&
+        confidence >= 76 &&
+        (style === "inverted" || haloDarkSurround) &&
+        (isCjkText ? text.replace(/\s+/g, "").length >= 3 : wordCount >= 2 && alphaLen >= 6);
+      const isFloatingDialogue =
+        isHighConfFree &&
+        confidence >= 78 &&
+        (isCjkText
+          ? text.replace(/\s+/g, "").length >= 4
+          : wordCount >= 3 && alphaLen >= 10 && /[!?…,.'’]/.test(text));
+      if (!isEnclosedBubble && !isDarkPanelMonologue && !isFloatingDialogue) return;
     }
 
     // For clean enclosed bubbles, erase all original cluster blobs (including tiny ellipses "..." or
@@ -1563,7 +1768,7 @@ export async function ocrImage({ dataUrl, sourceLang, bubblesOnly = false, engin
     const isTrulyEnclosed = isAiSpeechBubble || (!cluster.isMargin && !isOpenPanel);
     const inpaintStyle = style;
     let renderStyle = style;
-    if (style === "halo" && analyzeOuterSurround(null, lums, width, height, tight).darkRatio >= 0.52) {
+    if (haloDarkSurround) {
       renderStyle = "inverted";
       color = "#ffffff";
     }

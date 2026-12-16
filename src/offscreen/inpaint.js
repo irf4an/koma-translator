@@ -366,12 +366,12 @@ export function buildInpaintDataUrl(data, lums, width, height, whiteBgId, whiteB
       // 3) Mid-tone screentone: moderate haloPad + balanced 8-way inverse-distance interpolation.
       const surround = analyzeOuterSurround(data, lums, width, height, cluster);
       const isSolidDarkPanel = surround.darkRatio >= 0.52;
-      const isLightSubtleBg = !isSolidDarkPanel && surround.medianLum >= 165;
+      const isLightSubtleBg = !isSolidDarkPanel && surround.medianLum >= 175 && surround.darkRatio < 0.18;
       const haloPad = isSolidDarkPanel
         ? Math.min(20, Math.max(10, Math.round(cluster.medH * 0.65)))
         : isLightSubtleBg
           ? Math.min(4, Math.max(2, Math.round(cluster.medH * 0.18)))
-          : Math.min(8, Math.max(4, Math.round(cluster.medH * 0.35)));
+          : Math.min(10, Math.max(5, Math.round(cluster.medH * 0.38)));
       const x0 = Math.max(0, cluster.x - haloPad - 3);
       const y0 = Math.max(0, cluster.y - haloPad - 3);
       const x1 = Math.min(width - 1, cluster.x + cluster.w + haloPad + 3);

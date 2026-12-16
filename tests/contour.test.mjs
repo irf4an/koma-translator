@@ -4,7 +4,7 @@ import {
   refineBubbleContours,
   shrinkBoxInsideBubbleWalls,
 } from "../src/offscreen/contour.js";
-import { cleanBubbleText, tightenClusterToWords } from "../src/offscreen/text-filter.js";
+import { cleanBubbleText, isLikelySfx, tightenClusterToWords } from "../src/offscreen/text-filter.js";
 
 // Build connected-component background labels matching ocr.js (bright pixels lum >= 205).
 function buildBgLabels(lums, width, height) {
@@ -376,6 +376,20 @@ for (const cfg of [
     [bubble],
   );
   assert.ok(bubble.x + bubble.width <= 148, `shrinkBoxInsideBubbleWalls failed to stop before lips/finger (x=150): r=${bubble.x + bubble.width}`);
+}
+
+// 8. Tightly-kerned comic English word joins & whispered SFX filtering.
+{
+  const makeWords = (lines) =>
+    lines.flatMap((line, li) =>
+      line.split(/\s+/).map((text, wi) => ({ line: `0:0:${li + 1}`, word: wi + 1, x: wi * 20, y: li * 20, text })),
+    );
+  assert.equal(cleanBubbleText(makeWords(["I'MA", "SHOO-IN"])), "I'M A SHOO-IN");
+  assert.equal(cleanBubbleText(makeWords(["I'M", "INA", "COMPLETELY", "DIFFERENT", "LEAGUE"])), "I'M IN A COMPLETELY DIFFERENT LEAGUE");
+  assert.equal(cleanBubbleText(makeWords(["I'MINA", "HURRY!"])), "I'M IN A HURRY!");
+  assert.equal(cleanBubbleText(makeWords(["LET", "ITGO", "HANA-", "MICHI!"])), "LET IT GO HANAMICHI!");
+  assert.equal(isLikelySfx("PSST", false), true);
+  assert.equal(isLikelySfx("LET IT GO HANA MICHI!", true), false);
 }
 
 console.log("PASS contour spiky-bubble unit tests");

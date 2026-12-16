@@ -40,7 +40,7 @@ import {
 import { translateTexts, translateTextsWithByok, isRtl } from "./translate.js";
 
 const OWNER_ID = `mt-${Math.random().toString(36).slice(2, 10)}`;
-const CACHE_PREFIX = "mt-cache-v31:";
+const CACHE_PREFIX = "mt-cache-v32:";
 const ANY_CACHE_PREFIX = /^mt-cache-v\d+:/;
 const MAX_CACHE_ENTRIES = 30;
 const LOOKAHEAD_PAGES = 1;

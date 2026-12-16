@@ -72,6 +72,10 @@ export function cleanBubbleText(words) {
     .replace(/\bSOT(?=\s+(?:ENDURED|WENT|SAID|THOUGHT|DID|CAN|WILL|HAD|WAS|JUST|GOT|TOLD|MADE|TOOK|KEPT|LEFT|RAN|TRIED|DON['’]?T|COULDN['’]?T|WOULDN['’]?T|SHOULDN['’]?T|HAVE|KNOW|THINK|WANT|NEED|FEEL|SEE|HEARD|HOPE|MUST|GUESS|MEAN)\b)/gi, "SO I")
     .replace(/\bTT(?=[,.\?!…\s]|$)/g, "IT")
     .replace(/\bI(TOLD|KNOW|THINK|WANT|NEED|WAS|WILL|CAN|DON['’]?T|DIDN['’]?T|HAVE|HAD|GOT|JUST|FEEL|SEE|SAID|HEARD|HOPE|MUST|WOULD|COULD|SHOULD|GUESS|MEAN|LOVE|HATE|GIVE|ENDURED)\b/gi, "I $1")
+    .replace(/\bI['’]M\s*INA\b/gi, "I'M IN A")
+    .replace(/\b(IS|WAS|WERE|ARE|BE|BEEN|GET|GOT|PUT|LIVE|STILL|NOT|JUST|RIGHT|BACK|DOWN|UP|OUT)\s+INA\b/gi, "$1 IN A")
+    .replace(/\bI['’]MA\b/gi, "I'M A")
+    .replace(/\bITGO(?=[,.\?!…\s]|$)/gi, "IT GO")
     .replace(/\b(NOT|WANT|NEED|HAVE|HAS|HAD|GOING|GONNA|TRY|TRIED|TRYING|USED|ABOUT|SUPPOSED|READY|ABLE|HERE|THERE|BACK|UP|DOWN|COME|GO|HOW|TIME|WAY|WHAT|WHERE)\s+70\b/gi, "$1 TO")
     .replace(/\b70(?=\s+(?:BE|DO|GO|GET|SEE|SAY|MAKE|TAKE|COME|KNOW|BITE|STOP|STAY|EAT|RUN|KILL|FIGHT|TELL|GIVE|KEEP|HELP|FIND|LOOK|WORK|WAIT|LEAVE|THINK|HEAR|FEEL|TRY|USE|PLAY|LIVE|DIE|SLEEP|WAKE|TALK|SPEAK|MOVE|OPEN|CLOSE|SAVE|HURT|HIT|TOUCH|HOLD|CALL|ASK|READ|WRITE|BUY|PAY|WIN|LOSE|HIDE)\b)/gi, "TO")
     .replace(/\b([A-Z]{3,})(\d+)\b/g, "$1 $2")
@@ -93,7 +97,7 @@ const PURE_SFX_WORDS = new Set([
   "whumf", "whump", "whume", "thump", "thud", "fwoosh", "whoosh", "woosh", "swoosh",
   "clatter", "rustle", "rattle", "rumble", "slurp", "gobble", "munch", "chomp", "badump", "ba-dump",
   "doki", "fwip", "fwish", "shing", "krrk", "krak", "klang", "kling", "bzz", "zzz", "zzt",
-  "shh", "pfft", "hmph", "tsk", "splat", "splash", "squish", "squelch", "boing", "bonk",
+  "shh", "psst", "pfft", "hmph", "tsk", "splat", "splash", "squish", "squelch", "boing", "bonk",
   "doink", "thwack", "sizzle", "creak", "clack", "clank", "clang", "vroom", "broom", "skid",
   "screech", "squeak", "squeal", "plop", "splosh", "bloop", "glug", "whir", "grr",
   "beep", "beeps", "boop", "ding", "dong", "buzz", "click", "crack", "crash", "crunch",
