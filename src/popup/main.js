@@ -250,6 +250,10 @@ async function render(root) {
       el("span", {}, t("bubblesOnly")),
       el("span", { className: "info-btn", title: t("bubblesOnlyHint") }, svgIcon(ICON.info)),
     ]);
+    const aiInpaintLabel = el("span", { className: "label-with-info" }, [
+      el("span", {}, t("aiInpainting")),
+      el("span", { className: "info-btn", title: t("aiInpaintingHint") }, svgIcon(ICON.info)),
+    ]);
 
     const isByok = settings[PREFERENCE_KEY.ENGINE_MODE] === "byok";
     const engineMode = isByok ? "byok" : "local";
@@ -506,6 +510,13 @@ async function render(root) {
             toggleSwitch(Boolean(settings[PREFERENCE_KEY.BUBBLES_ONLY]), {
               label: t("bubblesOnly"),
               onChange: (checked) => setSettings({ [PREFERENCE_KEY.BUBBLES_ONLY]: checked }),
+            }),
+          ),
+          settingRow(
+            aiInpaintLabel,
+            toggleSwitch(settings[PREFERENCE_KEY.AI_INPAINTING] !== false, {
+              label: t("aiInpainting"),
+              onChange: (checked) => setSettings({ [PREFERENCE_KEY.AI_INPAINTING]: checked }),
             }),
           ),
         ],

@@ -9,7 +9,14 @@ import {
   refineBubbleContours,
   shrinkBoxInsideBubbleWalls,
 } from "./contour.js";
-import { analyzeOuterSurround, buildInpaintDataUrl, classifyDarkOnLight, classifyLightOnDark } from "./inpaint.js";
+import {
+  analyzeOuterSurround,
+  buildFastInpaintPass,
+  classifyDarkOnLight,
+  classifyLightOnDark,
+  runPendingAiInpaintJob,
+} from "./inpaint.js";
+import { scheduleLamaPrewarm } from "./lama-inpaint.js";
 import {
   CJK,
   boxesFromTsv,
@@ -1352,7 +1359,31 @@ function assignPaddleLinesToAiRegions(paddleLines, aiRegions) {
   return assigned;
 }
 
-export async function ocrImage({ dataUrl, sourceLang, bubblesOnly = false, engineMode = "local" }) {
+const MAX_PENDING_INPAINT_JOBS = 6;
+const pendingInpaintJobs = new Map();
+let inpaintJobSeq = 0;
+
+function enqueuePendingAiInpaint(job) {
+  while (pendingInpaintJobs.size >= MAX_PENDING_INPAINT_JOBS) {
+    const oldestKey = pendingInpaintJobs.keys().next().value;
+    if (!oldestKey) break;
+    pendingInpaintJobs.delete(oldestKey);
+  }
+  const id = `lama-${++inpaintJobSeq}`;
+  // Kick off LaMa-Manga WebGPU immediately so it runs in parallel with network translation.
+  const promise = runPendingAiInpaintJob(job).catch(() => null);
+  pendingInpaintJobs.set(id, promise);
+  return id;
+}
+
+export async function ocrImage({
+  dataUrl,
+  sourceLang,
+  bubblesOnly = false,
+  aiInpainting = true,
+  progressiveAiInpaint = false,
+  engineMode = "local",
+}) {
   const langs = OCR_LANG_BY_SOURCE[sourceLang] || "eng";
   const useAiBubbleEngine = engineMode !== "heuristic";
   let worker = null;
@@ -1994,7 +2025,7 @@ export async function ocrImage({ dataUrl, sourceLang, bubblesOnly = false, engin
       delete b.rightLean;
     }
     bubbles.sort((a, b) => a.y - b.y || a.x - b.x);
-    const inpaintDataUrl = buildInpaintDataUrl(
+    const { inpaintDataUrl: fastInpaintDataUrl, pendingAiJob } = buildFastInpaintPass(
       data,
       lums,
       width,
@@ -2003,11 +2034,29 @@ export async function ocrImage({ dataUrl, sourceLang, bubblesOnly = false, engin
       darkPass.bgArea,
       lightPass?.bgId || null,
       accepted,
+      { aiInpainting },
     );
+
+    let inpaintDataUrl = fastInpaintDataUrl;
+    let inpaintJobId = null;
+    if (pendingAiJob) {
+      if (progressiveAiInpaint) {
+        inpaintJobId = enqueuePendingAiInpaint(pendingAiJob);
+      } else {
+        const refined = await runPendingAiInpaintJob(pendingAiJob);
+        if (refined) inpaintDataUrl = refined;
+      }
+    } else if (aiInpainting) {
+      // Pre-warm LaMa-Manga WebGPU session in idle background after a clean white-bubble page
+      // so the first complex artwork page skips the ~3s cold model load.
+      scheduleLamaPrewarm();
+    }
+
     return {
       bubbles,
       rawText: rawParts.join("\n"),
       inpaintDataUrl,
+      inpaintJobId,
       sourceWidth: width,
       sourceHeight: height,
     };
@@ -2030,6 +2079,24 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     ocrImage(message.payload)
       .then((result) => sendResponse({ ok: true, result }))
       .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
+    return true;
+  }
+  if (message.type === MESSAGE.OFFSCREEN_INPAINT_REFINE) {
+    const jobId = message.payload?.inpaintJobId;
+    const jobPromise = jobId ? pendingInpaintJobs.get(jobId) : null;
+    if (!jobPromise) {
+      sendResponse({ ok: true, inpaintDataUrl: null });
+      return false;
+    }
+    jobPromise
+      .then((inpaintDataUrl) => {
+        pendingInpaintJobs.delete(jobId);
+        sendResponse({ ok: true, inpaintDataUrl: inpaintDataUrl || null });
+      })
+      .catch(() => {
+        pendingInpaintJobs.delete(jobId);
+        sendResponse({ ok: true, inpaintDataUrl: null });
+      });
     return true;
   }
   return false;

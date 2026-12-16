@@ -310,6 +310,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
     return true;
   }
+  if (message?.target === "background" && message.type === MESSAGE.OFFSCREEN_INPAINT_REFINE) {
+    ensureOffscreen()
+      .then(() => chrome.runtime.sendMessage({ ...message, target: "offscreen" }))
+      .then((response) => sendResponse(response || { ok: true, inpaintDataUrl: null }))
+      .catch(() => sendResponse({ ok: true, inpaintDataUrl: null }));
+    return true;
+  }
   if (message?.target === "background" && message.type === MESSAGE.BYOK_TRANSLATE) {
     handleByokTranslate(message)
       .then((response) => sendResponse(response))

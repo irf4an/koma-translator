@@ -298,12 +298,14 @@ export function isPlausibleText(text, confidence, isMargin = false, style = "nor
   const withoutPunct = compact.replace(NORMAL_PUNCT, "");
   if (!withoutPunct.length || letters.length / withoutPunct.length < 0.72) return false;
   if (!isCjk) {
+    // Keep contractions together (e.g. "CAN'T", "DON'T", "IT'S", "I'M") so apostrophe suffixes
+    // like "'T", "'S", "'M", "'D" are never misclassified as stray single-letter OCR noise.
+    const wordToks = text.match(/[A-Za-z\u00c0-\u024f]+(?:['’][A-Za-z\u00c0-\u024f]+)*/g) || [];
     // Reject artwork/face hallucinations with unbalanced brackets or dashes on short strings (e.g. "n fer —)").
     if (letters.length < 10) {
       const openParens = (compact.match(/[(\[{]/g) || []).length;
       const closeParens = (compact.match(/[)\]}]/g) || []).length;
       if (openParens !== closeParens) return false;
-      const wordToks = text.match(/[A-Za-z\u00c0-\u024f]+/g) || [];
       const hasInvalidSingleLetter = wordToks.some((tok) => tok.length === 1 && !/^[iaIA]$/.test(tok));
       if (hasInvalidSingleLetter && letters.length <= 6) return false;
     }
@@ -314,12 +316,15 @@ export function isPlausibleText(text, confidence, isMargin = false, style = "nor
       const minSingleConf = isMargin ? 88 : 55;
       if (!((only === "i" || only === "a") && /[!?….]/.test(compact) && confidence >= minSingleConf)) return false;
     }
-    // Reject short gibberish on enclosed artwork (e.g. "OY :- NI" on belt/pants) unless every token is a real short word.
-    const hasRealWord = /[A-Za-z\u00c0-\u024f]{3,}/.test(text);
+    // Reject short gibberish on enclosed artwork (e.g. "OY :- NI" on belt/pants) unless every token is a real short word
+    // or a valid short English contraction (e.g. "I'M...", "I'D", "IT'S", "HE'S").
+    const SHORT_CONTRACTION = /^[A-Za-z]+['’](?:m|d|s|t|re|ve|ll)$/i;
+    const hasRealWord = wordToks.some(
+      (tok) => tok.replace(/['’]/g, "").length >= 3 || SHORT_CONTRACTION.test(tok),
+    );
     if (!hasRealWord) {
       if (/[:;]/.test(text)) return false;
-      const tokens = text.match(/[A-Za-z\u00c0-\u024f]+/g) || [];
-      if (!tokens.length || !tokens.every((tok) => VALID_SHORT_WORDS.has(tok.toLowerCase()))) return false;
+      if (!wordToks.length || !wordToks.every((tok) => VALID_SHORT_WORDS.has(tok.toLowerCase()))) return false;
       const minShortConf = isMargin ? 85 : /[.!?…]/.test(compact) ? 55 : 78;
       if (confidence < minShortConf) return false;
     }

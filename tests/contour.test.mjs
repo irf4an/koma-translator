@@ -4,7 +4,7 @@ import {
   refineBubbleContours,
   shrinkBoxInsideBubbleWalls,
 } from "../src/offscreen/contour.js";
-import { cleanBubbleText, isLikelySfx, tightenClusterToWords } from "../src/offscreen/text-filter.js";
+import { cleanBubbleText, isLikelySfx, isPlausibleText, tightenClusterToWords } from "../src/offscreen/text-filter.js";
 
 // Build connected-component background labels matching ocr.js (bright pixels lum >= 205).
 function buildBgLabels(lums, width, height) {
@@ -390,6 +390,16 @@ for (const cfg of [
   assert.equal(cleanBubbleText(makeWords(["LET", "ITGO", "HANA-", "MICHI!"])), "LET IT GO HANAMICHI!");
   assert.equal(isLikelySfx("PSST", false), true);
   assert.equal(isLikelySfx("LET IT GO HANA MICHI!", true), false);
+}
+
+// Scenario 9: Short English contractions ("I CAN'T...", "DON'T!", "IT'S!", "I'M...") must pass
+// isPlausibleText instead of splitting "'T"/"'S"/"'M" into stray single-letter noise.
+{
+  for (const phrase of ["I CAN'T...", "DON'T!", "WON'T!", "IT'S!", "I'M...", "HE'S?", "I'D..."]) {
+    assert.equal(isPlausibleText(phrase, 90, false, "normal", 0), true, `expected plausible: ${phrase}`);
+  }
+  assert.equal(isPlausibleText("K B X", 90, false, "normal", 0), false);
+  assert.equal(isPlausibleText("OY :- NI", 90, false, "normal", 0), false);
 }
 
 console.log("PASS contour spiky-bubble unit tests");

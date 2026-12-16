@@ -8,6 +8,7 @@ const ORT_SRC = path.join(ROOT, "node_modules", "onnxruntime-web", "dist");
 
 const HF_BASE = "https://huggingface.co/snowfluke/ppu-paddle-ocr-models/resolve/main";
 const HF_BUBBLE_BASE = "https://huggingface.co/ogkalu/comic-text-and-bubble-detector/resolve/main";
+const HF_LAMA_BASE = "https://huggingface.co/Liiesl/lama-manga-onnx-quant/resolve/main";
 const MODEL_FILES = [
   ["det.onnx", `${HF_BASE}/detection/PP-OCRv5_mobile_det_infer.onnx`],
   ["rec_multi.onnx", `${HF_BASE}/recognition/PP-OCRv5_mobile_rec_infer.onnx`],
@@ -15,12 +16,13 @@ const MODEL_FILES = [
   ["en_rec.onnx", `${HF_BASE}/recognition/multi/en/v5/en_PP-OCRv5_mobile_rec_infer.onnx`],
   ["en_dict.txt", `${HF_BASE}/recognition/multi/en/v5/ppocrv5_en_dict.txt`],
   ["bubble_det.onnx", `${HF_BUBBLE_BASE}/detector-v4-s_int8.onnx`],
+  ["lama_manga_int8.onnx", `${HF_LAMA_BASE}/lama-manga_int8.onnx`],
 ];
 
 const ORT_FILES = [
-  "ort.wasm.min.js",
-  "ort-wasm-simd-threaded.mjs",
-  "ort-wasm-simd-threaded.wasm",
+  "ort.webgpu.min.js",
+  "ort-wasm-simd-threaded.asyncify.mjs",
+  "ort-wasm-simd-threaded.asyncify.wasm",
 ];
 
 fs.mkdirSync(MODELS_DIR, { recursive: true });

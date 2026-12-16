@@ -1,4 +1,5 @@
 // Polarity classification and border-safe transparent inpaint mask generation.
+import { inspectNormalBackground, needsAiInpaint, runLamaInpaintCrops } from "./lama-inpaint.js";
 
 
 // Classify a light-on-dark cluster as solid dark banner ("inverted") vs outlined title over artwork ("outlined").
@@ -50,6 +51,8 @@ export function classifyLightOnDark(data, lums, width, height, cluster) {
 // Measure outer-ring background darkness/brightness around a cluster to distinguish
 // solid dark panels (e.g. black narration strips), faint/subtle light backgrounds, and mid-tone screentone.
 export function analyzeOuterSurround(data, lums, width, height, cluster) {
+  if (cluster?._surroundRgb) return cluster._surroundRgb;
+  if (!data && cluster?._surroundLum) return cluster._surroundLum;
   const pad = Math.min(18, Math.max(10, Math.round((cluster.medH || 16) * 0.65)));
   const x0 = Math.max(0, cluster.x - pad);
   const y0 = Math.max(0, cluster.y - pad);
@@ -95,7 +98,12 @@ export function analyzeOuterSurround(data, lums, width, height, cluster) {
     darkCount > 0 && data
       ? [Math.round(darkR / darkCount), Math.round(darkG / darkCount), Math.round(darkB / darkCount)]
       : [0, 0, 0];
-  return { darkRatio, medianLum, darkRgb };
+  const result = { darkRatio, medianLum, darkRgb };
+  if (cluster) {
+    if (data) cluster._surroundRgb = result;
+    else cluster._surroundLum = result;
+  }
+  return result;
 }
 
 // Classify a dark-on-light cluster as normal speech bubble ("normal") vs floating dark text with
@@ -180,17 +188,27 @@ export function classifyDarkOnLight(lums, whiteBgId, bgArea, width, height, clus
   return "normal";
 }
 
-export function buildInpaintDataUrl(data, lums, width, height, whiteBgId, whiteBgArea, darkBgId, accepted) {
-  if (!accepted.length) return null;
-  const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext("2d");
-  const maskImg = ctx.createImageData(width, height);
-  const out = maskImg.data;
-
+function fillFastInpaintItems(
+  data,
+  lums,
+  width,
+  height,
+  whiteBgId,
+  whiteBgArea,
+  darkBgId,
+  accepted,
+  out,
+  skipSet = null,
+) {
   for (const item of accepted) {
-    const { cluster, style, fillRgb } = item;
+    if (skipSet?.has(item)) continue;
+    const { cluster, fillRgb } = item;
+    let { style } = item;
+    // Never paint pure white over busy artwork or colored manhwa/manhua panels even when AI inpainting is off.
+    if (style === "normal") {
+      const bg = item._bgInfo || (item._bgInfo = inspectNormalBackground(data, lums, width, height, cluster));
+      if (bg.isBusyOrColored) style = "halo";
+    }
     const glyphSet = new Set();
     for (const blob of cluster.blobs) {
       for (let k = 0; k < blob.pixels.length; k++) glyphSet.add(blob.pixels[k]);
@@ -657,7 +675,90 @@ export function buildInpaintDataUrl(data, lums, width, height, whiteBgId, whiteB
       }
     }
   }
+}
 
+// Phase 1 (instant ~2ms): build fast inpaint mask for immediate display and collect any
+// complex artwork/colored items that qualify for background LaMa-Manga refinement.
+export function buildFastInpaintPass(
+  data,
+  lums,
+  width,
+  height,
+  whiteBgId,
+  whiteBgArea,
+  darkBgId,
+  accepted,
+  { aiInpainting = true } = {},
+) {
+  if (!accepted.length) return { inpaintDataUrl: null, pendingAiJob: null };
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  const maskImg = ctx.createImageData(width, height);
+  fillFastInpaintItems(data, lums, width, height, whiteBgId, whiteBgArea, darkBgId, accepted, maskImg.data);
+  ctx.putImageData(maskImg, 0, 0);
+  const inpaintDataUrl = canvas.toDataURL("image/png");
+
+  const aiItems = aiInpainting
+    ? accepted.filter((item) => needsAiInpaint(data, lums, width, height, item))
+    : [];
+  const pendingAiJob = aiItems.length
+    ? { data, lums, width, height, whiteBgId, whiteBgArea, darkBgId, accepted, aiItems }
+    : null;
+  return { inpaintDataUrl, pendingAiJob };
+}
+
+// Phase 2 (background WebGPU): run LaMa-Manga ONNX strictly on queued complex regions and
+// composite with instant fast-fill bubbles. Returns null if LaMa did not upgrade any item.
+export async function runPendingAiInpaintJob(job) {
+  if (!job?.aiItems?.length) return null;
+  const { data, lums, width, height, whiteBgId, whiteBgArea, darkBgId, accepted, aiItems } = job;
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  const maskImg = ctx.createImageData(width, height);
+  const out = maskImg.data;
+
+  let aiHandled = null;
+  try {
+    aiHandled = await runLamaInpaintCrops(data, lums, width, height, aiItems, out);
+  } catch (err) {
+    console.warn("[manga-translator] Hybrid LaMa inpainting failed; keeping fast inpaint:", err);
+    return null;
+  }
+  if (!aiHandled || aiHandled.size === 0) return null;
+
+  fillFastInpaintItems(data, lums, width, height, whiteBgId, whiteBgArea, darkBgId, accepted, out, aiHandled);
   ctx.putImageData(maskImg, 0, 0);
   return canvas.toDataURL("image/png");
+}
+
+// Combined 1-shot helper used by non-progressive callers/tests.
+export async function buildInpaintDataUrlAsync(
+  data,
+  lums,
+  width,
+  height,
+  whiteBgId,
+  whiteBgArea,
+  darkBgId,
+  accepted,
+  { aiInpainting = true } = {},
+) {
+  const { inpaintDataUrl, pendingAiJob } = buildFastInpaintPass(
+    data,
+    lums,
+    width,
+    height,
+    whiteBgId,
+    whiteBgArea,
+    darkBgId,
+    accepted,
+    { aiInpainting },
+  );
+  if (!pendingAiJob) return inpaintDataUrl;
+  const refined = await runPendingAiInpaintJob(pendingAiJob);
+  return refined || inpaintDataUrl;
 }

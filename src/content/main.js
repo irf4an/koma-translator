@@ -40,7 +40,7 @@ import {
 import { translateTexts, translateTextsWithByok, isRtl } from "./translate.js";
 
 const OWNER_ID = `mt-${Math.random().toString(36).slice(2, 10)}`;
-const CACHE_PREFIX = "mt-cache-v32:";
+const CACHE_PREFIX = "mt-cache-v34:";
 const ANY_CACHE_PREFIX = /^mt-cache-v\d+:/;
 const MAX_CACHE_ENTRIES = 30;
 const LOOKAHEAD_PAGES = 1;
@@ -439,12 +439,14 @@ async function handleTarget(target, { force = false, background = false } = {}) 
     const engineMode = state.settings[PREFERENCE_KEY.ENGINE_MODE] || "local";
     const useLlm = engineMode === "byok";
     const bubblesOnly = Boolean(state.settings[PREFERENCE_KEY.BUBBLES_ONLY]);
+    const aiInpainting = state.settings[PREFERENCE_KEY.AI_INPAINTING] !== false;
+    const inpaintTag = aiInpainting ? "lama" : "fast";
     const tone = state.settings[PREFERENCE_KEY.BYOK_TONE] || "casual";
     const engineTag = useLlm
-      ? `llm:${state.settings[PREFERENCE_KEY.BYOK_PROVIDER] || "groq"}:${state.settings[PREFERENCE_KEY.BYOK_MODEL] || ""}:${tone}:${bubblesOnly ? "b" : "a"}`
+      ? `llm:${state.settings[PREFERENCE_KEY.BYOK_PROVIDER] || "groq"}:${state.settings[PREFERENCE_KEY.BYOK_MODEL] || ""}:${tone}:${bubblesOnly ? "b" : "a"}:${inpaintTag}`
       : bubblesOnly
-        ? "local:bubbles"
-        : "local";
+        ? `local:bubbles:${inpaintTag}`
+        : `local:${inpaintTag}`;
 
     let dataUrl = null;
     try {
@@ -489,6 +491,8 @@ async function handleTarget(target, { force = false, background = false } = {}) 
               height: scaled.height,
               sourceLang: from,
               bubblesOnly,
+              aiInpainting,
+              progressiveAiInpaint: true,
             },
           },
           (response) => {
@@ -504,6 +508,23 @@ async function handleTarget(target, { force = false, background = false } = {}) 
         ensureActionOnlyOverlay(target);
         return;
       }
+
+      // Overlap background LaMa-Manga WebGPU refinement with Google/LLM network translation.
+      const refinePromise = ocr.inpaintJobId
+        ? new Promise((resolve) => {
+            chrome.runtime.sendMessage(
+              {
+                target: "background",
+                type: MESSAGE.OFFSCREEN_INPAINT_REFINE,
+                payload: { inpaintJobId: ocr.inpaintJobId },
+              },
+              (response) => {
+                if (chrome.runtime.lastError || !response?.ok) resolve(null);
+                else resolve(response.inpaintDataUrl || null);
+              },
+            );
+          })
+        : null;
 
       const translated = useLlm
         ? await translateTextsWithByok(ocr.bubbles, {
@@ -531,8 +552,24 @@ async function handleTarget(target, { force = false, background = false } = {}) 
       if (!target.el.isConnected || location.href !== state.lastHref) return;
       if (force) clearTargetOverlay(target.el);
       drawOverlay(target, translated, { sourceWidth, sourceHeight, inpaintDataUrl, signature: sig });
-      if (key && (!inpaintDataUrl || inpaintDataUrl.length < 350_000)) {
-        writeCache(key, { entries: translated, inpaintDataUrl, sourceWidth, sourceHeight });
+      if (!refinePromise) {
+        if (key && (!inpaintDataUrl || inpaintDataUrl.length < 500_000)) {
+          writeCache(key, { entries: translated, inpaintDataUrl, sourceWidth, sourceHeight });
+        }
+      } else {
+        const expectedHref = state.lastHref;
+        refinePromise.then((refinedUrl) => {
+          const finalUrl = refinedUrl || inpaintDataUrl;
+          if (refinedUrl && target.el.isConnected && location.href === expectedHref) {
+            const cur = state.overlays.get(target.el);
+            if (cur && cur.signature === sig) {
+              cur.upgradeInpaint?.(refinedUrl);
+            }
+          }
+          if (key && (!finalUrl || finalUrl.length < 500_000)) {
+            writeCache(key, { entries: translated, inpaintDataUrl: finalUrl, sourceWidth, sourceHeight });
+          }
+        });
       }
     } finally {
       state.pendingCount = Math.max(0, state.pendingCount - 1);
@@ -577,11 +614,12 @@ function drawOverlay(target, entries, { sourceWidth, sourceHeight, inpaintDataUr
 
   let maskNode = null;
   let loadedInpaintImg = null;
-  if (inpaintDataUrl) {
+  let activeInpaintUrl = inpaintDataUrl;
+  if (activeInpaintUrl) {
     const maskImg = document.createElement("img");
     maskImg.className = "mt-inpaint";
     maskImg.dataset.mtOwner = OWNER_ID;
-    maskImg.src = inpaintDataUrl;
+    maskImg.src = activeInpaintUrl;
     maskImg.alt = "";
     container.appendChild(maskImg);
     maskNode = maskImg;
@@ -589,10 +627,10 @@ function drawOverlay(target, entries, { sourceWidth, sourceHeight, inpaintDataUr
 
   const restoredIndices = new Set();
   const syncInpaintMask = async () => {
-    if (!inpaintDataUrl || !maskNode) return;
+    if (!activeInpaintUrl || !maskNode) return;
     if (!loadedInpaintImg) {
       try {
-        loadedInpaintImg = await loadImageElement(inpaintDataUrl);
+        loadedInpaintImg = await loadImageElement(activeInpaintUrl);
       } catch {
         return;
       }
@@ -659,15 +697,41 @@ function drawOverlay(target, entries, { sourceWidth, sourceHeight, inpaintDataUr
     hideTooltip();
     syncInpaintMask();
   });
-  state.overlays.set(target.el, {
+  const overlayRecord = {
     container,
     layerHandle,
     hideTooltip,
     actions,
     hasBubbles: true,
     signature: signature || targetSignature(target),
-    renderMeta: { entries, sourceWidth, sourceHeight, inpaintDataUrl, restoredIndices },
-  });
+    renderMeta: { entries, sourceWidth, sourceHeight, inpaintDataUrl: activeInpaintUrl, restoredIndices },
+    upgradeInpaint: async (nextDataUrl) => {
+      if (!nextDataUrl || !container.isConnected) return;
+      try {
+        const preloaded = await loadImageElement(nextDataUrl);
+        if (!container.isConnected) return;
+        activeInpaintUrl = nextDataUrl;
+        loadedInpaintImg = preloaded;
+        overlayRecord.renderMeta.inpaintDataUrl = nextDataUrl;
+        if (restoredIndices.size > 0) {
+          await syncInpaintMask();
+        } else if (maskNode && maskNode.tagName === "IMG") {
+          maskNode.src = nextDataUrl;
+        } else if (maskNode) {
+          const freshImg = document.createElement("img");
+          freshImg.className = "mt-inpaint";
+          freshImg.dataset.mtOwner = OWNER_ID;
+          freshImg.src = nextDataUrl;
+          freshImg.alt = "";
+          maskNode.replaceWith(freshImg);
+          maskNode = freshImg;
+        }
+      } catch {
+        // Keep fast inpaint if upgraded mask fails to decode.
+      }
+    },
+  };
+  state.overlays.set(target.el, overlayRecord);
 }
 
 function findViewportAnchorIndex(targets) {
