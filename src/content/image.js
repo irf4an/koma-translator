@@ -1,5 +1,5 @@
 // Image -> canvas helpers: load, downscale, and export data URLs.
-import { MAX_IMAGE_HEIGHT, MAX_IMAGE_WIDTH } from "../shared/consts.js";
+import { computeScaledDimensions, MAX_IMAGE_HEIGHT, MAX_IMAGE_WIDTH } from "../shared/consts.js";
 
 export function loadImage(url, { crossOrigin = true } = {}) {
   return new Promise((resolve, reject) => {
@@ -69,13 +69,13 @@ export function elementToCanvas(target) {
   });
 }
 
-// Same downscale contract as upstream: keep aspect ratio, clamp to max box, never upscale past min box.
+// Keep aspect ratio, preserve readability on tall Manhwa/Webtoon strips, never upscale.
 export function downscale(source, { maxWidth = MAX_IMAGE_WIDTH, maxHeight = MAX_IMAGE_HEIGHT } = {}) {
-  const scale = Math.min(maxWidth / source.width, maxHeight / source.height, 1);
+  const { width, height, scale } = computeScaledDimensions(source.width, source.height, { maxWidth, maxHeight });
   if (scale >= 1) return source;
   const canvas = document.createElement("canvas");
-  canvas.width = Math.round(source.width * scale);
-  canvas.height = Math.round(source.height * scale);
+  canvas.width = width;
+  canvas.height = height;
   const ctx = canvas.getContext("2d", { willReadFrequently: true });
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = "high";

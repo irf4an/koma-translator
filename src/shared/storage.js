@@ -10,17 +10,35 @@ export function inferDefaultTargetLang() {
   return DEFAULT_VALUE[PREFERENCE_KEY.TO_LANG];
 }
 
+const LOCAL_ONLY_KEYS = new Set([PREFERENCE_KEY.BYOK_GLOSSARY]);
+
 export async function getSettings() {
-  const stored = await chrome.storage.sync.get(Object.keys(DEFAULT_VALUE));
+  const allKeys = Object.keys(DEFAULT_VALUE);
+  const syncKeys = allKeys.filter((k) => !LOCAL_ONLY_KEYS.has(k));
+  const localKeys = allKeys.filter((k) => LOCAL_ONLY_KEYS.has(k));
+  const [syncStored, localStored] = await Promise.all([
+    chrome.storage.sync.get(syncKeys),
+    localKeys.length && chrome.storage?.local ? chrome.storage.local.get(localKeys) : Promise.resolve({}),
+  ]);
   return {
     ...DEFAULT_VALUE,
     [PREFERENCE_KEY.TO_LANG]: inferDefaultTargetLang(),
-    ...stored,
+    ...syncStored,
+    ...localStored,
   };
 }
 
 export async function setSettings(patch) {
-  await chrome.storage.sync.set(patch);
+  const syncPatch = {};
+  const localPatch = {};
+  for (const [k, v] of Object.entries(patch || {})) {
+    if (LOCAL_ONLY_KEYS.has(k)) localPatch[k] = v;
+    else syncPatch[k] = v;
+  }
+  const tasks = [];
+  if (Object.keys(syncPatch).length) tasks.push(chrome.storage.sync.set(syncPatch));
+  if (Object.keys(localPatch).length && chrome.storage?.local) tasks.push(chrome.storage.local.set(localPatch));
+  await Promise.all(tasks);
 }
 
 export async function getAllowList() {

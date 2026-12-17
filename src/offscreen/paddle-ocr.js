@@ -1,6 +1,7 @@
 // Local PaddleOCR (PP-OCRv5 mobile) ONNX inference engine via onnxruntime-web.
 // Runs page-level text line detection once per page and high-accuracy SVTR/CTC recognition
 // per line inside bubble cavities detected by ocr.js, with zero cloud cost.
+import { mapTileLineBox, mergeTiledLineBoxes, planVerticalTiles } from "./vertical-tiling.js";
 
 const HF_MODEL_BASE = "https://huggingface.co/snowfluke/ppu-paddle-ocr-models/resolve/main";
 const MODEL_ASSETS = {
@@ -35,6 +36,7 @@ const REC_MAX_WIDTH = 640;
 let detInitPromise = null;
 let detSess = null;
 const recLoaders = new Map(); // "en" | "multi" -> Promise<{ recSess, dict, recH }>
+let sessionLatinStreak = 0;
 let detScratchCanvas = null;
 let recScratchCanvas = null;
 let detTensorBuf = null;
@@ -136,19 +138,17 @@ export async function ensurePaddleReady(sourceLang = "auto") {
   await Promise.all([ensureDetReady(), ensureRecReady(recKind)]);
 }
 
-export async function detectPageLines(sourceCanvas, width, height) {
-  const session = await ensureDetReady();
-  const ort = globalThis.ort;
+async function detectLinesOnSlice(session, ort, sourceCanvas, width, tileY, tileH) {
   const maxSide = 800;
-  const scale = Math.min(maxSide / Math.max(1, width), maxSide / Math.max(1, height), 1);
+  const scale = Math.min(maxSide / Math.max(1, width), maxSide / Math.max(1, tileH), 1);
   const detW = Math.max(32, Math.round((width * scale) / 32) * 32);
-  const detH = Math.max(32, Math.round((height * scale) / 32) * 32);
+  const detH = Math.max(32, Math.round((tileH * scale) / 32) * 32);
 
   if (!detScratchCanvas) detScratchCanvas = document.createElement("canvas");
   detScratchCanvas.width = detW;
   detScratchCanvas.height = detH;
   const dctx = detScratchCanvas.getContext("2d", { willReadFrequently: true });
-  dctx.drawImage(sourceCanvas, 0, 0, detW, detH);
+  dctx.drawImage(sourceCanvas, 0, tileY, width, tileH, 0, 0, detW, detH);
   const rgba = dctx.getImageData(0, 0, detW, detH).data;
 
   const area = detW * detH;
@@ -174,10 +174,16 @@ export async function detectPageLines(sourceCanvas, width, height) {
 
   const inputName = session.inputNames[0];
   const outputName = session.outputNames[0];
-  const outputs = await session.run({
-    [inputName]: new ort.Tensor("float32", tensorData, [1, 3, detH, detW]),
-  });
-  const prob = outputs[outputName].data;
+  const inputTensor = new ort.Tensor("float32", tensorData, [1, 3, detH, detW]);
+  let outputs = null;
+  let prob;
+  try {
+    outputs = await session.run({ [inputName]: inputTensor });
+    prob = new Float32Array(outputs[outputName].data);
+  } finally {
+    inputTensor.dispose?.();
+    outputs?.[outputName]?.dispose?.();
+  }
 
   if (!detVisBuf || detVisBuf.length < area) detVisBuf = new Uint8Array(area);
   else detVisBuf.fill(0, 0, area);
@@ -235,9 +241,9 @@ export async function detectPageLines(sourceCanvas, width, height) {
     const padX = Math.max(3, Math.round(refH * 0.28));
     const padY = Math.max(2, Math.round(refH * 0.24));
     const bx1 = Math.max(0, Math.round(((x1 - padX) / detW) * width));
-    const by1 = Math.max(0, Math.round(((y1 - padY) / detH) * height));
+    const by1 = Math.max(0, Math.round(((y1 - padY) / detH) * tileH));
     const bx2 = Math.min(width, Math.round(((x2 + 1 + padX) / detW) * width));
-    const by2 = Math.min(height, Math.round(((y2 + 1 + padY) / detH) * height));
+    const by2 = Math.min(tileH, Math.round(((y2 + 1 + padY) / detH) * tileH));
 
     if (bx2 > bx1 + 2 && by2 > by1 + 2) {
       lines.push({
@@ -251,6 +257,25 @@ export async function detectPageLines(sourceCanvas, width, height) {
   }
 
   return lines;
+}
+
+export async function detectPageLines(sourceCanvas, width, height) {
+  const session = await ensureDetReady();
+  const ort = globalThis.ort;
+  const tiles = planVerticalTiles(width, height);
+
+  if (tiles.length === 1) {
+    return detectLinesOnSlice(session, ort, sourceCanvas, width, 0, height);
+  }
+
+  const allLines = [];
+  for (const tile of tiles) {
+    const sliceLines = await detectLinesOnSlice(session, ort, sourceCanvas, width, tile.y, tile.h);
+    for (const line of sliceLines) {
+      allLines.push(mapTileLineBox(line, tile));
+    }
+  }
+  return mergeTiledLineBoxes(allLines);
 }
 
 export async function recognizeLineBox(sourceCanvas, box, { invert = false, recKind = "multi" } = {}) {
@@ -283,11 +308,19 @@ export async function recognizeLineBox(sourceCanvas, box, { invert = false, recK
   const inv1275 = 1 / 127.5;
 
   if (invert) {
-    // Invert light-on-dark crops so text strokes become dark on a crisp light backdrop.
+    // Invert light-on-dark crops strictly inside the image region [padLeft .. padLeft + drawW)
+    // so white letter cores become crisp dark ink while outer margins stay pure white.
+    const drawEnd = padLeft + drawW;
     for (let i = 0; i < area; i += 1) {
-      const o = i << 2;
-      const lum = (pr[o] * 77 + pr[o + 1] * 150 + pr[o + 2] * 29) >> 8;
-      const v = lum >= 220 ? 255 : Math.max(0, Math.min(255, Math.round((255 - lum) * 1.1)));
+      const col = i % rw;
+      let v;
+      if (col < padLeft || col >= drawEnd) {
+        v = 255;
+      } else {
+        const o = i << 2;
+        const lum = (pr[o] * 77 + pr[o + 1] * 150 + pr[o + 2] * 29) >> 8;
+        v = Math.max(0, Math.min(255, Math.round((255 - lum) * 1.15)));
+      }
       const norm = v * inv1275 - 1;
       recArr[i] = norm;
       recArr[area + i] = norm;
@@ -304,12 +337,20 @@ export async function recognizeLineBox(sourceCanvas, box, { invert = false, recK
 
   const inputName = recSess.inputNames[0];
   const outputName = recSess.outputNames[0];
-  const outputs = await recSess.run({
-    [inputName]: new ort.Tensor("float32", recArr, [1, 3, recH, rw]),
-  });
-  const out = outputs[outputName];
-  const [, seqLen, numCls] = out.dims;
-  const logits = out.data;
+  const recInput = new ort.Tensor("float32", recArr, [1, 3, recH, rw]);
+  let outputs = null;
+  let seqLen = 0;
+  let numCls = 0;
+  let logits = null;
+  try {
+    outputs = await recSess.run({ [inputName]: recInput });
+    const out = outputs[outputName];
+    [, seqLen, numCls] = out.dims;
+    logits = new Float32Array(out.data);
+  } finally {
+    recInput.dispose?.();
+    outputs?.[outputName]?.dispose?.();
+  }
 
   let prevIdx = 0;
   let text = "";
@@ -428,6 +469,15 @@ function splitTallLineBoxesWithBlobs(lines, cluster, canvasW, canvasH, sourceLan
       continue;
     }
 
+    // Never slice a single tall title line (e.g. bold 50px heading below a 32px subtitle)
+    // whose own letters already span >52% of box.h.
+    const sortedBlobH = letterBlobs.map((b) => b.h).sort((a, b) => a - b);
+    const p85BlobH = sortedBlobH[Math.min(sortedBlobH.length - 1, Math.floor(sortedBlobH.length * 0.85))];
+    if (p85BlobH >= box.h * 0.52) {
+      out.push(box);
+      continue;
+    }
+
     const rows = [];
     for (const b of letterBlobs) {
       const bCy = b.y + b.h * 0.5;
@@ -458,6 +508,24 @@ function splitTallLineBoxesWithBlobs(lines, cluster, canvasW, canvasH, sourceLan
     }
 
     if (rows.length < 2) {
+      out.push(box);
+      continue;
+    }
+
+    // Require genuine multi-row separation (each row substantial, minimal vertical overlap)
+    // so broken serif strokes inside a single large heading are never split into thin shards.
+    const minRowH = Math.max(8, Math.round(box.h * 0.22));
+    const maxRowOverlap = Math.min(3, Math.round(refH * 0.15));
+    let validSplit = rows.every((r) => r.y2 - r.y1 >= minRowH);
+    if (validSplit) {
+      for (let i = 0; i < rows.length - 1; i += 1) {
+        if (rows[i].y2 - rows[i + 1].y1 > maxRowOverlap) {
+          validSplit = false;
+          break;
+        }
+      }
+    }
+    if (!validSplit) {
       out.push(box);
       continue;
     }
@@ -697,17 +765,20 @@ export async function recognizeClusterWithPaddle(
 
   for (let li = 0; li < targetLines.length; li += 1) {
     const lineBox = targetLines[li];
+    const softAutoEn = sourceLang === "auto" && sessionLatinStreak >= 2;
     const primaryRecKind =
-      sourceLang === "en" || pageState?.lockedRecKind === "en" ? "en" : "multi";
+      sourceLang === "en" || pageState?.lockedRecKind === "en" || softAutoEn ? "en" : "multi";
     let res = await recognizeLineBox(sourceCanvas, lineBox, {
       invert: isLightOnDark,
       recKind: primaryRecKind,
     });
     // In "auto" mode, refine ASCII Latin lines with the faster/cleaner EN model and lock the page
-    // to EN once 2+ clean Latin lines are seen with zero CJK/Hangul, avoiding redundant rec_multi calls.
+    // (plus a soft cross-page streak) to EN once 2+ clean Latin lines are seen with zero CJK/Hangul.
     if (primaryRecKind === "multi" && res.text) {
       const hasCjk = /[\u3000-\u9fff\uac00-\ud7af]/.test(res.text);
-      if (!hasCjk && /[A-Za-z]/.test(res.text)) {
+      if (hasCjk) {
+        sessionLatinStreak = 0;
+      } else if (/[A-Za-z]/.test(res.text)) {
         const enRes = await recognizeLineBox(sourceCanvas, lineBox, {
           invert: isLightOnDark,
           recKind: "en",
@@ -719,6 +790,7 @@ export async function recognizeClusterWithPaddle(
         if (enRes?.text && enRes.confidence >= confFloor) {
           res = enRes;
         }
+        sessionLatinStreak = Math.min(8, sessionLatinStreak + 1);
         if (pageState) {
           pageState.latinHits = (pageState.latinHits || 0) + 1;
           if (pageState.latinHits >= 2) {
@@ -728,26 +800,36 @@ export async function recognizeClusterWithPaddle(
       }
     } else if (primaryRecKind === "en") {
       // Hollow/outlined or heavily stylized English display fonts (e.g. "IT GO,") can be clipped
-      // or under-read by en_rec; retry those rare lines with rec_multi which handles display fonts well.
+      // or under-read by en_rec; also verifies softAutoEn in case user switched to a CJK chapter.
       const compactEn = (res.text || "").replace(/\s+/g, "");
       const aspect = lineBox.w / Math.max(1, lineBox.h);
       const suspiciouslyShort =
         (aspect >= 2.25 && compactEn.length <= 3) || (aspect >= 3.3 && compactEn.length <= 5);
-      if (!compactEn || res.confidence < 82 || suspiciouslyShort) {
+      const enLowConf = !compactEn || res.confidence < (softAutoEn ? 78 : 82) || suspiciouslyShort;
+      if (enLowConf) {
         const multiRes = await recognizeLineBox(sourceCanvas, lineBox, {
           invert: isLightOnDark,
           recKind: "multi",
         }).catch(() => null);
-        if (multiRes?.text && !/[\u3000-\u9fff\uac00-\ud7af]/.test(multiRes.text)) {
-          const enLetters = (compactEn.match(/[A-Za-z]/g) || []).length;
-          const multiLetters = (multiRes.text.match(/[A-Za-z]/g) || []).length;
-          const betterShort = suspiciouslyShort && multiLetters > enLetters && multiRes.confidence >= 78;
-          const betterConf =
-            !suspiciouslyShort && multiLetters >= enLetters && multiRes.confidence >= res.confidence + 6;
-          if (betterShort || betterConf) {
+        if (multiRes?.text) {
+          const multiHasCjk = /[\u3000-\u9fff\uac00-\ud7af]/.test(multiRes.text);
+          if (multiHasCjk && sourceLang !== "en") {
+            sessionLatinStreak = 0;
+            if (pageState) pageState.lockedRecKind = null;
             res = multiRes;
+          } else if (!multiHasCjk) {
+            const enLetters = (compactEn.match(/[A-Za-z]/g) || []).length;
+            const multiLetters = (multiRes.text.match(/[A-Za-z]/g) || []).length;
+            const betterShort = suspiciouslyShort && multiLetters > enLetters && multiRes.confidence >= 78;
+            const betterConf =
+              !suspiciouslyShort && multiLetters >= enLetters && multiRes.confidence >= res.confidence + 6;
+            if (betterShort || betterConf) {
+              res = multiRes;
+            }
           }
         }
+      } else if (softAutoEn && /[A-Za-z]/.test(compactEn)) {
+        sessionLatinStreak = Math.min(8, sessionLatinStreak + 1);
       }
     }
     if (!res.text) continue;

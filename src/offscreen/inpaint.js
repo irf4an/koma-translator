@@ -1,5 +1,6 @@
 // Polarity classification and border-safe transparent inpaint mask generation.
 import { inspectNormalBackground, needsAiInpaint, runLamaInpaintCrops } from "./lama-inpaint.js";
+import { shouldTileVertically } from "./vertical-tiling.js";
 
 
 // Classify a light-on-dark cluster as solid dark banner ("inverted") vs outlined title over artwork ("outlined").
@@ -9,15 +10,18 @@ export function classifyLightOnDark(data, lums, width, height, cluster) {
   let rSum = 0;
   let gSum = 0;
   let bSum = 0;
-  const x0 = Math.max(0, cluster.x - 8);
-  const x1 = Math.min(width - 1, cluster.x + cluster.w + 8);
-  const y0 = Math.max(0, cluster.y - 8);
-  const y1 = Math.min(height - 1, cluster.y + cluster.h + 8);
+  // Sample 16-20px outside the text bbox so wide blue/white outer glows around serif narration
+  // never tint fillRgb dark-blue on a pitch-black background.
+  const pad = Math.min(22, Math.max(14, Math.round((cluster.medH || 18) * 0.65)));
+  const x0 = Math.max(0, cluster.x - pad);
+  const x1 = Math.min(width - 1, cluster.x + cluster.w + pad);
+  const y0 = Math.max(0, cluster.y - pad);
+  const y1 = Math.min(height - 1, cluster.y + cluster.h + pad);
 
   const sample = (x, y) => {
     const p = y * width + x;
     totalCount += 1;
-    if (lums[p] < 90) {
+    if (lums[p] < 72) {
       darkCount += 1;
       const o = p * 4;
       rSum += data[o];
@@ -36,13 +40,18 @@ export function classifyLightOnDark(data, lums, width, height, cluster) {
 
   const darkRatio = totalCount ? darkCount / totalCount : 0;
   if (darkRatio >= 0.72) {
+    const surround = analyzeOuterSurround(data, lums, width, height, cluster);
+    const fillRgb =
+      surround.darkRatio >= 0.7 && surround.p90Lum <= 42
+        ? surround.darkRgb
+        : [
+            Math.round(rSum / Math.max(1, darkCount)),
+            Math.round(gSum / Math.max(1, darkCount)),
+            Math.round(bSum / Math.max(1, darkCount)),
+          ];
     return {
       style: "inverted",
-      fillRgb: [
-        Math.round(rSum / Math.max(1, darkCount)),
-        Math.round(gSum / Math.max(1, darkCount)),
-        Math.round(bSum / Math.max(1, darkCount)),
-      ],
+      fillRgb,
     };
   }
   return { style: "outlined", fillRgb: null };
@@ -65,6 +74,9 @@ export function analyzeOuterSurround(data, lums, width, height, cluster) {
 
   const outerLums = [];
   let darkCount = 0;
+  let softDarkCount = 0;
+  let whiteCount = 0;
+  let brightSpeckCount = 0;
   let darkR = 0;
   let darkG = 0;
   let darkB = 0;
@@ -86,19 +98,46 @@ export function analyzeOuterSurround(data, lums, width, height, cluster) {
           darkB += data[o + 2];
         }
       }
+      if (lum < 72) softDarkCount += 1;
+      if (lum >= 242) whiteCount += 1;
+      if (lum >= 95) brightSpeckCount += 1;
     }
   }
   if (!outerLums.length) {
-    return { darkRatio: 0, medianLum: 255, darkRgb: [0, 0, 0] };
+    return {
+      darkRatio: 0,
+      softDarkRatio: 0,
+      whiteRatio: 1,
+      medianLum: 255,
+      p10Lum: 255,
+      p90Lum: 255,
+      isUniformDark: false,
+      darkRgb: [0, 0, 0],
+    };
   }
   outerLums.sort((a, b) => a - b);
   const medianLum = outerLums[outerLums.length >> 1];
+  const p10Lum = outerLums[Math.floor(outerLums.length * 0.1)];
+  const p90Lum = outerLums[Math.min(outerLums.length - 1, Math.floor(outerLums.length * 0.9))];
   const darkRatio = darkCount / outerLums.length;
+  const softDarkRatio = softDarkCount / outerLums.length;
+  const whiteRatio = whiteCount / outerLums.length;
+  const brightSpeckRatio = brightSpeckCount / outerLums.length;
+  const isUniformDark = softDarkRatio >= 0.84 && p90Lum - p10Lum <= 24 && brightSpeckRatio <= 0.04;
   const darkRgb =
     darkCount > 0 && data
       ? [Math.round(darkR / darkCount), Math.round(darkG / darkCount), Math.round(darkB / darkCount)]
       : [0, 0, 0];
-  const result = { darkRatio, medianLum, darkRgb };
+  const result = {
+    darkRatio,
+    softDarkRatio,
+    whiteRatio,
+    medianLum,
+    p10Lum,
+    p90Lum,
+    isUniformDark,
+    darkRgb,
+  };
   if (cluster) {
     if (data) cluster._surroundRgb = result;
     else cluster._surroundLum = result;
@@ -377,19 +416,26 @@ function fillFastInpaintItems(
       }
     } else if (style === "halo" || style === "sfx") {
       // Adaptive halo inpainting:
-      // 1) Solid dark panel (black narration strip): expand haloPad generously to absorb thick white outlines
-      //    and fill directly with the pure dark background RGB (zero gray blobs or leftover English strokes).
-      // 2) Subtle/faint light background (clouds, sky, faint wall siding): keep haloPad tight (2-4px) so
-      //    only letter strokes + immediate fringe are erased, preserving 95% of subtle background line-art.
-      // 3) Mid-tone screentone: moderate haloPad + balanced 8-way inverse-distance interpolation.
+      // 1) Pure solid white surround (floating dark narration with soft drop shadow/glow on white):
+      //    absorb the soft shadow/glow and fill directly with pure #ffffff (zero blurry ghosting).
+      // 2) Uniform solid dark panel (black narration strip): expand haloPad generously to absorb thick
+      //    white outlines and fill directly with the pure dark background RGB.
+      // 3) Subtle/faint light background (clouds, sky, faint wall siding): keep haloPad tight (2-4px).
+      // 4) Textured/dark/colored artwork: generous glow-aware haloPad + 8-way inverse-distance interpolation.
       const surround = analyzeOuterSurround(data, lums, width, height, cluster);
-      const isSolidDarkPanel = surround.darkRatio >= 0.52;
-      const isLightSubtleBg = !isSolidDarkPanel && surround.medianLum >= 175 && surround.darkRatio < 0.18;
+      const isPureWhiteSurround = surround.whiteRatio >= 0.88 && surround.medianLum >= 246 && surround.darkRatio <= 0.02;
+      const isSolidDarkPanel = !isPureWhiteSurround && surround.darkRatio >= 0.52 && surround.isUniformDark;
+      const isDarkTexturedBg = !isPureWhiteSurround && !isSolidDarkPanel && surround.medianLum < 165;
+      const isLightSubtleBg = !isPureWhiteSurround && !isSolidDarkPanel && surround.medianLum >= 175 && surround.darkRatio < 0.18;
       const haloPad = isSolidDarkPanel
         ? Math.min(20, Math.max(10, Math.round(cluster.medH * 0.65)))
-        : isLightSubtleBg
-          ? Math.min(4, Math.max(2, Math.round(cluster.medH * 0.18)))
-          : Math.min(10, Math.max(5, Math.round(cluster.medH * 0.38)));
+        : isPureWhiteSurround
+          ? Math.min(14, Math.max(6, Math.round(cluster.medH * 0.45)))
+          : isLightSubtleBg
+            ? Math.min(4, Math.max(2, Math.round(cluster.medH * 0.18)))
+            : isDarkTexturedBg
+              ? Math.min(14, Math.max(7, Math.round(cluster.medH * 0.42)))
+              : Math.min(10, Math.max(5, Math.round(cluster.medH * 0.38)));
       const x0 = Math.max(0, cluster.x - haloPad - 3);
       const y0 = Math.max(0, cluster.y - haloPad - 3);
       const x1 = Math.min(width - 1, cluster.x + cluster.w + haloPad + 3);
@@ -403,22 +449,46 @@ function fillFastInpaintItems(
       let head = 0;
       let tail = 0;
 
-      for (const p of glyphSet) {
-        const px = p % width;
-        const py = (p - px) / width;
-        for (let dy = -1; dy <= 1; dy++) {
+      const seedHalo = (px, py) => {
+        for (let dy = -2; dy <= 2; dy++) {
           const ny = py + dy;
           if (ny < y0 || ny > y1) continue;
-          for (let dx = -1; dx <= 1; dx++) {
+          for (let dx = -2; dx <= 2; dx++) {
             const nx = px + dx;
             if (nx < x0 || nx > x1) continue;
             const li = (ny - y0) * lw + (nx - x0);
             if (dist[li] !== -1) continue;
-            dist[li] = dx === 0 && dy === 0 ? 0 : 1;
+            dist[li] = Math.max(Math.abs(dx), Math.abs(dy));
             eraseMask[li] = 1;
             qx[tail] = nx;
             qy[tail] = ny;
             tail += 1;
+          }
+        }
+      };
+
+      for (const p of glyphSet) {
+        const px = p % width;
+        const py = (p - px) / width;
+        seedHalo(px, py);
+      }
+      // Also seed dark ink pixels inside recognized lineBoxes (with modest horizontal reach inside
+      // cluster/aiBubbleBox to catch thin outer brackets "[" / "]" or leading ellipsis dots).
+      if (Array.isArray(item.lineBoxes)) {
+        const inkThresh = isPureWhiteSurround ? 195 : 138;
+        const punctPadX = Math.min(22, Math.max(8, Math.round((cluster.medH || 18) * 0.55)));
+        const boundX0 = cluster.aiBubbleBox ? Math.max(x0, cluster.aiBubbleBox.x) : x0;
+        const boundX1 = cluster.aiBubbleBox ? Math.min(x1, cluster.aiBubbleBox.x + cluster.aiBubbleBox.w) : x1;
+        for (const lb of item.lineBoxes) {
+          const lx0 = Math.max(boundX0, Math.floor(lb.x - punctPadX));
+          const ly0 = Math.max(y0, Math.floor(lb.y - 2));
+          const lx1 = Math.min(boundX1, Math.ceil(lb.x + lb.w + punctPadX));
+          const ly1 = Math.min(y1, Math.ceil(lb.y + lb.h + 2));
+          for (let gy = ly0; gy <= ly1; gy++) {
+            const row = gy * width;
+            for (let gx = lx0; gx <= lx1; gx++) {
+              if (lums[row + gx] < inkThresh) seedHalo(gx, gy);
+            }
           }
         }
       }
@@ -430,12 +500,16 @@ function fillFastInpaintItems(
         const cd = dist[(cy - y0) * lw + (cx - x0)];
         if (cd >= haloPad) continue;
         const minHaloLum = isSolidDarkPanel
-          ? 95
+          ? 85
           : isLightSubtleBg
             ? 232
-            : cd >= haloPad - 2
-              ? 195
-              : 218;
+            : isDarkTexturedBg
+              ? cd >= haloPad - 3
+                ? Math.max(142, surround.medianLum + 26)
+                : Math.max(160, surround.medianLum + 34)
+              : cd >= haloPad - 2
+                ? 190
+                : 214;
         const neighbors = [
           [cx - 1, cy],
           [cx + 1, cy],
@@ -446,7 +520,13 @@ function fillFastInpaintItems(
           if (nx < x0 || nx > x1 || ny < y0 || ny > y1) continue;
           const li = (ny - y0) * lw + (nx - x0);
           if (dist[li] !== -1) continue;
-          if (lums[ny * width + nx] < minHaloLum) continue;
+          const nLum = lums[ny * width + nx];
+          // Within 2px of dark letter strokes, bridge across anti-aliased gray transition pixels
+          // (lum >= 100) so the BFS reaches and absorbs the outer white glow halo cleanly.
+          const matchesHalo = isPureWhiteSurround
+            ? nLum < 245
+            : nLum >= minHaloLum || (!isLightSubtleBg && cd <= 2 && nLum >= 100);
+          if (!matchesHalo) continue;
           dist[li] = cd + 1;
           eraseMask[li] = 1;
           qx[tail] = nx;
@@ -464,14 +544,45 @@ function fillFastInpaintItems(
           const count =
             eraseMask[li - 1] + eraseMask[li + 1] + eraseMask[li - lw] + eraseMask[li + lw];
           const lum = lums[(y0 + ly) * width + (x0 + lx)];
-          if (isSolidDarkPanel) {
+          if (isPureWhiteSurround) {
+            if (count >= 2 || (count >= 1 && lum < 248)) closed[li] = 1;
+          } else if (isSolidDarkPanel) {
             if ((count >= 2 && lum >= 55) || (count >= 1 && lum >= 95)) closed[li] = 1;
           } else if (isLightSubtleBg) {
             if (count >= 3 && lum >= 160) closed[li] = 1;
-          } else if ((count >= 3 && lum >= 145) || (count >= 1 && lum >= 180)) {
+          } else if ((count >= 3 && lum >= 130) || (count >= 1 && lum >= (isDarkTexturedBg ? 155 : 180))) {
             closed[li] = 1;
           }
         }
+      }
+
+      if (isPureWhiteSurround) {
+        const bx0 = Math.max(0, cluster.x - 4);
+        const by0 = Math.max(0, cluster.y - 4);
+        const bx1 = Math.min(width - 1, cluster.x + cluster.w + 4);
+        const by1 = Math.min(height - 1, cluster.y + cluster.h + 4);
+        for (let gy = by0; gy <= by1; gy++) {
+          const row = gy * width;
+          for (let gx = bx0; gx <= bx1; gx++) {
+            const o = (row + gx) * 4;
+            out[o] = 255;
+            out[o + 1] = 255;
+            out[o + 2] = 255;
+            out[o + 3] = 255;
+          }
+        }
+        for (let ly = 0; ly < lh; ly++) {
+          const gy = y0 + ly;
+          for (let lx = 0; lx < lw; lx++) {
+            if (!closed[ly * lw + lx]) continue;
+            const o = (gy * width + (x0 + lx)) * 4;
+            out[o] = 255;
+            out[o + 1] = 255;
+            out[o + 2] = 255;
+            out[o + 3] = 255;
+          }
+        }
+        continue;
       }
 
       if (isSolidDarkPanel) {
@@ -606,71 +717,252 @@ function fillFastInpaintItems(
           out[o + 3] = 255;
         }
       }
-    } else if (style === "inverted") {
-      const [fr, fg, fb] = fillRgb || [0, 0, 0];
+    } else if (style === "inverted" || style === "outlined") {
+      // Glow-aware light-on-dark / outlined inpainting:
+      // 1) Seed from both glyph blobs AND bright strokes inside recognized lineBoxes so no edge letter
+      //    (e.g. "Y", ".", "U", "E.", "...THEN") is ever left behind.
+      // 2) Expand via BFS to absorb outer blue/white text glows (or dark outlines on lighter art).
+      // 3) On uniform solid dark panels, fill cleanly with dark RGB; on starry/snowy/textured artwork,
+      //    reconstruct smoothly via 8-ray inverse-distance background interpolation + 3x3 smoothing.
+      const surround = analyzeOuterSurround(data, lums, width, height, cluster);
+      const medH = cluster.medH || 18;
+      const isSolidDark = style === "inverted" && surround.isUniformDark;
+      const glowPad = Math.min(18, Math.max(8, Math.round(medH * 0.48)));
+      const ab = cluster.aiBubbleBox;
+      const baseX0 = ab ? Math.min(cluster.x, ab.x) : cluster.x;
+      const baseX1 = ab ? Math.max(cluster.x + cluster.w, ab.x + ab.w) : cluster.x + cluster.w;
+      const x0 = Math.max(0, baseX0 - glowPad - 2);
+      const y0 = Math.max(0, cluster.y - glowPad - 2);
+      const x1 = Math.min(width - 1, baseX1 + glowPad + 2);
+      const y1 = Math.min(height - 1, cluster.y + cluster.h + glowPad + 2);
+      const lw = x1 - x0 + 1;
+      const lh = y1 - y0 + 1;
+      const dist = new Int16Array(lw * lh).fill(-1);
+      const eraseMask = new Uint8Array(lw * lh);
+      const qx = new Int32Array(lw * lh);
+      const qy = new Int32Array(lw * lh);
+      let head = 0;
+      let tail = 0;
+
+      const seedLight = (px, py) => {
+        for (let dy = -2; dy <= 2; dy++) {
+          const ny = py + dy;
+          if (ny < y0 || ny > y1) continue;
+          for (let dx = -2; dx <= 2; dx++) {
+            const nx = px + dx;
+            if (nx < x0 || nx > x1) continue;
+            const li = (ny - y0) * lw + (nx - x0);
+            if (dist[li] !== -1) continue;
+            dist[li] = Math.max(Math.abs(dx), Math.abs(dy));
+            eraseMask[li] = 1;
+            qx[tail] = nx;
+            qy[tail] = ny;
+            tail += 1;
+          }
+        }
+      };
+
       for (const p of glyphSet) {
         const px = p % width;
         const py = (p - px) / width;
-        for (let dy = -2; dy <= 2; dy++) {
-          const ny = py + dy;
-          if (ny < 0 || ny >= height) continue;
-          for (let dx = -2; dx <= 2; dx++) {
-            const nx = px + dx;
-            if (nx < 0 || nx >= width) continue;
-            const np = ny * width + nx;
-            if (darkBgId && !darkBgId[np] && !glyphSet.has(np)) continue;
-            const o = np * 4;
+        seedLight(px, py);
+      }
+      const brightSeedLum = Math.max(135, Math.min(205, surround.medianLum + 48));
+      const punctPadX = Math.min(36, Math.max(14, Math.round(medH * 1.1)));
+      const boundX0 = cluster.aiBubbleBox ? Math.max(x0, cluster.aiBubbleBox.x) : x0;
+      const boundX1 = cluster.aiBubbleBox ? Math.min(x1, cluster.aiBubbleBox.x + cluster.aiBubbleBox.w) : x1;
+      if (Array.isArray(item.lineBoxes)) {
+        for (const lb of item.lineBoxes) {
+          const lx0 = Math.max(boundX0, Math.floor(lb.x - punctPadX));
+          const ly0 = Math.max(y0, Math.floor(lb.y - 2));
+          const lx1 = Math.min(boundX1, Math.ceil(lb.x + lb.w + punctPadX));
+          const ly1 = Math.min(y1, Math.ceil(lb.y + lb.h + 2));
+          for (let gy = ly0; gy <= ly1; gy++) {
+            const row = gy * width;
+            for (let gx = lx0; gx <= lx1; gx++) {
+              if (lums[row + gx] >= brightSeedLum) seedLight(gx, gy);
+            }
+          }
+        }
+      }
+
+      const bgBaseLum = surround.medianLum;
+      const isLightArt = bgBaseLum >= 120;
+      const glowMinLum = isSolidDark ? Math.max(18, bgBaseLum + 12) : Math.min(185, bgBaseLum + 26);
+
+      while (head < tail) {
+        const cx = qx[head];
+        const cy = qy[head];
+        head += 1;
+        const cd = dist[(cy - y0) * lw + (cx - x0)];
+        if (cd >= glowPad) continue;
+        const neighbors = [
+          [cx - 1, cy],
+          [cx + 1, cy],
+          [cx, cy - 1],
+          [cx, cy + 1],
+        ];
+        for (const [nx, ny] of neighbors) {
+          if (nx < x0 || nx > x1 || ny < y0 || ny > y1) continue;
+          const li = (ny - y0) * lw + (nx - x0);
+          if (dist[li] !== -1) continue;
+          const lum = lums[ny * width + nx];
+          const match = isLightArt
+            ? lum >= 195 || (cd <= 4 && lum < 95)
+            : lum >= glowMinLum;
+          if (!match) continue;
+          dist[li] = cd + 1;
+          eraseMask[li] = 1;
+          qx[tail] = nx;
+          qy[tail] = ny;
+          tail += 1;
+        }
+      }
+
+      // Dilate 2px to cleanly absorb anti-aliased/colored glow fringes.
+      const closed = eraseMask.slice();
+      for (let ly = 1; ly < lh - 1; ly++) {
+        for (let lx = 1; lx < lw - 1; lx++) {
+          const li = ly * lw + lx;
+          if (!eraseMask[li]) continue;
+          for (let dy = -1; dy <= 1; dy++) {
+            const row = (ly + dy) * lw;
+            for (let dx = -1; dx <= 1; dx++) {
+              closed[row + (lx + dx)] = 1;
+            }
+          }
+        }
+      }
+
+      if (isSolidDark) {
+        const [fr, fg, fb] = fillRgb || surround.darkRgb || [0, 0, 0];
+        if (surround.p90Lum <= 35 && Array.isArray(item.lineBoxes) && item.lineBoxes.length) {
+          for (const lb of item.lineBoxes) {
+            const lx0 = Math.max(boundX0, Math.floor(lb.x - punctPadX));
+            const ly0 = Math.max(0, Math.floor(lb.y - 5));
+            const lx1 = Math.min(boundX1, Math.ceil(lb.x + lb.w + punctPadX));
+            const ly1 = Math.min(height - 1, Math.ceil(lb.y + lb.h + 5));
+            for (let gy = ly0; gy <= ly1; gy++) {
+              const row = gy * width;
+              for (let gx = lx0; gx <= lx1; gx++) {
+                const o = (row + gx) * 4;
+                out[o] = fr;
+                out[o + 1] = fg;
+                out[o + 2] = fb;
+                out[o + 3] = 255;
+              }
+            }
+          }
+        }
+        for (let ly = 0; ly < lh; ly++) {
+          const gy = y0 + ly;
+          for (let lx = 0; lx < lw; lx++) {
+            if (!closed[ly * lw + lx]) continue;
+            const o = (gy * width + (x0 + lx)) * 4;
             out[o] = fr;
             out[o + 1] = fg;
             out[o + 2] = fb;
             out[o + 3] = 255;
           }
         }
+        continue;
       }
-    } else if (style === "outlined") {
-      // Erase outlined display letters + their dark strokes by interpolating vertically from nearby artwork.
-      const pad = Math.min(4, Math.max(2, Math.round(cluster.medH * 0.08)));
-      const eraseMask = new Uint8Array(width * height);
-      const x0 = Math.max(0, cluster.x - pad);
-      const x1 = Math.min(width - 1, cluster.x + cluster.w + pad);
-      const y0 = Math.max(0, cluster.y - pad);
-      const y1 = Math.min(height - 1, cluster.y + cluster.h + pad);
-      for (const p of glyphSet) {
-        const px = p % width;
-        const py = (p - px) / width;
-        for (let dy = -pad; dy <= pad; dy++) {
-          const ny = py + dy;
-          if (ny < y0 || ny > y1) continue;
-          for (let dx = -pad; dx <= pad; dx++) {
-            const nx = px + dx;
-            if (nx < x0 || nx > x1) continue;
-            eraseMask[ny * width + nx] = 1;
-          }
-        }
-      }
-      for (let x = x0; x <= x1; x++) {
-        let y = y0;
-        while (y <= y1) {
-          if (!eraseMask[y * width + x]) {
-            y += 1;
+
+      const isErased = (gx, gy) => {
+        if (gx < x0 || gx > x1 || gy < y0 || gy > y1) return false;
+        return closed[(gy - y0) * lw + (gx - x0)] === 1;
+      };
+      const maxRay = 40;
+      const dirs = [
+        [0, -1, 1],
+        [0, 1, 1],
+        [-1, 0, 1],
+        [1, 0, 1],
+        [-1, -1, 1.414],
+        [1, -1, 1.414],
+        [-1, 1, 1.414],
+        [1, 1, 1.414],
+      ];
+      const fillBuf = new Uint8ClampedArray(lw * lh * 3);
+      for (let ly = 0; ly < lh; ly++) {
+        const gy = y0 + ly;
+        for (let lx = 0; lx < lw; lx++) {
+          const li = ly * lw + lx;
+          const gx = x0 + lx;
+          if (!closed[li]) {
+            const so = (gy * width + gx) * 4;
+            fillBuf[li * 3] = data[so];
+            fillBuf[li * 3 + 1] = data[so + 1];
+            fillBuf[li * 3 + 2] = data[so + 2];
             continue;
           }
-          const runStart = y;
-          while (y <= y1 && eraseMask[y * width + x]) y += 1;
-          const runEnd = y - 1;
-          const topY = Math.max(0, runStart - 1);
-          const botY = Math.min(height - 1, runEnd + 1);
-          const topO = (topY * width + x) * 4;
-          const botO = (botY * width + x) * 4;
-          const span = Math.max(1, runEnd - runStart + 2);
-          for (let ry = runStart; ry <= runEnd; ry++) {
-            const t = (ry - runStart + 1) / span;
-            const o = (ry * width + x) * 4;
-            out[o] = Math.round(data[topO] * (1 - t) + data[botO] * t);
-            out[o + 1] = Math.round(data[topO + 1] * (1 - t) + data[botO + 1] * t);
-            out[o + 2] = Math.round(data[topO + 2] * (1 - t) + data[botO + 2] * t);
-            out[o + 3] = 255;
+          const samples = [];
+          for (const [dx, dy, stepLen] of dirs) {
+            for (let step = 1; step <= maxRay; step++) {
+              const sx = gx + dx * step;
+              const sy = gy + dy * step;
+              if (sx < 0 || sx >= width || sy < 0 || sy >= height) break;
+              if (!isErased(sx, sy)) {
+                const sp = sy * width + sx;
+                const so = sp * 4;
+                samples.push({
+                  r: data[so],
+                  g: data[so + 1],
+                  b: data[so + 2],
+                  lum: lums[sp],
+                  dist: step * stepLen,
+                });
+                break;
+              }
+            }
           }
+          if (!samples.length) continue;
+          const darkSamples = samples.filter((s) => s.lum <= bgBaseLum + 30).length;
+          const mostlyDark = !isLightArt && darkSamples >= samples.length * 0.5;
+          let wSum = 0;
+          let rSum = 0;
+          let gSum = 0;
+          let bSum = 0;
+          for (const s of samples) {
+            // Downweight stray bright snow/star dots when interpolating dark starry/snowy skies.
+            const w = (1 / Math.pow(s.dist, 1.45)) * (mostlyDark && s.lum > bgBaseLum + 45 ? 0.2 : 1);
+            wSum += w;
+            rSum += s.r * w;
+            gSum += s.g * w;
+            bSum += s.b * w;
+          }
+          fillBuf[li * 3] = Math.round(rSum / wSum);
+          fillBuf[li * 3 + 1] = Math.round(gSum / wSum);
+          fillBuf[li * 3 + 2] = Math.round(bSum / wSum);
+        }
+      }
+      for (let ly = 0; ly < lh; ly++) {
+        const gy = y0 + ly;
+        for (let lx = 0; lx < lw; lx++) {
+          const li = ly * lw + lx;
+          if (!closed[li]) continue;
+          let rSum = 0;
+          let gSum = 0;
+          let bSum = 0;
+          let cnt = 0;
+          for (let dy = -1; dy <= 1; dy++) {
+            const ny = ly + dy;
+            if (ny < 0 || ny >= lh) continue;
+            for (let dx = -1; dx <= 1; dx++) {
+              const nx = lx + dx;
+              if (nx < 0 || nx >= lw) continue;
+              const ni = (ny * lw + nx) * 3;
+              rSum += fillBuf[ni];
+              gSum += fillBuf[ni + 1];
+              bSum += fillBuf[ni + 2];
+              cnt += 1;
+            }
+          }
+          const o = (gy * width + (x0 + lx)) * 4;
+          out[o] = Math.round(rSum / cnt);
+          out[o + 1] = Math.round(gSum / cnt);
+          out[o + 2] = Math.round(bSum / cnt);
+          out[o + 3] = 255;
         }
       }
     }
@@ -706,7 +998,7 @@ export function buildFastInpaintPass(
   const pendingAiJob = aiItems.length
     ? { data, lums, width, height, whiteBgId, whiteBgArea, darkBgId, accepted, aiItems }
     : null;
-  return { inpaintDataUrl, pendingAiJob };
+  return { inpaintDataUrl, pendingAiJob, inpaintRgba: maskImg.data };
 }
 
 // Phase 2 (background WebGPU): run LaMa-Manga ONNX strictly on queued complex regions and
@@ -723,7 +1015,8 @@ export async function runPendingAiInpaintJob(job) {
 
   let aiHandled = null;
   try {
-    aiHandled = await runLamaInpaintCrops(data, lums, width, height, aiItems, out);
+    const maxCrops = shouldTileVertically(width, height) ? 2 : 1;
+    aiHandled = await runLamaInpaintCrops(data, lums, width, height, aiItems, out, { maxCrops });
   } catch (err) {
     console.warn("[manga-translator] Hybrid LaMa inpainting failed; keeping fast inpaint:", err);
     return null;

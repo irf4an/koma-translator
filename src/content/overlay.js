@@ -96,14 +96,15 @@ const CSS = `${UI_THEME_CSS}
   overflow: visible;
   color: #0d0d0d;
   text-shadow:
-    -1.5px -1.5px 0 #fff,
-     1.5px -1.5px 0 #fff,
-    -1.5px  1.5px 0 #fff,
-     1.5px  1.5px 0 #fff,
-     0px   -1.5px 0 #fff,
-     0px    1.5px 0 #fff,
-    -1.5px  0px   0 #fff,
-     1.5px  0px   0 #fff;
+    -2px -2px 0 #fff,
+     2px -2px 0 #fff,
+    -2px  2px 0 #fff,
+     2px  2px 0 #fff,
+     0px -2px 0 #fff,
+     0px  2px 0 #fff,
+    -2px  0px 0 #fff,
+     2px  0px 0 #fff,
+     0px  0px 4px #fff;
 }
 .mt-bubble[data-style="sfx"] {
   overflow: visible;
@@ -130,12 +131,17 @@ const CSS = `${UI_THEME_CSS}
   overflow: visible;
   color: #fff;
   font-weight: 800;
-  line-height: 1.05;
+  line-height: 1.06;
   text-shadow:
-    -1.5px -1.5px 0 #111,
-     1.5px -1.5px 0 #111,
-    -1.5px  1.5px 0 #111,
-     1.5px  1.5px 0 #111;
+    -2px -2px 0 #111,
+     2px -2px 0 #111,
+    -2px  2px 0 #111,
+     2px  2px 0 #111,
+     0px -2px 0 #111,
+     0px  2px 0 #111,
+    -2px  0px 0 #111,
+     2px  0px 0 #111,
+     0px  0px 5px rgba(0, 0, 0, 0.85);
 }
 .mt-bubble[data-mode="original"] {
   background: transparent !important;
@@ -545,6 +551,10 @@ export function createImageLayer(el, settings) {
     return false;
   };
 
+  let lastW = 0;
+  let lastH = 0;
+  let onResizeCb = null;
+
   const place = () => {
     if (!el.isConnected) {
       layer.hidden = true;
@@ -555,11 +565,23 @@ export function createImageLayer(el, settings) {
       layer.hidden = true;
       return;
     }
+    const prevW = lastW;
+    const prevH = lastH;
     layer.hidden = false;
     layer.style.left = `${rect.left + window.scrollX}px`;
     layer.style.top = `${rect.top + window.scrollY}px`;
     layer.style.width = `${rect.width}px`;
     layer.style.height = `${rect.height}px`;
+    lastW = rect.width;
+    lastH = rect.height;
+    if (
+      onResizeCb &&
+      prevW > 0 &&
+      prevH > 0 &&
+      (Math.abs(rect.width - prevW) >= 1 || Math.abs(rect.height - prevH) >= 1)
+    ) {
+      onResizeCb(rect.width, rect.height);
+    }
   };
 
   place();
@@ -575,21 +597,33 @@ export function createImageLayer(el, settings) {
   };
   window.addEventListener("scroll", schedule, { passive: true, capture: true });
   window.addEventListener("resize", schedule);
+  window.visualViewport?.addEventListener("resize", schedule);
+  window.visualViewport?.addEventListener("scroll", schedule);
 
   return {
     layer,
     place,
+    setOnResize(cb) {
+      onResizeCb = typeof cb === "function" ? cb : null;
+    },
     destroy() {
       cancelAnimationFrame(frame);
       resizeObserver.disconnect();
       window.removeEventListener("scroll", schedule, { capture: true });
       window.removeEventListener("resize", schedule);
+      window.visualViewport?.removeEventListener("resize", schedule);
+      window.visualViewport?.removeEventListener("scroll", schedule);
       layer.remove();
     },
   };
 }
 
-export function buildBubbles(container, entries, settings, { inpaint = false } = {}) {
+export function buildBubbles(
+  container,
+  entries,
+  settings,
+  { inpaint = false, sourceWidth = 0, sourceHeight = 0, layerWidth = 0, layerHeight = 0 } = {},
+) {
   const boxes = entries.map((entry, index) => ({
     entry,
     index,
@@ -599,6 +633,8 @@ export function buildBubbles(container, entries, settings, { inpaint = false } =
     height: entry.height,
   }));
   const resolved = inpaint ? boxes : resolveBubbleOverlaps(boxes);
+  const refW = layerWidth || container.clientWidth || 0;
+  const refH = layerHeight || container.clientHeight || 0;
   const frag = document.createDocumentFragment();
   for (const box of resolved) {
     const bubble = document.createElement("div");
@@ -623,16 +659,32 @@ export function buildBubbles(container, entries, settings, { inpaint = false } =
     span.className = "mt-bubble-text";
     span.textContent = box.entry.text;
     bubble.appendChild(span);
-    bubble.style.left = `${Math.round(box.left)}px`;
-    bubble.style.top = `${Math.round(box.top)}px`;
-    bubble.style.width = `${Math.round(box.width)}px`;
-    bubble.style.height = `${Math.round(box.height)}px`;
+    // Use percentage coordinates so bubbles stay locked pixel-for-pixel to speech bubbles
+    // across browser zoom, reader Fit-Width sliders, Original mode, and viewport resizes.
+    if (inpaint && sourceWidth > 0 && sourceHeight > 0 && Number.isFinite(box.entry.srcX)) {
+      bubble.style.left = `${(box.entry.srcX / sourceWidth) * 100}%`;
+      bubble.style.top = `${(box.entry.srcY / sourceHeight) * 100}%`;
+      bubble.style.width = `${(box.entry.srcWidth / sourceWidth) * 100}%`;
+      bubble.style.height = `${(box.entry.srcHeight / sourceHeight) * 100}%`;
+    } else if (refW > 0 && refH > 0) {
+      bubble.style.left = `${(box.left / refW) * 100}%`;
+      bubble.style.top = `${(box.top / refH) * 100}%`;
+      bubble.style.width = `${(box.width / refW) * 100}%`;
+      bubble.style.height = `${(box.height / refH) * 100}%`;
+    } else {
+      bubble.style.left = `${Math.round(box.left)}px`;
+      bubble.style.top = `${Math.round(box.top)}px`;
+      bubble.style.width = `${Math.round(box.width)}px`;
+      bubble.style.height = `${Math.round(box.height)}px`;
+    }
 
     bubble.__mtMeta = {
       ...box.entry,
       weight: effectiveWeight,
       width: Math.round(box.width),
       height: Math.round(box.height),
+      sourceWidth: sourceWidth || box.entry.sourceWidth || 0,
+      sourceHeight: sourceHeight || box.entry.sourceHeight || 0,
     };
 
     const isDisplay = box.entry.style === "outlined" || box.entry.style === "inverted" || Boolean(box.entry.isLarge);
@@ -684,6 +736,7 @@ export function fitBubbleFonts(container, { fontSizeOverride = "auto", fontFamil
     getComputedStyle(bubbleNodes[0]).fontFamily ||
     '"MT CC Wild Words", "Trebuchet MS", sans-serif';
 
+  const containerH = container.clientHeight || container.parentElement?.clientHeight || 0;
   const metas = bubbleNodes.map((bubble) => {
     const meta = bubble.__mtMeta || {
       text: bubble.textContent || "",
@@ -694,10 +747,15 @@ export function fitBubbleFonts(container, { fontSizeOverride = "auto", fontFamil
       italic: bubble.dataset.italic === "1",
       isLarge: bubble.dataset.isDisplay === "1",
     };
+    const liveGlyphH =
+      meta.srcGlyphHeight && meta.sourceHeight && containerH > 0
+        ? meta.srcGlyphHeight * (containerH / meta.sourceHeight)
+        : meta.glyphHeight;
     return {
       ...meta,
       width: bubble.clientWidth || meta.width,
       height: bubble.clientHeight || meta.height,
+      glyphHeight: liveGlyphH,
     };
   });
 
@@ -755,8 +813,19 @@ export function fitBubbleFonts(container, { fontSizeOverride = "auto", fontFamil
     // visibly scales every bubble instead of snapping back down.
     const overflowsBubble = () => {
       if (isSfx) return false;
-      const edgeSlackX = isManualFs ? Math.min(12, bubble.clientWidth * 0.16) : 1.5;
-      const edgeSlackY = isManualFs ? Math.min(10, bubble.clientHeight * 0.14) : 2;
+      const isFloatingStyle =
+        meta.style === "halo" || meta.style === "outlined" || meta.style === "inverted";
+      const curFs = Number.parseFloat(bubble.style.fontSize) || 16;
+      const edgeSlackX = isManualFs
+        ? Math.min(12, bubble.clientWidth * 0.16)
+        : isFloatingStyle
+          ? Math.min(28, Math.max(6, bubble.clientWidth * 0.08))
+          : 1.5;
+      const edgeSlackY = isManualFs
+        ? Math.min(10, bubble.clientHeight * 0.14)
+        : isFloatingStyle
+          ? Math.max(6, Math.round(curFs * 0.26))
+          : 2;
       if (span.offsetHeight > availH + edgeSlackY || span.scrollWidth > bubble.clientWidth + edgeSlackX) {
         return true;
       }
@@ -1017,14 +1086,14 @@ export async function renderTranslatedImageBlob(
         ctx.fillStyle = entry.color || "#0d0d0d";
         ctx.fillText(lineText, cx, ly);
       } else if (style === "outlined") {
-        ctx.lineWidth = Math.max(2.5, bestSize * 0.12);
+        ctx.lineWidth = Math.max(3, bestSize * 0.16);
         ctx.lineJoin = "round";
         ctx.strokeStyle = "#111111";
         ctx.strokeText(lineText, cx, ly);
         ctx.fillStyle = "#ffffff";
         ctx.fillText(lineText, cx, ly);
       } else if (style === "halo") {
-        ctx.lineWidth = Math.max(3, bestSize * 0.22);
+        ctx.lineWidth = Math.max(3.5, bestSize * 0.22);
         ctx.lineJoin = "round";
         ctx.strokeStyle = "#ffffff";
         ctx.strokeText(lineText, cx, ly);

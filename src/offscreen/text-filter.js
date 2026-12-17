@@ -98,12 +98,12 @@ const PURE_SFX_WORDS = new Set([
   "clatter", "rustle", "rattle", "rumble", "slurp", "gobble", "munch", "chomp", "badump", "ba-dump",
   "doki", "fwip", "fwish", "shing", "krrk", "krak", "klang", "kling", "bzz", "zzz", "zzt",
   "shh", "psst", "pfft", "hmph", "tsk", "splat", "splash", "squish", "squelch", "boing", "bonk",
-  "doink", "thwack", "sizzle", "creak", "clack", "clank", "clang", "vroom", "broom", "skid",
+  "doink", "thwack", "whack", "sizzle", "creak", "clack", "clank", "clang", "vroom", "broom", "skid",
   "screech", "squeak", "squeal", "plop", "splosh", "bloop", "glug", "whir", "grr",
   "beep", "beeps", "boop", "ding", "dong", "buzz", "click", "crack", "crash", "crunch",
   "bam", "bang", "boom", "pow", "wham", "slam", "smack", "slap", "snap", "gasp", "sigh",
   "swish", "drip", "bark", "woof", "meow", "chirp", "tweet", "honk", "hum", "hiss", "fizz",
-  "tick", "tock", "snore", "hic", "burp",
+  "tick", "tock", "snore", "hic", "burp", "shudder", "flick",
 ]);
 
 // Action/sound labels skipped when floating outside a compact speech bubble (panel bg / margin).
@@ -301,6 +301,14 @@ export function isPlausibleText(text, confidence, isMargin = false, style = "nor
     // Keep contractions together (e.g. "CAN'T", "DON'T", "IT'S", "I'M") so apostrophe suffixes
     // like "'T", "'S", "'M", "'D" are never misclassified as stray single-letter OCR noise.
     const wordToks = text.match(/[A-Za-z\u00c0-\u024f]+(?:['’][A-Za-z\u00c0-\u024f]+)*/g) || [];
+    // Reject single-token CamelCase gibberish hallucinated on empty bubble borders (e.g. "cYanmaYellowb").
+    if (wordToks.length === 1 && wordToks[0].length >= 8 && (wordToks[0].match(/[a-z][A-Z]/g) || []).length >= 2) {
+      return false;
+    }
+    // Reject clipped edge SFX fragments with leading dash and mixed case (e.g. "—OcK").
+    if ((isMargin || style === "halo") && /^[-—–][A-Za-z]{2,4}$/.test(compact) && /[A-Z]/.test(compact) && /[a-z]/.test(compact)) {
+      return false;
+    }
     // Reject artwork/face hallucinations with unbalanced brackets or dashes on short strings (e.g. "n fer —)").
     if (letters.length < 10) {
       const openParens = (compact.match(/[(\[{]/g) || []).length;
@@ -363,22 +371,31 @@ export function tightenClusterToWords(cluster, words, pad, scale) {
       b.y >= minY - margin &&
       b.y + b.h <= maxY + margin,
   );
+  const wordX = Math.max(0, Math.round(minX));
+  const wordY = Math.max(0, Math.round(minY));
+  const wordMaxX = Math.max(wordX + 4, Math.round(maxX));
+  const wordMaxY = Math.max(wordY + 4, Math.round(maxY));
   if (!keptBlobs.length) {
-    const cw = Math.max(8, Math.round(maxX - minX));
-    const ch = Math.max(8, Math.round(maxY - minY));
     return {
       ...cluster,
-      x: Math.max(0, Math.round(minX)),
-      y: Math.max(0, Math.round(minY)),
-      w: cw,
-      h: ch,
+      x: wordX,
+      y: wordY,
+      w: Math.max(8, wordMaxX - wordX),
+      h: Math.max(8, wordMaxY - wordY),
       blobs: [],
     };
   }
-  const fx = Math.max(Math.round(minX - 4), Math.min(...keptBlobs.map((b) => b.x)));
-  const fy = Math.max(Math.round(minY - 4), Math.min(...keptBlobs.map((b) => b.y)));
-  const fmaxX = Math.min(Math.round(maxX + 4), Math.max(...keptBlobs.map((b) => b.x + b.w)));
-  const fmaxY = Math.min(Math.round(maxY + 4), Math.max(...keptBlobs.map((b) => b.y + b.h)));
+  const blobMinX = Math.min(...keptBlobs.map((b) => b.x));
+  const blobMinY = Math.min(...keptBlobs.map((b) => b.y));
+  const blobMaxX = Math.max(...keptBlobs.map((b) => b.x + b.w));
+  const blobMaxY = Math.max(...keptBlobs.map((b) => b.y + b.h));
+  // Never collapse inside the recognized OCR word bounds when glowing/halo/edge letters were missed
+  // by connected-component blob extraction, while still staying strictly clamped within +/-4px of words
+  // so adjacent face/hand/SFX blobs can never stretch the box.
+  const fx = Math.max(0, Math.min(wordX, Math.max(Math.round(minX - 4), blobMinX)));
+  const fy = Math.max(0, Math.min(wordY, Math.max(Math.round(minY - 4), blobMinY)));
+  const fmaxX = Math.max(wordMaxX, Math.min(Math.round(maxX + 4), blobMaxX));
+  const fmaxY = Math.max(wordMaxY, Math.min(Math.round(maxY + 4), blobMaxY));
   return {
     ...cluster,
     x: fx,

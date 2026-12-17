@@ -1,6 +1,7 @@
 // On-device ONNX AI comic speech-bubble & text-region detector.
 // Uses RT-DETR (ogkalu/comic-text-and-bubble-detector, detector-v4-s_int8.onnx, Apache-2.0)
 // via onnxruntime-web WASM. Classes: 0=bubble, 1=text_bubble, 2=text_free.
+import { mapTileRawDetection, mergeTiledRawDetections, planVerticalTiles } from "./vertical-tiling.js";
 
 const BUBBLE_MODEL_ASSET = {
   localPath: "vendor/models/bubble_det.onnx",
@@ -229,15 +230,12 @@ export function groupAiDetections(rawDets, width, height, { bubblesOnly = false 
   return regions;
 }
 
-export async function detectComicBubbles(sourceCanvas, width, height, { bubblesOnly = false } = {}) {
-  const session = await ensureBubbleDetectorReady();
-  const ort = globalThis.ort;
-
+async function runBubbleDetectorSlice(session, ort, sourceCanvas, width, tileY, tileH) {
   if (!scratchCanvas) scratchCanvas = document.createElement("canvas");
   scratchCanvas.width = INPUT_SIZE;
   scratchCanvas.height = INPUT_SIZE;
   const ctx = scratchCanvas.getContext("2d", { willReadFrequently: true });
-  ctx.drawImage(sourceCanvas, 0, 0, width, height, 0, 0, INPUT_SIZE, INPUT_SIZE);
+  ctx.drawImage(sourceCanvas, 0, tileY, width, tileH, 0, 0, INPUT_SIZE, INPUT_SIZE);
   const px = ctx.getImageData(0, 0, INPUT_SIZE, INPUT_SIZE).data;
 
   const plane = INPUT_SIZE * INPUT_SIZE;
@@ -253,7 +251,7 @@ export async function detectComicBubbles(sourceCanvas, width, height, { bubblesO
 
   const feeds = {
     images: new ort.Tensor("float32", floatData, [1, 3, INPUT_SIZE, INPUT_SIZE]),
-    orig_target_sizes: new ort.Tensor("int64", BigInt64Array.from([BigInt(width), BigInt(height)]), [1, 2]),
+    orig_target_sizes: new ort.Tensor("int64", BigInt64Array.from([BigInt(width), BigInt(tileH)]), [1, 2]),
   };
 
   const out = await session.run(feeds);
@@ -275,6 +273,26 @@ export async function detectComicBubbles(sourceCanvas, width, height, { bubblesO
       y2: boxes[i * 4 + 3],
     });
   }
+  return rawDets;
+}
 
-  return groupAiDetections(rawDets, width, height, { bubblesOnly });
+export async function detectComicBubbles(sourceCanvas, width, height, { bubblesOnly = false } = {}) {
+  const session = await ensureBubbleDetectorReady();
+  const ort = globalThis.ort;
+  const tiles = planVerticalTiles(width, height);
+
+  if (tiles.length === 1) {
+    const rawDets = await runBubbleDetectorSlice(session, ort, sourceCanvas, width, 0, height);
+    return groupAiDetections(rawDets, width, height, { bubblesOnly });
+  }
+
+  const tiledRaw = [];
+  for (const tile of tiles) {
+    const sliceDets = await runBubbleDetectorSlice(session, ort, sourceCanvas, width, tile.y, tile.h);
+    for (const det of sliceDets) {
+      tiledRaw.push(mapTileRawDetection(det, tile));
+    }
+  }
+  const mergedRaw = mergeTiledRawDetections(tiledRaw);
+  return groupAiDetections(mergedRaw, width, height, { bubblesOnly });
 }

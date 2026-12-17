@@ -429,6 +429,10 @@ export function layoutBubble(
   const glyphH = Number(entry.glyphHeight) || 0;
   const origPx = glyphH > 0 ? glyphH / 0.72 : 0;
 
+  const style = entry.style || "normal";
+  const isFloating = style === "halo" || style === "outlined" || style === "inverted";
+  const isTightSingleLine = !isDisplay && !isSfx && origPx > 0 && origPx > availH * 0.78 && boxH <= origPx * 1.65;
+
   let idealPx;
   let maxPx;
   let minPx;
@@ -439,9 +443,14 @@ export function layoutBubble(
     maxPx = Math.min(120, Math.max(Math.round(idealPx * 1.15), Math.round(boxH * 0.85)));
     minPx = 12;
   } else if (isDisplay) {
-    const baseDisplay = Math.max(origPx || 18, Math.round(boxH * 0.62), 15);
+    // Anchor display/narration text to the original lettering cap-height (origPx) so multi-line
+    // floating narration matches the source scale instead of inflating to 62% of total block height.
+    const baseDisplay = origPx > 0 ? origPx * 1.02 : Math.max(Math.round(boxH * 0.62), 16);
     idealPx = manualPx ? clamp((baseDisplay * manualPx) / 14, 10, 120) : clamp(baseDisplay, 14, 120);
-    maxPx = Math.min(120, Math.max(Math.round(idealPx * 1.15), Math.round(boxH * 0.85)));
+    maxPx = Math.min(
+      120,
+      Math.max(Math.round(idealPx * 1.15), origPx > 0 ? Math.round(origPx * 1.16) : Math.round(boxH * 0.85)),
+    );
     minPx = 9;
   } else {
     // Blend original lettering scale (pageBasePx + per-bubble origPx) with bubble interior capacity
@@ -449,26 +458,38 @@ export function layoutBubble(
     const usableArea = contourUsableArea(contour, shape, Math.max(12, boxW - padX * 2), availH);
     const effectiveChars = Math.max(5, text.length);
     const areaFillPx = Math.sqrt((usableArea * 0.58) / (effectiveChars * (isCjk ? 1.05 : 0.72)));
-    const scaleBase = origPx > 0 ? pageBasePx * 0.45 + origPx * 0.55 : pageBasePx;
+    const scaleBase = origPx > 0 ? (isFloating ? origPx : pageBasePx * 0.45 + origPx * 0.55) : pageBasePx;
     const areaBoosted =
       areaFillPx > scaleBase
         ? scaleBase * 0.72 + Math.min(areaFillPx, scaleBase * 1.32) * 0.28
         : scaleBase;
     const emphasisBoost = entry.weight === "bold" || entry.emphasisUpper ? 1.05 : 1.0;
-    const autoUpper = origPx > 0 ? Math.min(pageBasePx * 1.24, origPx * 1.28) : pageBasePx * 1.24;
+    const autoUpper = origPx > 0
+      ? isFloating
+        ? origPx * 1.16
+        : Math.min(pageBasePx * 1.24, origPx * 1.28)
+      : pageBasePx * 1.24;
 
     idealPx = manualPx
       ? manualPx * emphasisBoost
-      : clamp(areaBoosted * emphasisBoost, Math.min(pageBasePx * 0.86, autoUpper), autoUpper);
+      : clamp(areaBoosted * emphasisBoost, Math.min(scaleBase * 0.88, autoUpper), autoUpper);
+    const heightCap = isFloating || isTightSingleLine
+      ? Math.max(Math.round(availH * 0.98), origPx > 0 ? Math.round(origPx * 1.12) : Math.round(availH * 0.92))
+      : Math.round(availH * 0.78);
     maxPx = manualPx
       ? Math.max(10, Math.round(idealPx))
-      : Math.min(Math.round(availH * 0.78), Math.max(12, Math.round(idealPx * 1.16)));
+      : Math.min(120, Math.min(heightCap, Math.max(12, Math.round(idealPx * 1.16))));
     if (maxFontCap > 0) maxPx = Math.min(maxPx, Math.round(maxFontCap));
     minPx = Math.max(8, Math.min(10, Math.round(pageBasePx * 0.56)));
   }
   maxPx = Math.max(minPx, maxPx);
 
-  const effectiveLineHeight = !isDisplay && !isSfx && boxW <= 95 ? Math.min(lineHeight, 1.12) : lineHeight;
+  const effectiveLineHeight =
+    isFloating && boxH <= (origPx || 24) * 1.85
+      ? Math.min(lineHeight, 1.08)
+      : !isDisplay && !isSfx && boxW <= 95
+        ? Math.min(lineHeight, 1.12)
+        : lineHeight;
   const opticalY = contourOpticalCenterY(contour);
   // Small safety margin for bold/italic overhang so live DOM never clips unexpectedly.
   const weightBoost = isSfx ? 1.03 : fontWeight >= 700 ? 1.02 : 1.0;
@@ -493,14 +514,22 @@ export function layoutBubble(
     : manualPx
       ? Math.max(12, Math.round(manualPx * 0.84))
       : Math.max(12, Math.round(pageBasePx * 0.76));
-  // For SFX, allow slack past boxW since SFX has no bubble wall.
-  // For manual font-size override, allow small breathing room so user slider visibly scales tight bubbles.
+  // For SFX and floating non-bubble titles/narrations, allow modest slack past the tight text box
+  // because CSS ascender/descender leading exceeds cap-height and there is no enclosing bubble wall.
   const widthBonus = isSfx
     ? Math.max(14, Math.round(boxW * 0.26))
     : manualPx
       ? Math.min(14, Math.round(boxW * 0.14))
-      : 0;
-  const heightSlack = manualPx ? Math.min(10, Math.round(boxH * 0.12)) : 2;
+      : isFloating
+        ? Math.min(28, Math.max(8, Math.round(boxW * 0.08)))
+        : 0;
+  const heightSlack = manualPx
+    ? Math.min(10, Math.round(boxH * 0.12))
+    : isFloating
+      ? Math.max(6, Math.round((origPx || 18) * 0.28))
+      : isTightSingleLine
+        ? Math.max(5, Math.round((origPx || 18) * 0.22))
+        : 2;
 
   const searchLayout = (startFs, endFs, { allowHyphenate = false, lhScale = 1 } = {}) => {
     let best = null;

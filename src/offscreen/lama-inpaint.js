@@ -12,15 +12,76 @@ const LAMA_MODEL_ASSET = {
 
 const CACHE_NAME = "mt-lama-inpaint-v1";
 const MODEL_SIZE = 512;
-const DEFAULT_MAX_CROPS_PER_PAGE = 2;
+const DEFAULT_MAX_CROPS_PER_PAGE = 1;
+const MAX_QUEUED_LAMA_TASKS = 2;
 
 let lamaInitPromise = null;
 let lamaSess = null;
 let lamaUnavailable = false;
 let lamaPrewarmScheduled = false;
-let lamaRunQueue = Promise.resolve();
 let inputBuf = null;
 let winMaskBuf = null;
+
+// OCR-first priority scheduler: active offscreen OCR always runs ahead of background LaMa
+// refinement, and pending LaMa tasks run LIFO (latest visible page first) with a 2-slot cap
+// so rapid scrolling never builds a 10-second FIFO backlog.
+let activeOcrCount = 0;
+let ocrIdleWaiters = [];
+let lamaBusy = false;
+const pendingLamaTasks = [];
+
+export function beginOcrActivity() {
+  activeOcrCount += 1;
+}
+
+export function endOcrActivity() {
+  activeOcrCount = Math.max(0, activeOcrCount - 1);
+  if (activeOcrCount === 0 && ocrIdleWaiters.length) {
+    const waiters = ocrIdleWaiters;
+    ocrIdleWaiters = [];
+    for (const wake of waiters) wake();
+  }
+}
+
+function waitForOcrIdle() {
+  if (activeOcrCount === 0) return Promise.resolve();
+  return new Promise((resolve) => ocrIdleWaiters.push(resolve));
+}
+
+function scheduleLamaTask(fn, { priority = "high" } = {}) {
+  return new Promise((resolve) => {
+    const task = { fn, resolve };
+    if (priority === "high") pendingLamaTasks.unshift(task);
+    else pendingLamaTasks.push(task);
+    // Drop stale off-screen jobs beyond the 2-slot cap so they keep their fast Phase 1 inpaint.
+    while (pendingLamaTasks.length > MAX_QUEUED_LAMA_TASKS) {
+      const dropped = pendingLamaTasks.pop();
+      dropped?.resolve(null);
+    }
+    drainLamaQueue();
+  });
+}
+
+async function drainLamaQueue() {
+  if (lamaBusy) return;
+  lamaBusy = true;
+  try {
+    while (pendingLamaTasks.length) {
+      await waitForOcrIdle();
+      const task = pendingLamaTasks.shift();
+      if (!task) continue;
+      let result = null;
+      try {
+        result = await task.fn();
+      } catch {
+        result = null;
+      }
+      task.resolve(result);
+    }
+  } finally {
+    lamaBusy = false;
+  }
+}
 
 function runtimeUrl(path) {
   return typeof chrome !== "undefined" && chrome?.runtime?.getURL ? chrome.runtime.getURL(path) : path;
@@ -53,7 +114,8 @@ async function hasWebGpuAdapter() {
   if (typeof navigator === "undefined" || !navigator.gpu) return false;
   try {
     const adapter = await navigator.gpu.requestAdapter();
-    return Boolean(adapter);
+    if (!adapter || adapter.isFallbackAdapter) return false;
+    return true;
   } catch {
     return false;
   }
@@ -82,7 +144,7 @@ export async function ensureLamaReady() {
     ort.env.wasm.proxy = false;
     const buf = await fetchModelBuffer(LAMA_MODEL_ASSET);
     lamaSess = await ort.InferenceSession.create(buf, {
-      executionProviders: ["webgpu", "wasm"],
+      executionProviders: ["webgpu"],
       graphOptimizationLevel: "all",
     });
     return lamaSess;
@@ -94,10 +156,11 @@ export async function ensureLamaReady() {
   return lamaInitPromise;
 }
 
-export function scheduleLamaPrewarm(delayMs = 350) {
+export function scheduleLamaPrewarm(delayMs = 800) {
   if (lamaPrewarmScheduled || lamaSess || lamaInitPromise || lamaUnavailable) return;
   lamaPrewarmScheduled = true;
-  setTimeout(() => {
+  setTimeout(async () => {
+    await waitForOcrIdle();
     ensureLamaReady().catch(() => {});
   }, delayMs);
 }
@@ -174,11 +237,15 @@ export function inspectNormalBackground(data, lums, width, height, cluster) {
 export function needsAiInpaint(data, lums, width, height, item) {
   if (!item?.cluster) return false;
   const { cluster, style } = item;
-  if (style === "inverted") return false;
+  if (style === "inverted") {
+    const surround = analyzeOuterSurround(data, lums, width, height, cluster);
+    return !surround.isUniformDark;
+  }
   if (style === "outlined") return true;
   if (style === "halo" || style === "sfx") {
     const surround = analyzeOuterSurround(data, lums, width, height, cluster);
-    if (surround.darkRatio >= 0.52) return false;
+    if (surround.whiteRatio >= 0.88 && surround.medianLum >= 246 && surround.darkRatio <= 0.02) return false;
+    if (surround.darkRatio >= 0.52 && surround.isUniformDark) return false;
     return true;
   }
   if (style === "normal") {
@@ -202,12 +269,15 @@ export function buildTightAiMask(data, lums, width, height, item) {
   }
 
   const surround = analyzeOuterSurround(data, lums, width, height, cluster);
+  const isLightText = style === "outlined" || style === "inverted" || cluster.mode === "light-on-dark";
   const isLightSubtleBg = surround.medianLum >= 175 && surround.darkRatio < 0.18;
-  const haloPad =
-    style === "outlined"
-      ? Math.min(6, Math.max(3, Math.round(medH * 0.18)))
-      : isLightSubtleBg
-        ? Math.min(5, Math.max(3, Math.round(medH * 0.22)))
+  const isDarkTexturedBg = !isLightText && surround.medianLum < 165;
+  const haloPad = isLightText
+    ? Math.min(16, Math.max(7, Math.round(medH * 0.44)))
+    : isLightSubtleBg
+      ? Math.min(5, Math.max(3, Math.round(medH * 0.22)))
+      : isDarkTexturedBg
+        ? Math.min(14, Math.max(7, Math.round(medH * 0.42)))
         : Math.min(10, Math.max(5, Math.round(medH * 0.36)));
   const dilate = Math.min(5, Math.max(3, Math.round(medH * 0.16)));
 
@@ -242,19 +312,23 @@ export function buildTightAiMask(data, lums, width, height, item) {
     seedPixel(px, py, 0);
   }
 
-  // Fallback if cluster has lineBoxes with glyphs missed by blob segmentation (e.g. hollow/thin strokes).
+  // Fallback if cluster has lineBoxes with glyphs missed by blob segmentation (e.g. hollow/thin/glowing strokes).
   if (Array.isArray(item.lineBoxes)) {
-    const wantDark = style !== "outlined";
+    const wantDark = !isLightText;
+    const brightSeedLum = Math.max(135, Math.min(205, surround.medianLum + 48));
+    const punctPadX = Math.min(22, Math.max(8, Math.round(medH * 0.55)));
+    const boundX0 = cluster.aiBubbleBox ? Math.max(x0, cluster.aiBubbleBox.x) : x0;
+    const boundX1 = cluster.aiBubbleBox ? Math.min(x1, cluster.aiBubbleBox.x + cluster.aiBubbleBox.w) : x1;
     for (const lb of item.lineBoxes) {
-      const lx0 = Math.max(x0, Math.floor(lb.x));
-      const ly0 = Math.max(y0, Math.floor(lb.y));
-      const lx1 = Math.min(x1, Math.ceil(lb.x + lb.w));
-      const ly1 = Math.min(y1, Math.ceil(lb.y + lb.h));
+      const lx0 = Math.max(boundX0, Math.floor(lb.x - punctPadX));
+      const ly0 = Math.max(y0, Math.floor(lb.y - 2));
+      const lx1 = Math.min(boundX1, Math.ceil(lb.x + lb.w + punctPadX));
+      const ly1 = Math.min(y1, Math.ceil(lb.y + lb.h + 2));
       for (let gy = ly0; gy <= ly1; gy++) {
         const row = gy * width;
         for (let gx = lx0; gx <= lx1; gx++) {
           const lum = lums[row + gx];
-          if ((wantDark && lum < 95) || (!wantDark && lum > 210)) {
+          if ((wantDark && lum < 135) || (!wantDark && lum >= brightSeedLum)) {
             seedPixel(gx, gy, 0);
           }
         }
@@ -262,14 +336,24 @@ export function buildTightAiMask(data, lums, width, height, item) {
     }
   }
 
-  // BFS outward into bright white text halos (dark-on-light) or dark letter outlines (outlined).
+  // BFS outward into bright white text halos (dark-on-light) or bright glow / dark outline (light-on-dark).
+  const lightGlowMinLum = Math.min(185, surround.medianLum + 26);
+  const isLightArt = surround.medianLum >= 120;
   while (head < tail) {
     const cx = qx[head];
     const cy = qy[head];
     head += 1;
     const cd = dist[(cy - y0) * lw + (cx - x0)];
     if (cd >= haloPad) continue;
-    const minHaloLum = isLightSubtleBg ? 230 : cd >= haloPad - 2 ? 195 : 215;
+    const minHaloLum = isLightSubtleBg
+      ? 230
+      : isDarkTexturedBg
+        ? cd >= haloPad - 3
+          ? Math.max(150, surround.medianLum + 32)
+          : Math.max(170, surround.medianLum + 42)
+        : cd >= haloPad - 2
+          ? 195
+          : 215;
     const neighbors = [
       [cx - 1, cy],
       [cx + 1, cy],
@@ -281,7 +365,11 @@ export function buildTightAiMask(data, lums, width, height, item) {
       const li = (ny - y0) * lw + (nx - x0);
       if (dist[li] !== -1) continue;
       const lum = lums[ny * width + nx];
-      const matchesOutline = style === "outlined" ? lum < 110 : lum >= minHaloLum;
+      const matchesOutline = isLightText
+        ? isLightArt
+          ? lum >= 195 || (cd <= 4 && lum < 110)
+          : lum >= lightGlowMinLum
+        : lum >= minHaloLum;
       if (!matchesOutline && cd >= 1) continue;
       dist[li] = cd + 1;
       mask[li] = 1;
@@ -422,10 +510,6 @@ export async function runLamaInpaintCrops(data, lums, width, height, aiItems, ou
   const handled = new Set();
   if (!aiItems?.length) return handled;
 
-  const sess = await ensureLamaReady();
-  if (!sess) return handled;
-
-  const ort = globalThis.ort;
   const maskEntries = aiItems
     .map((item) => buildTightAiMask(data, lums, width, height, item))
     .filter((entry) => entry.maskedPixels > 0);
@@ -433,43 +517,47 @@ export async function runLamaInpaintCrops(data, lums, width, height, aiItems, ou
 
   const crops = planLamaCrops(maskEntries, width, height, opts);
   const plane = MODEL_SIZE * MODEL_SIZE;
-  if (!inputBuf) inputBuf = new Float32Array(4 * plane);
-  const inName = sess.inputNames[0];
-  const outName = sess.outputNames[0];
   const inv255 = 1 / 255;
 
-  for (const crop of crops) {
-    const { wx0, wy0, winSize, entries } = crop;
-    const scale = winSize / MODEL_SIZE;
+  const cropOutputs = await scheduleLamaTask(async () => {
+    const sess = await ensureLamaReady();
+    if (!sess) return null;
+    const ort = globalThis.ort;
+    if (!inputBuf) inputBuf = new Float32Array(4 * plane);
+    const inName = sess.inputNames[0];
+    const outName = sess.outputNames[0];
+    const results = [];
 
-    // Reuse a static 512x512 mask buffer on native 1:1 crops to avoid 256 KB churn per crop.
-    const neededLen = winSize * winSize;
-    let winMask;
-    if (neededLen === plane) {
-      if (!winMaskBuf) winMaskBuf = new Uint8Array(plane);
-      winMaskBuf.fill(0);
-      winMask = winMaskBuf;
-    } else {
-      winMask = new Uint8Array(neededLen);
-    }
-    for (const entry of entries) {
-      for (let ly = 0; ly < entry.lh; ly++) {
-        const wy = entry.y0 + ly - wy0;
-        if (wy < 0 || wy >= winSize) continue;
-        const wRow = wy * winSize;
-        const eRow = ly * entry.lw;
-        for (let lx = 0; lx < entry.lw; lx++) {
-          if (!entry.mask[eRow + lx]) continue;
-          const wx = entry.x0 + lx - wx0;
-          if (wx < 0 || wx >= winSize) continue;
-          winMask[wRow + wx] = 1;
+    for (const crop of crops) {
+      await waitForOcrIdle();
+      const { wx0, wy0, winSize, entries } = crop;
+      const scale = winSize / MODEL_SIZE;
+
+      // Reuse a static 512x512 mask buffer on native 1:1 crops to avoid 256 KB churn per crop.
+      const neededLen = winSize * winSize;
+      let winMask;
+      if (neededLen === plane) {
+        if (!winMaskBuf) winMaskBuf = new Uint8Array(plane);
+        winMaskBuf.fill(0);
+        winMask = winMaskBuf;
+      } else {
+        winMask = new Uint8Array(neededLen);
+      }
+      for (const entry of entries) {
+        for (let ly = 0; ly < entry.lh; ly++) {
+          const wy = entry.y0 + ly - wy0;
+          if (wy < 0 || wy >= winSize) continue;
+          const wRow = wy * winSize;
+          const eRow = ly * entry.lw;
+          for (let lx = 0; lx < entry.lw; lx++) {
+            if (!entry.mask[eRow + lx]) continue;
+            const wx = entry.x0 + lx - wx0;
+            if (wx < 0 || wx >= winSize) continue;
+            winMask[wRow + wx] = 1;
+          }
         }
       }
-    }
 
-    // Serialize InferenceSession.run calls so concurrent pages never collide on WebGPU,
-    // and dispose input/output tensors promptly to keep GPU VRAM flat across long chapters.
-    const runCrop = async () => {
       for (let my = 0; my < MODEL_SIZE; my++) {
         const wy = scale === 1 ? my : Math.min(winSize - 1, Math.floor(my * scale));
         const gy = mirrorCoord(wy0 + wy, height);
@@ -498,28 +586,31 @@ export async function runLamaInpaintCrops(data, lums, width, height, aiItems, ou
 
       const inputTensor = new ort.Tensor("float32", inputBuf, [1, 4, MODEL_SIZE, MODEL_SIZE]);
       let res = null;
+      let outData = null;
       try {
         res = await sess.run({ [inName]: inputTensor });
         const outTensor = res[outName];
         const rawOut = outTensor?.data;
-        if (!rawOut || rawOut.length < 3 * plane) return null;
-        return new Float32Array(rawOut);
+        if (rawOut && rawOut.length >= 3 * plane) {
+          outData = new Float32Array(rawOut);
+        }
       } catch (err) {
         console.warn("[manga-translator] LaMa-Manga inference error on crop; falling back:", err);
-        return null;
       } finally {
         inputTensor.dispose?.();
         res?.[outName]?.dispose?.();
       }
-    };
+      results.push({ crop, outData });
+    }
+    return results;
+  });
 
-    const runPromise = lamaRunQueue.then(runCrop, runCrop);
-    lamaRunQueue = runPromise.then(
-      () => {},
-      () => {},
-    );
-    const outData = await runPromise;
+  if (!cropOutputs) return handled;
+
+  for (const { crop, outData } of cropOutputs) {
     if (!outData) continue;
+    const { wx0, wy0, winSize, entries } = crop;
+    const scale = winSize / MODEL_SIZE;
 
     // Composite ONLY masked pixels (with 1px soft feather on mask boundary) back onto outRgba.
     for (const entry of entries) {

@@ -123,4 +123,32 @@ function addGlyphs(data, lums, width, x0, y0, w, h, rgb = [15, 15, 15]) {
   assert.equal(crops[1].entries[0].item.id, 3);
 }
 
-console.log("inpaint tests passed (6 scenarios)");
+// 7. Textured starry dark inverted panels route to LaMa, while pure-white halo panels stay instant.
+{
+  const W = 400;
+  const H = 400;
+  const { data, lums } = makeCanvasBuffers(W, H, [12, 14, 30]);
+  // Sprinkle realistic 3x3 star dots in outer surround so dark sky is non-uniform/textured.
+  for (let y = 100; y < 200; y += 9) {
+    for (let x = 100; x < 240; x += 11) {
+      for (let dy = 0; dy < 3; dy++) {
+        for (let dx = 0; dx < 3; dx++) {
+          const p = (y + dy) * W + (x + dx);
+          const o = p * 4;
+          data[o] = 240;
+          data[o + 1] = 240;
+          data[o + 2] = 250;
+          lums[p] = 241;
+        }
+      }
+    }
+  }
+  const starCluster = addGlyphs(data, lums, W, 120, 120, 100, 60, [255, 255, 255]);
+  assert.equal(needsAiInpaint(data, lums, W, H, { cluster: starCluster, style: "inverted" }), true);
+
+  const whiteBuf = makeCanvasBuffers(W, H, [255, 255, 255]);
+  const whiteCluster = addGlyphs(whiteBuf.data, whiteBuf.lums, W, 120, 120, 100, 60, [20, 20, 20]);
+  assert.equal(needsAiInpaint(whiteBuf.data, whiteBuf.lums, W, H, { cluster: whiteCluster, style: "halo" }), false);
+}
+
+console.log("inpaint tests passed (7 scenarios)");

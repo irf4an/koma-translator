@@ -7,6 +7,7 @@ import {
   MIN_LENGTH_OF_IMAGE_MOBILE,
 } from "../shared/consts.js";
 import { hostOf, isAllowed, getSettings, setSettings } from "../shared/storage.js";
+import { glossaryFingerprint } from "../shared/glossary.js";
 import { setUiLang, t } from "../shared/i18n.js";
 import {
   collectAllTargets,
@@ -40,11 +41,12 @@ import {
 import { translateTexts, translateTextsWithByok, isRtl } from "./translate.js";
 
 const OWNER_ID = `mt-${Math.random().toString(36).slice(2, 10)}`;
-const CACHE_PREFIX = "mt-cache-v34:";
+const CACHE_PREFIX = "mt-cache-v36:";
 const ANY_CACHE_PREFIX = /^mt-cache-v\d+:/;
 const MAX_CACHE_ENTRIES = 30;
-const LOOKAHEAD_PAGES = 1;
-const BACKGROUND_PACE_MS = 500;
+const LOOKAHEAD_PAGES = 2;
+const BACKGROUND_PACE_MS = 120;
+const BACKGROUND_PACE_LLM_MS = 350;
 
 const state = {
   active: false,
@@ -442,8 +444,9 @@ async function handleTarget(target, { force = false, background = false } = {}) 
     const aiInpainting = state.settings[PREFERENCE_KEY.AI_INPAINTING] !== false;
     const inpaintTag = aiInpainting ? "lama" : "fast";
     const tone = state.settings[PREFERENCE_KEY.BYOK_TONE] || "casual";
+    const glossaryHash = useLlm ? glossaryFingerprint(state.settings[PREFERENCE_KEY.BYOK_GLOSSARY] || "") : "0";
     const engineTag = useLlm
-      ? `llm:${state.settings[PREFERENCE_KEY.BYOK_PROVIDER] || "groq"}:${state.settings[PREFERENCE_KEY.BYOK_MODEL] || ""}:${tone}:${bubblesOnly ? "b" : "a"}:${inpaintTag}`
+      ? `llm:${state.settings[PREFERENCE_KEY.BYOK_PROVIDER] || "groq"}:${state.settings[PREFERENCE_KEY.BYOK_MODEL] || ""}:${tone}:g${glossaryHash}:${bubblesOnly ? "b" : "a"}:${inpaintTag}`
       : bubblesOnly
         ? `local:bubbles:${inpaintTag}`
         : `local:${inpaintTag}`;
@@ -645,6 +648,11 @@ function drawOverlay(target, entries, { sourceWidth, sourceHeight, inpaintDataUr
   const items = entries.map((entry) => ({
     text: entry.translated || entry.text,
     source: entry.text,
+    srcX: entry.x,
+    srcY: entry.y,
+    srcWidth: entry.width,
+    srcHeight: entry.height,
+    srcGlyphHeight: entry.glyphHeight || 0,
     x: inpaintDataUrl ? entry.x * scaleX : Math.max(0, entry.x * scaleX - 2),
     y: inpaintDataUrl ? entry.y * scaleY : Math.max(0, entry.y * scaleY - 2),
     width: inpaintDataUrl ? Math.max(entry.width * scaleX, 20) : Math.max(entry.width * scaleX + 4, 24),
@@ -664,7 +672,13 @@ function drawOverlay(target, entries, { sourceWidth, sourceHeight, inpaintDataUr
     toLang: settings[PREFERENCE_KEY.TO_LANG],
   }));
 
-  buildBubbles(container, items, settings, { inpaint: Boolean(inpaintDataUrl) });
+  buildBubbles(container, items, settings, {
+    inpaint: Boolean(inpaintDataUrl),
+    sourceWidth,
+    sourceHeight,
+    layerWidth: layer.clientWidth,
+    layerHeight: layer.clientHeight,
+  });
   const actions = createImageActions(container, {
     onRetranslate: () => retranslateTarget(target),
     onDownload: () => downloadTarget(target),
@@ -674,10 +688,26 @@ function drawOverlay(target, entries, { sourceWidth, sourceHeight, inpaintDataUr
 
   layer.dataset.view = state.viewMode;
   layer.appendChild(container);
+  const refitOverlayFonts = () => {
+    if (!container.isConnected) return;
+    const curSettings = state.settings || settings;
+    const curFamily = resolveFontFamily(curSettings[PREFERENCE_KEY.FONT_FAMILY]);
+    fitBubbleFonts(container, {
+      fontSizeOverride: curSettings[PREFERENCE_KEY.FONT_SIZE],
+      fontFamily: curFamily,
+    });
+  };
+  let resizeFitFrame = 0;
+  layerHandle.setOnResize(() => {
+    if (resizeFitFrame) return;
+    resizeFitFrame = requestAnimationFrame(() => {
+      resizeFitFrame = 0;
+      refitOverlayFonts();
+    });
+  });
   const fontKey = settings[PREFERENCE_KEY.FONT_FAMILY];
   const resolvedFamily = resolveFontFamily(fontKey);
-  const fitOpts = { fontSizeOverride: settings[PREFERENCE_KEY.FONT_SIZE], fontFamily: resolvedFamily };
-  fitBubbleFonts(container, fitOpts);
+  refitOverlayFonts();
   const primary = resolvedFamily.split(",")[0]?.trim();
   const loaders = [ensureFontsLoaded(fontKey), document.fonts?.ready];
   if (primary && document.fonts?.load) {
@@ -687,7 +717,7 @@ function drawOverlay(target, entries, { sourceWidth, sourceHeight, inpaintDataUr
       document.fonts.load(`700 16px ${primary}`).catch(() => {}),
     );
   }
-  Promise.all(loaders).then(() => fitBubbleFonts(container, fitOpts)).catch(() => {});
+  Promise.all(loaders).then(refitOverlayFonts).catch(() => {});
   markTarget(target.el, OWNER_ID);
 
   const hideTooltip = attachTooltip(container);
@@ -851,7 +881,12 @@ async function pumpWindow() {
       }
 
       try {
-        if (!isAnchor) await paceDelay(BACKGROUND_PACE_MS, state.abort?.signal);
+        if (!isAnchor) {
+          const paceMs = state.settings?.[PREFERENCE_KEY.ENGINE_MODE] === "byok"
+            ? BACKGROUND_PACE_LLM_MS
+            : BACKGROUND_PACE_MS;
+          await paceDelay(paceMs, state.abort?.signal);
+        }
         await handleTarget(target, { background: !isAnchor });
       } catch (error) {
         if (error?.name === "AbortError") break;
@@ -970,6 +1005,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 });
 
 chrome.storage.onChanged.addListener(async (changes, area) => {
+  if (area === "local") {
+    if (changes[PREFERENCE_KEY.BYOK_GLOSSARY]) {
+      state.settings = await getSettings();
+    }
+    return;
+  }
   if (area !== "sync") return;
   if (changes[PREFERENCE_KEY.UI_THEME]) {
     const theme = changes[PREFERENCE_KEY.UI_THEME].newValue;

@@ -12,6 +12,7 @@ import {
   TRANSLATION_TONES,
 } from "../shared/consts.js";
 import { getSettings, setSettings, hostOf, isAllowed, toggleAllowed } from "../shared/storage.js";
+import { parseGlossary } from "../shared/glossary.js";
 import { setUiLang, t } from "../shared/i18n.js";
 import { normalizeUiTheme, UI_THEMES, UI_THEME_CSS } from "../shared/ui-theme.js";
 
@@ -423,6 +424,33 @@ async function render(root) {
         t("byokTestBtn"),
       );
 
+      const glossaryRaw = settings[PREFERENCE_KEY.BYOK_GLOSSARY] || "";
+      const glossaryCountEl = el(
+        "span",
+        { className: "byok-glossary-count" },
+        `${parseGlossary(glossaryRaw).length} ${t("byokGlossaryTerms")}`,
+      );
+      let glossarySaveTimer = 0;
+      const saveGlossaryValue = (val) => {
+        clearTimeout(glossarySaveTimer);
+        setSettings({ [PREFERENCE_KEY.BYOK_GLOSSARY]: val });
+      };
+      const glossaryInput = el("textarea", {
+        className: "textarea byok-glossary",
+        rows: 4,
+        spellcheck: false,
+        placeholder: t("byokGlossaryPlaceholder"),
+        value: glossaryRaw,
+        oninput: (event) => {
+          const val = event.target.value;
+          glossaryCountEl.textContent = `${parseGlossary(val).length} ${t("byokGlossaryTerms")}`;
+          clearTimeout(glossarySaveTimer);
+          glossarySaveTimer = setTimeout(() => setSettings({ [PREFERENCE_KEY.BYOK_GLOSSARY]: val }), 300);
+        },
+        onchange: (event) => saveGlossaryValue(event.target.value),
+        onblur: (event) => saveGlossaryValue(event.target.value),
+      });
+
       const missingRequiredKey = requiresKey && !settings[PREFERENCE_KEY.BYOK_API_KEY]?.trim();
       byokBody.push(
         el("div", { className: "byok-actions" }, [
@@ -441,6 +469,14 @@ async function render(root) {
             : null,
         ]),
         testStatusEl,
+        el("div", { className: "byok-glossary-wrap" }, [
+          el("div", { className: "byok-glossary-head" }, [
+            el("span", { className: "byok-glossary-label" }, t("byokGlossary")),
+            glossaryCountEl,
+          ]),
+          glossaryInput,
+          el("p", { className: "note" }, t("byokGlossaryHint")),
+        ]),
         el(
           "p",
           { className: `note${missingRequiredKey ? " note-warn" : ""}` },

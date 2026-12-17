@@ -2,6 +2,7 @@
 // Supports Groq (Free Tier), Gemini (Google AI), OpenRouter, Ollama (Local), OpenAI, and Custom
 // OpenAI-compatible endpoints. Zero image/vision upload; strict errors (no silent Google fallback).
 import { BYOK_PROVIDERS } from "../shared/consts.js";
+import { selectRelevantGlossary } from "../shared/glossary.js";
 
 const LANG_NAME = {
   auto: "auto-detected source language",
@@ -89,6 +90,7 @@ export function buildTextTranslatePrompt({
   targetLang = "id",
   tone = "casual",
   previousContext = [],
+  glossary = "",
 }) {
   const src = LANG_NAME[sourceLang] || sourceLang || "auto-detected language";
   const dst = LANG_NAME[targetLang] || targetLang || "Indonesian";
@@ -103,16 +105,30 @@ export function buildTextTranslatePrompt({
     : [];
   if (cleanPrev.length) payload.prev = cleanPrev;
 
+  const relevantGlossary = selectRelevantGlossary(glossary, texts, cleanPrev);
+  if (relevantGlossary.length) {
+    payload.glossary = Object.fromEntries(relevantGlossary.map((g) => [g.source, g.target]));
+  }
+
   const prevNote = cleanPrev.length
     ? 'Use "prev" ONLY as read-only context from the previous page (consistent character names, gender, and tone). Do NOT include "prev" in your output. '
     : "";
+  const glossaryNote = relevantGlossary.length
+    ? 'Strictly use the exact translations in "glossary" for matching names/terms (even if slightly misspelled by OCR). Do NOT include "glossary" in your output. '
+    : "";
+  const ocrFixNote =
+    "Silently fix clear comic OCR errors using surrounding context: visual lookalikes (l/I/1, O/0, rn/m, vv/w, cl/d, 5/S, 4/A), " +
+    "line-break hyphens (HANA- MICHI -> Hanamichi), glued words (Afterthe -> After the), and stray edge digits/symbols from spiky bubbles. " +
+    "Never invent new dialogue or merge separate bubble indices. ";
 
   return (
-    `You are an expert manga translator translating speech bubbles from ${src} to ${dst}. ` +
+    `You are an expert comic/manga/manhwa translator translating speech bubbles from ${src} to ${dst}. ` +
     `${toneInstruction(targetLang, tone)} ` +
+    `${ocrFixNote}` +
     `${prevNote}` +
+    `${glossaryNote}` +
     `Translate EVERY item in "items" keeping the exact same index "i" and total count (${texts.length}). ` +
-    `Keep character names natural, fix obvious minor OCR typos from context if clear, and keep each line brief enough for a manga bubble. ` +
+    `Keep character names natural and keep each line brief enough for a comic speech bubble. ` +
     `Return ONLY valid JSON with no markdown or explanation: {"items":[{"i":0,"t":"translation"},...]}.\n\n` +
     `INPUT:\n${JSON.stringify(payload)}`
   );
@@ -439,6 +455,7 @@ export async function runByokTextTranslate({
   targetLang = "id",
   tone = "casual",
   previousContext = [],
+  glossary = "",
 }) {
   if (!Array.isArray(texts) || !texts.length) return { translations: [] };
   const cfg = resolveProviderConfig(provider, model, baseUrl);
@@ -453,6 +470,7 @@ export async function runByokTextTranslate({
     targetLang,
     tone,
     previousContext,
+    glossary,
   });
 
   let rawText = "";

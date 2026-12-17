@@ -310,4 +310,40 @@ test("large tall shouting bubble with one long word scales up via hyphenation wh
   assert.ok(layouts[1].fontSize >= 14, `expected HACHI. >= 14px, got ${layouts[1].fontSize}px`);
 });
 
+test("single-line floating halo title and multi-line inverted narration match original lettering scale", () => {
+  const titleLayout = layoutBubble(
+    {
+      translated: "SANG PENJUDI",
+      width: 311,
+      height: 46,
+      glyphHeight: 31,
+      style: "halo",
+      shape: "rect",
+    },
+    { ctx, pageBasePx: 30, padX: 2, padY: 2 },
+  );
+  assert.ok(
+    titleLayout.fontSize >= 38 && titleLayout.fontSize <= 48,
+    `expected 1-line floating title near origPx (~43px), got ${titleLayout.fontSize}px`,
+  );
+
+  const narrationLayout = layoutBubble(
+    {
+      translated: "TIDAK MASALAH JIKA KAU TIDAK BERADA TINGGI DI LANGIT MALAM...",
+      width: 465,
+      height: 202,
+      glyphHeight: 31,
+      style: "inverted",
+      isLarge: true,
+      shape: "rect",
+    },
+    { ctx, pageBasePx: 30, padX: 2, padY: 2 },
+  );
+  assert.ok(
+    narrationLayout.fontSize >= 32 && narrationLayout.fontSize <= 46,
+    `expected multi-line inverted narration near origPx (~36-44px), got ${narrationLayout.fontSize}px`,
+  );
+  assert.ok(narrationLayout.lines.length >= 2, "multi-line narration should wrap cleanly");
+});
+
 console.log(`\nALL ${passed}/${passed} typography regression tests PASSED`);

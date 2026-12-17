@@ -402,4 +402,32 @@ for (const cfg of [
   assert.equal(isPlausibleText("OY :- NI", 90, false, "normal", 0), false);
 }
 
+// Scenario 10: tightenClusterToWords must never shrink smaller than recognized OCR word bounds
+// when glowing/edge letters were missed by blob extraction, and SFX/gibberish filters reject
+// empty-bubble hallucinations ("cYanmaYellowb"), clipped edge SFX ("—OcK"), and "WHACK".
+{
+  const cluster = {
+    mode: "light-on-dark",
+    x: 150,
+    y: 510,
+    w: 500,
+    h: 230,
+    medH: 30,
+    // Simulate blobs only captured in top-middle sub-region while words span all 4 lines.
+    blobs: [{ x: 260, y: 530, w: 120, h: 30, pixels: Int32Array.from([0]) }],
+  };
+  const words = [
+    { x: 134, y: 18, width: 229, height: 30, text: "IT DOESN'T" },
+    { x: 17, y: 71, width: 463, height: 30, text: "MATTER IF YOU AREN'T" },
+    { x: 127, y: 178, width: 242, height: 29, text: "NIGHT SKY..." },
+  ];
+  const tight = tightenClusterToWords(cluster, words, 0, 1);
+  assert.ok(tight.x <= 167, `expected full left coverage <= 167, got ${tight.x}`);
+  assert.ok(tight.x + tight.w >= 630, `expected full right coverage >= 630, got ${tight.x + tight.w}`);
+  assert.ok(tight.y + tight.h >= 717, `expected full bottom coverage >= 717, got ${tight.y + tight.h}`);
+  assert.equal(isPlausibleText("cYanmaYellowb", 90, false, "normal", 0), false);
+  assert.equal(isPlausibleText("—OcK", 73, false, "halo", 0), false);
+  assert.equal(isLikelySfx("WHACK", false), true);
+}
+
 console.log("PASS contour spiky-bubble unit tests");

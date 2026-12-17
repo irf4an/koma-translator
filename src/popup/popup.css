@@ -257,6 +257,24 @@ button:disabled { cursor: wait; opacity: 0.55; }
 .secondary { display: flex; align-items: center; justify-content: center; gap: 7px; }
 .byok-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .byok-link { font-size: 12px; color: var(--mt-ui-accent); font-weight: 750; text-underline-offset: 2px; }
+.byok-glossary-wrap { display: flex; flex-direction: column; gap: 4px; padding-top: 4px; border-top: 1px dashed var(--mt-ui-border, #00000033); }
+.byok-glossary-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.byok-glossary-label { font-size: 12px; font-weight: 750; color: var(--mt-ui-ink); }
+.byok-glossary-count { font-size: 11px; font-weight: 700; color: var(--mt-ui-accent); }
+.textarea.byok-glossary {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 76px;
+  max-height: 180px;
+  resize: vertical;
+  padding: 6px 8px;
+  border: 1px solid var(--mt-ui-ink);
+  border-radius: 0;
+  background: var(--mt-ui-surface);
+  color: var(--mt-ui-ink);
+  font: 11.5px/1.4 ui-monospace, SFMono-Regular, Consolas, "Segoe UI", monospace;
+}
+.textarea.byok-glossary:focus-visible { outline: 2px solid var(--mt-ui-accent); outline-offset: 1px; }
 .byok-test-msg.is-ok { color: #21653b; }
 .byok-test-msg.is-fail, .note.note-warn { color: var(--mt-ui-accent); }
 .note { margin: auto 0 0; padding-top: 2px; font-size: 11px; line-height: 1.35; color: var(--mt-ui-muted); }

@@ -1,5 +1,6 @@
 // Bubble cavity expansion and lobe-aware contour profiling.
 import { overlapRatio } from "./text-filter.js";
+import { effectivePageArea } from "./vertical-tiling.js";
 
 export function expandInsideBg(bgId, width, height, cluster) {
   const bid = cluster.bgId;
@@ -695,7 +696,7 @@ export function refineBubbleContours(lums, bgId, bgArea, width, height, accepted
       return sum + Math.max(1, c.w * c.h);
     }, 0);
     const area = bgArea?.[bid] || 0;
-    if (area <= 0 || area > width * height * 0.16 || area > totalClusterArea * 12) {
+    if (area <= 0 || area > effectivePageArea(width, height) * 0.16 || area > totalClusterArea * 12) {
       leakedIndices.push(...indices);
       continue;
     }

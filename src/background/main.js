@@ -261,6 +261,7 @@ async function handleByokTranslate(message) {
     targetLang: payload.targetLang,
     tone: settings.byokTone || "casual",
     previousContext: payload.previousContext || [],
+    glossary: settings.byokGlossary || "",
   });
   return { ok: true, result };
 }

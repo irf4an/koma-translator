@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Manga Translator",
-  "description": "Local-first manga translator: PaddleOCR ONNX plus contextual translation, drawn over the original artwork.",
-  "version": "1.0.0",
+  "name": "Koma Translator",
+  "description": "Translate manga, manhwa, and manhua directly on the web in one click. Free, local-first, and drawn cleanly over original artwork.",
+  "version": "2.0.0",
   "minimum_chrome_version": "116",
   "permissions": [
     "storage",

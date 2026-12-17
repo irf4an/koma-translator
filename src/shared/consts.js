@@ -92,6 +92,7 @@ export const PREFERENCE_KEY = {
   BYOK_MODEL: "byokModel",
   BYOK_BASE_URL: "byokBaseUrl",
   BYOK_TONE: "byokTone",
+  BYOK_GLOSSARY: "byokGlossary",
 };
 
 export const ENGINE_MODES = [
@@ -139,6 +140,7 @@ export const DEFAULT_VALUE = {
   [PREFERENCE_KEY.BYOK_MODEL]: "openai/gpt-oss-20b",
   [PREFERENCE_KEY.BYOK_BASE_URL]: "",
   [PREFERENCE_KEY.BYOK_TONE]: "casual",
+  [PREFERENCE_KEY.BYOK_GLOSSARY]: "",
 };
 
 export const FONT_FAMILIES = [
@@ -161,6 +163,38 @@ export const MIN_LENGTH_OF_IMAGE_MOBILE = 120;
 export const MIN_OCR_CONFIDENCE = 35;
 export const MAX_IMAGE_WIDTH = 1920;
 export const MAX_IMAGE_HEIGHT = 3840;
+export const MAX_STRIP_WIDTH = 1280;
+export const MAX_STRIP_HEIGHT = 12800;
+export const MAX_STRIP_PIXELS = 10_240_000;
+
+// Compute OCR/canvas dimensions while keeping tall Manhwa/Webtoon strips readable instead of
+// crushing an 800x10000 strip down to 307x3840 under the standard manga height cap.
+export function computeScaledDimensions(
+  width,
+  height,
+  { maxWidth = MAX_IMAGE_WIDTH, maxHeight = MAX_IMAGE_HEIGHT } = {},
+) {
+  const w = Number(width) || 0;
+  const h = Number(height) || 0;
+  if (w <= 0 || h <= 0) return { width: 0, height: 0, scale: 1, isLongStrip: false };
+
+  const isLongStrip = h > w * 2 && h > 1200 && maxHeight === MAX_IMAGE_HEIGHT;
+  let scale;
+  if (isLongStrip) {
+    const effMaxW = Math.min(maxWidth, MAX_STRIP_WIDTH);
+    const effMaxH = Math.max(maxHeight, MAX_STRIP_HEIGHT);
+    const areaScale = Math.sqrt(MAX_STRIP_PIXELS / (w * h));
+    scale = Math.min(effMaxW / w, effMaxH / h, areaScale, 1);
+  } else {
+    scale = Math.min(maxWidth / w, maxHeight / h, 1);
+  }
+  return {
+    width: Math.max(1, Math.round(w * scale)),
+    height: Math.max(1, Math.round(h * scale)),
+    scale,
+    isLongStrip,
+  };
+}
 export const TRANSLATION_TIMEOUT_MS = 60000;
 export const MAX_BATCH_CHARS = 900;
 export const MAX_CONTEXT_CHARS = 3200;
