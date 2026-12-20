@@ -1524,7 +1524,8 @@ export async function ocrImage({
     darkPass = labelBackgroundRegions(data, lums, width, height, "dark-on-light");
     const assignedLines = assignPaddleLinesToAiRegions(paddleLines, aiRegions);
     let localDetCount = 0;
-    const maxLocalDet = shouldTileVertically(width, height) ? 8 : 4;
+    const isWideSpread = width > height * 1.25;
+    const maxLocalDet = shouldTileVertically(width, height) || isWideSpread ? 8 : 4;
     let localDetCanvas = null;
     for (let i = 0; i < aiRegions.length; i++) {
       const region = aiRegions[i];
@@ -1538,8 +1539,8 @@ export async function ocrImage({
         localDetCount < maxLocalDet &&
         region.hasTextDet &&
         (region.score || 0) >= 0.55 &&
-        region.textBox.w >= 32 &&
-        region.textBox.h >= 40
+        region.textBox.w >= 28 &&
+        region.textBox.h >= 28
       ) {
         const tb = region.textBox;
         let needsLocalDet = regionLines.length === 0;
@@ -1553,7 +1554,10 @@ export async function ocrImage({
           const topGap = Math.max(0, minLy - tb.y);
           const botGap = Math.max(0, tb.y + tb.h - maxLy);
           const gapThresh = Math.max(26, Math.round(tb.h * 0.25));
-          if (topGap >= gapThresh || botGap >= gapThresh) needsLocalDet = true;
+          const hasFusedLine = regionLines.some(
+            (l) => l.w >= 32 && l.h >= 28 && l.h >= l.w * 0.45 && l.h <= l.w * 1.45,
+          );
+          if (topGap >= gapThresh || botGap >= gapThresh || hasFusedLine) needsLocalDet = true;
         }
         if (needsLocalDet) {
           localDetCount += 1;
@@ -1563,7 +1567,7 @@ export async function ocrImage({
             const sy = Math.max(0, tb.y - padC);
             const sw = Math.min(width - sx, tb.w + padC * 2);
             const sh = Math.min(height - sy, tb.h + padC * 2);
-            const up = Math.min(2, Math.max(1, Math.floor(420 / Math.max(1, sw, sh))));
+            const up = Math.min(3, Math.max(1, Math.floor(420 / Math.max(1, sw, sh))));
             if (!localDetCanvas) localDetCanvas = document.createElement("canvas");
             localDetCanvas.width = sw * up;
             localDetCanvas.height = sh * up;
@@ -1571,7 +1575,7 @@ export async function ocrImage({
             lctx.drawImage(canvas, sx, sy, sw, sh, 0, 0, localDetCanvas.width, localDetCanvas.height);
             const localLines = await detectPageLines(localDetCanvas, localDetCanvas.width, localDetCanvas.height);
             if (localLines?.length) {
-              const mergedLines = [...regionLines];
+              const mappedLocal = [];
               for (const ll of localLines) {
                 const rawX = sx + Math.floor(ll.x / up);
                 const rawY = sy + Math.floor(ll.y / up);
@@ -1579,16 +1583,51 @@ export async function ocrImage({
                 const rawH = Math.max(4, Math.ceil(ll.h / up));
                 const mappedX = Math.max(Math.max(0, tb.x - 2), rawX - 3);
                 const mappedX2 = Math.min(Math.min(width, tb.x + tb.w + 2), rawX + rawW + 3);
+                const localPadY = up >= 2 ? 2 : 0;
+                const mappedY = Math.max(0, rawY - localPadY);
+                const mappedY2 = Math.min(height, rawY + rawH + localPadY);
                 const mapped = {
                   x: mappedX,
-                  y: Math.max(0, rawY),
+                  y: mappedY,
                   w: Math.max(4, mappedX2 - mappedX),
-                  h: Math.min(height - Math.max(0, rawY), rawH),
+                  h: Math.max(4, mappedY2 - mappedY),
                   score: ll.score,
                 };
                 const mcx = mapped.x + mapped.w * 0.5;
                 const mcy = mapped.y + mapped.h * 0.5;
                 if (mcx < tb.x - 4 || mcx > tb.x + tb.w + 4 || mcy < tb.y - 4 || mcy > tb.y + tb.h + 4) continue;
+                mappedLocal.push(mapped);
+              }
+
+              const mergedLines = [];
+              const consumedLocal = new Set();
+              for (const ex of regionLines) {
+                const insideLocal = mappedLocal.filter((m) => {
+                  const ix = Math.max(0, Math.min(ex.x + ex.w, m.x + m.w) - Math.max(ex.x, m.x));
+                  const iy = Math.max(0, Math.min(ex.y + ex.h, m.y + m.h) - Math.max(ex.y, m.y));
+                  return (ix * iy) / Math.max(1, m.w * m.h) >= 0.5;
+                });
+                let replaced = false;
+                if (insideLocal.length >= 2) {
+                  const hs = insideLocal.map((m) => m.h).sort((a, b) => a - b);
+                  const ws = insideLocal.map((m) => m.w).sort((a, b) => a - b);
+                  const medLocalH = hs[hs.length >> 1];
+                  const medLocalW = ws[ws.length >> 1];
+                  if (medLocalH <= ex.h * 0.65 || medLocalW <= ex.w * 0.65) {
+                    replaced = true;
+                    for (const m of insideLocal) {
+                      if (!consumedLocal.has(m)) {
+                        consumedLocal.add(m);
+                        mergedLines.push(m);
+                      }
+                    }
+                  }
+                }
+                if (!replaced) mergedLines.push(ex);
+              }
+
+              for (const mapped of mappedLocal) {
+                if (consumedLocal.has(mapped)) continue;
                 const dup = mergedLines.some((ex) => {
                   const iy = Math.max(0, Math.min(ex.y + ex.h, mapped.y + mapped.h) - Math.max(ex.y, mapped.y));
                   const ix = Math.max(0, Math.min(ex.x + ex.w, mapped.x + mapped.w) - Math.max(ex.x, mapped.x));
@@ -1718,11 +1757,43 @@ export async function ocrImage({
     const activePaddleLines = cluster.fromAiBubble ? cluster.aiPaddleLines : paddleLines;
     if (activePaddleLines?.length) {
       try {
-        const pRes = await recognizeClusterWithPaddle(canvas, activePaddleLines, cluster, {
+        let pRes = await recognizeClusterWithPaddle(canvas, activePaddleLines, cluster, {
           sourceLang,
           claimedLines,
           pageState,
         });
+        // Rescue white/glowing free-text captions on colored artwork (e.g. Japanese vertical titles)
+        // when dark-on-light polarity returned empty, non-CJK on a CJK source, or low confidence.
+        const isCjkSource = sourceLang === "ja" || sourceLang === "ko" || sourceLang === "zh-CN" || sourceLang === "zh-TW";
+        const curHasCjk = Boolean(pRes?.words?.some((w) => CJK.test(w.text || "")));
+        const curBestConf = pRes?.words?.length
+          ? Math.max(...pRes.words.map((w) => Number(w.confidence) || 0))
+          : 0;
+        const needsInvertRescue =
+          cluster.mode === "dark-on-light" &&
+          !pRes?.skippedClaimed &&
+          cluster.fromAiBubble &&
+          cluster.aiKind === "text_free" &&
+          (!pRes?.words?.length || curBestConf < 68 || (isCjkSource && !curHasCjk));
+        if (needsInvertRescue) {
+          const altCluster = { ...cluster, mode: "light-on-dark" };
+          const altRes = await recognizeClusterWithPaddle(canvas, activePaddleLines, altCluster, {
+            sourceLang,
+            claimedLines,
+            pageState,
+          }).catch(() => null);
+          const altHasCjk = Boolean(altRes?.words?.some((w) => CJK.test(w.text || "")));
+          const altBestConf = altRes?.words?.length
+            ? Math.max(...altRes.words.map((w) => Number(w.confidence) || 0))
+            : 0;
+          const altWins =
+            altRes?.words?.length &&
+            ((isCjkSource && altHasCjk && !curHasCjk && altBestConf >= 60) || altBestConf >= curBestConf + 10);
+          if (altWins) {
+            cluster.mode = "light-on-dark";
+            pRes = altRes;
+          }
+        }
         if (pRes?.skippedClaimed) skipCluster = true;
         else if (pRes?.words?.length) {
           rawWords = pRes.words;

@@ -53,11 +53,20 @@ export function cleanBubbleText(words) {
     if (bucket) bucket.push(word);
     else lineMap.set(word.line, [word]);
   }
-  const lines = [...lineMap.values()]
-    .sort((a, b) => a[0].y - b[0].y || a[0].x - b[0].x)
+  const sortedBuckets = [...lineMap.values()].sort((a, b) => {
+    const ao = a[0]?.order;
+    const bo = b[0]?.order;
+    if (ao != null && bo != null && ao !== bo) return ao - bo;
+    return a[0].y - b[0].y || a[0].x - b[0].x;
+  });
+  const hasVerticalOrder = sortedBuckets.some((bucket) => bucket[0]?.vertical);
+  const lines = sortedBuckets
     .map((lineWords) => joinWords([...lineWords].sort((a, b) => a.word - b.word)).trim())
     .filter(Boolean);
   if (!lines.length) return "";
+  if (hasVerticalOrder && CJK.test(lines.join(""))) {
+    return lines.join("").replace(/\s+/g, "").trim();
+  }
   const joined = lines.join("\n");
   if (CJK.test(joined)) return joined;
   return joined
@@ -83,7 +92,7 @@ export function cleanBubbleText(words) {
     .trim();
 }
 
-const NORMAL_PUNCT = /[.,!?…'"\-~:;()[\]{}]/g;
+const NORMAL_PUNCT = /[.,!?…'"\-~:;()[\]{}、。！？「」『』・〜（）【】]/g;
 const GARBAGE_SYMBOLS = /[\\/|_=<>§¥¢£¤¦¨©ª«¬®¯°±²³µ¶·¹º»¼½¾×÷^`*@#]/g;
 const EDGE_GARBAGE = /^[\\/|_=<>§¥¢£¤¦¨©ª«¬®¯°±²³µ¶·¹º»¼½¾×÷^`*@#]+|[\\/|_=<>§¥¢£¤¦¨©ª«¬®¯°±²³µ¶·¹º»¼½¾×÷^`*@#]+$/g;
 const VALID_SHORT_WORDS = new Set([
@@ -279,8 +288,16 @@ export function isPlausibleText(text, confidence, isMargin = false, style = "nor
   const letters = compact.match(LETTER_OR_CJK) || [];
   if (!letters.length) return false;
   if (rawNoiseRatio >= 0.62) return false;
+  const isCjk = CJK.test(compact);
   // Reject low-confidence artwork/SFX hallucinations (e.g. "www", "hokpack", "Lokoth", "Sp LSH LS").
-  if (confidence < 72 && (isMargin || style === "halo" || letters.length <= 14)) return false;
+  // For CJK, 3+ Kanji/Kana characters already represent a full phrase/sentence, so allow confidence >= 58.
+  if (isCjk) {
+    const hasCjkPunct = /[!?…！？。・]/.test(compact);
+    const minCjk = letters.length >= 3 ? 58 : !isMargin && hasCjkPunct ? 60 : 74;
+    if (confidence < minCjk) return false;
+  } else if (confidence < 72 && (isMargin || style === "halo" || letters.length <= 14)) {
+    return false;
+  }
   if (/^([a-zA-Z])\1{2,}$/.test(compact) && confidence < 82) return false;
   // Enclosed speech bubbles with an adjacent manga icon (e.g. anger vein next to "It's cold!!")
   // may have 1-2 noisy symbol tokens; allow when solid words remain with good confidence.
@@ -290,10 +307,9 @@ export function isPlausibleText(text, confidence, isMargin = false, style = "nor
   }
   const remGarbage = (compact.match(GARBAGE_SYMBOLS) || []).length;
   if (remGarbage / compact.length > 0.08) return false;
-  const isCjk = CJK.test(compact);
-  let minConf = isMargin ? 68 : isCjk ? 50 : letters.length >= 6 && style === "normal" ? 52 : 60;
+  let minConf = isMargin ? 68 : isCjk ? 55 : letters.length >= 6 && style === "normal" ? 52 : 60;
   if (isMargin && rawNoiseRatio > 0.2) minConf = Math.max(minConf, 72);
-  if (style === "outlined") minConf = Math.max(minConf, letters.length <= 5 ? 84 : 72);
+  if (style === "outlined") minConf = Math.max(minConf, isCjk ? 60 : letters.length <= 5 ? 84 : 72);
   if (confidence < minConf) return false;
   const withoutPunct = compact.replace(NORMAL_PUNCT, "");
   if (!withoutPunct.length || letters.length / withoutPunct.length < 0.72) return false;

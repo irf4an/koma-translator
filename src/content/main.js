@@ -6,7 +6,8 @@ import {
   MIN_LENGTH_OF_IMAGE,
   MIN_LENGTH_OF_IMAGE_MOBILE,
 } from "../shared/consts.js";
-import { hostOf, isAllowed, getSettings, setSettings } from "../shared/storage.js";
+import { hostOf, isAllowed, getAllowList, getSettings, setSettings } from "../shared/storage.js";
+import { isComicReaderHost } from "../shared/sites.js";
 import { glossaryFingerprint } from "../shared/glossary.js";
 import { setUiLang, t } from "../shared/i18n.js";
 import {
@@ -39,9 +40,11 @@ import {
   statusText,
 } from "./overlay.js";
 import { translateTexts, translateTextsWithByok, isRtl } from "./translate.js";
+import { createSitesDrawer } from "./sites-drawer.js";
+import { createChapterDownloader } from "./chapter-downloader.js";
 
 const OWNER_ID = `mt-${Math.random().toString(36).slice(2, 10)}`;
-const CACHE_PREFIX = "mt-cache-v36:";
+const CACHE_PREFIX = "mt-cache-v38:";
 const ANY_CACHE_PREFIX = /^mt-cache-v\d+:/;
 const MAX_CACHE_ENTRIES = 30;
 const LOOKAHEAD_PAGES = 2;
@@ -54,9 +57,13 @@ const state = {
   root: null,
   badge: null,
   drawer: null,
+  sitesDrawer: null,
+  sitesDrawerManuallyShown: false,
   viewMode: "translated",
   overlays: new Map(),
   inFlight: new Set(),
+  inFlightPromises: new Map(),
+  downloader: null,
   abort: null,
   pumping: false,
   repumpRequested: false,
@@ -136,10 +143,54 @@ async function writeCache(key, value) {
   }
 }
 
+async function ensureSitesDrawer({ autoShow = true } = {}) {
+  const [settings, allowList] = await Promise.all([
+    state.settings ? Promise.resolve(state.settings) : getSettings(),
+    getAllowList(),
+  ]);
+  setUiLang(settings[PREFERENCE_KEY.SYSTEM_LANGUAGE]);
+  if (!state.sitesDrawer) {
+    state.sitesDrawer = createSitesDrawer(settings, allowList);
+  } else {
+    state.sitesDrawer.sync({ settings, allowList });
+  }
+  if (autoShow) state.sitesDrawer.show();
+}
+
+function abortActiveChapterDownload() {
+  state.downloader?.cancelDownload();
+}
+
+function ensureDownloader() {
+  if (state.downloader) return state.downloader;
+  state.downloader = createChapterDownloader({
+    getSettings: () => state.settings || getSettings(),
+    getOverlays: () => state.overlays,
+    getInFlightPromises: () => state.inFlightPromises,
+    getChapterContext: () => state.chapterContext,
+    setChapterContext: (ctx) => {
+      state.chapterContext = Array.isArray(ctx) ? ctx : [];
+    },
+    buildPunchedInpaintCanvas,
+    fetchCleanBaseImage,
+    loadImageElement,
+    isRateLimitError,
+    onStateChange: (offlineState) => {
+      state.drawer?.setOfflineState?.(offlineState);
+    },
+  });
+  return state.downloader;
+}
+
 async function ensureReady() {
-  if (state.settings) {
+  if (state.settings && state.root && state.badge && state.drawer) {
     state.drawer?.show();
     state.drawer?.sync(state.settings, state.viewMode);
+    state.downloader?.refreshStatus();
+    if (state.sitesDrawer) {
+      state.sitesDrawer.show();
+      state.sitesDrawer.sync({ settings: state.settings });
+    }
     return;
   }
   state.settings = await getSettings();
@@ -157,9 +208,9 @@ async function ensureReady() {
       action: { label: t("translate"), onClick: runAll },
     });
   }
+  const downloader = ensureDownloader();
   if (!state.drawer) {
     state.drawer = createSideDrawer(state.root, state.settings, {
-      onFromChange: (value) => setSettings({ [PREFERENCE_KEY.FROM_LANG]: value }),
       onToChange: (value) => setSettings({ [PREFERENCE_KEY.TO_LANG]: value }),
       onViewChange: (mode) => {
         state.viewMode = mode === "original" ? "original" : "translated";
@@ -170,10 +221,19 @@ async function ensureReady() {
         if (state.root) applyFontSettings(state.root, state.settings);
         if (persist) setSettings({ [PREFERENCE_KEY.FONT_SIZE]: nextSize });
       },
+      onOfflineDownload: () => downloader.startDownload({ resume: false }),
+      onOfflineCancel: () => downloader.cancelDownload(),
+      onOfflineResume: () => downloader.startDownload({ resume: true }),
+      onOfflineRead: () => downloader.openReader(),
+      onOfflineExportCbz: () => downloader.exportCbz(),
+      onOfflineClear: () => downloader.clearChapter(),
+      onOpenLibrary: () => downloader.openLibrary(),
     });
+    downloader.refreshStatus();
   } else {
     state.drawer.show();
     state.drawer.sync(state.settings, state.viewMode);
+    downloader.refreshStatus();
   }
 }
 
@@ -261,6 +321,7 @@ function pruneDetachedOverlays() {
 }
 
 function enterStandby() {
+  abortActiveChapterDownload();
   state.abort?.abort();
   state.abort = null;
   clearTimeout(state.retryTimer);
@@ -272,6 +333,7 @@ function enterStandby() {
   }
   state.overlays.clear();
   state.inFlight.clear();
+  state.inFlightPromises.clear();
   state.pendingCount = 0;
   state.chapterContext = [];
   state.badge?.hide();
@@ -281,6 +343,7 @@ function enterStandby() {
 function handleRouteChangeIfNeeded() {
   if (location.href === state.lastHref) return false;
   state.lastHref = location.href;
+  abortActiveChapterDownload();
   state.abort?.abort();
   state.abort = new AbortController();
   clearTimeout(state.retryTimer);
@@ -292,11 +355,14 @@ function handleRouteChangeIfNeeded() {
   }
   state.overlays.clear();
   state.inFlight.clear();
+  state.inFlightPromises.clear();
   state.pendingCount = 0;
   state.chapterContext = [];
   if (classifyPageUrl(location.href) === "non_reader") {
     state.badge?.hide();
     state.drawer?.hide();
+  } else {
+    state.downloader?.refreshStatus();
   }
   return true;
 }
@@ -431,7 +497,7 @@ async function handleTarget(target, { force = false, background = false } = {}) 
   if (state.inFlight.has(target.el)) return;
   state.inFlight.add(target.el);
 
-  try {
+  const run = async () => {
     const canvas = await elementToCanvas(target);
     if (Math.max(canvas.width, canvas.height) < MIN_LENGTH_OF_IMAGE && canvas.width < minSide) {
       log("skip: too small", canvas.width, canvas.height);
@@ -554,38 +620,61 @@ async function handleTarget(target, { force = false, background = false } = {}) 
 
       if (!target.el.isConnected || location.href !== state.lastHref) return;
       if (force) clearTargetOverlay(target.el);
-      drawOverlay(target, translated, { sourceWidth, sourceHeight, inpaintDataUrl, signature: sig });
-      if (!refinePromise) {
-        if (key && (!inpaintDataUrl || inpaintDataUrl.length < 500_000)) {
-          writeCache(key, { entries: translated, inpaintDataUrl, sourceWidth, sourceHeight });
-        }
-      } else {
-        const expectedHref = state.lastHref;
-        refinePromise.then((refinedUrl) => {
-          const finalUrl = refinedUrl || inpaintDataUrl;
-          if (refinedUrl && target.el.isConnected && location.href === expectedHref) {
-            const cur = state.overlays.get(target.el);
-            if (cur && cur.signature === sig) {
-              cur.upgradeInpaint?.(refinedUrl);
+
+      const expectedHref = state.lastHref;
+      let refineTask = null;
+      if (refinePromise) {
+        refineTask = refinePromise
+          .then(async (refinedUrl) => {
+            const finalUrl = refinedUrl || inpaintDataUrl;
+            if (refinedUrl && target.el.isConnected && location.href === expectedHref) {
+              const cur = state.overlays.get(target.el);
+              if (cur && cur.signature === sig) {
+                await cur.upgradeInpaint?.(refinedUrl);
+              }
             }
-          }
-          if (key && (!finalUrl || finalUrl.length < 500_000)) {
-            writeCache(key, { entries: translated, inpaintDataUrl: finalUrl, sourceWidth, sourceHeight });
-          }
-        });
+            if (key && (!finalUrl || finalUrl.length < 500_000)) {
+              writeCache(key, { entries: translated, inpaintDataUrl: finalUrl, sourceWidth, sourceHeight });
+            }
+            return finalUrl;
+          })
+          .finally(() => {
+            const cur = state.overlays.get(target.el);
+            if (cur && cur.refinePromise === refineTask) {
+              cur.refining = false;
+              cur.refinePromise = null;
+            }
+          });
+      } else if (key && (!inpaintDataUrl || inpaintDataUrl.length < 500_000)) {
+        writeCache(key, { entries: translated, inpaintDataUrl, sourceWidth, sourceHeight });
       }
+
+      drawOverlay(target, translated, {
+        sourceWidth,
+        sourceHeight,
+        inpaintDataUrl,
+        signature: sig,
+        refinePromise: refineTask,
+      });
     } finally {
       state.pendingCount = Math.max(0, state.pendingCount - 1);
       pruneDetachedOverlays();
       const translatedCount = liveTranslatedCount();
       if (!state.pendingCount) setStatus(STATUS.DONE, translatedCount);
     }
+  };
+
+  const task = run();
+  state.inFlightPromises.set(target.el, task);
+  try {
+    return await task;
   } finally {
     state.inFlight.delete(target.el);
+    state.inFlightPromises.delete(target.el);
   }
 }
 
-function buildPunchedInpaintCanvas(inpaintImg, sourceWidth, sourceHeight, entries, restoredIndices) {
+export function buildPunchedInpaintCanvas(inpaintImg, sourceWidth, sourceHeight, entries, restoredIndices) {
   const canvas = document.createElement("canvas");
   canvas.width = sourceWidth;
   canvas.height = sourceHeight;
@@ -604,7 +693,11 @@ function buildPunchedInpaintCanvas(inpaintImg, sourceWidth, sourceHeight, entrie
   return canvas;
 }
 
-function drawOverlay(target, entries, { sourceWidth, sourceHeight, inpaintDataUrl = null, signature = "" }) {
+function drawOverlay(
+  target,
+  entries,
+  { sourceWidth, sourceHeight, inpaintDataUrl = null, signature = "", refinePromise = null },
+) {
   clearTargetOverlay(target.el);
   const settings = state.settings;
   const layerHandle = createImageLayer(target.el, state.settings);
@@ -733,6 +826,8 @@ function drawOverlay(target, entries, { sourceWidth, sourceHeight, inpaintDataUr
     hideTooltip,
     actions,
     hasBubbles: true,
+    refining: Boolean(refinePromise),
+    refinePromise: refinePromise || null,
     signature: signature || targetSignature(target),
     renderMeta: { entries, sourceWidth, sourceHeight, inpaintDataUrl: activeInpaintUrl, restoredIndices },
     upgradeInpaint: async (nextDataUrl) => {
@@ -905,11 +1000,18 @@ async function pumpWindow() {
   }
 }
 
+async function isSiteTranslationEnabled(host, settings) {
+  if (!host) return false;
+  const activeSettings = settings || state.settings || (await getSettings());
+  if (isComicReaderHost(host, activeSettings?.[PREFERENCE_KEY.CUSTOM_SITES])) return true;
+  return isAllowed(host);
+}
+
 async function runAll() {
   await startObserving();
   if (!state.active) {
     const host = hostOf(location.href);
-    const allowed = host ? await isAllowed(host) : false;
+    const allowed = host ? await isSiteTranslationEnabled(host) : false;
     if (!allowed) {
       log("site not enabled:", host);
       return;
@@ -938,6 +1040,7 @@ async function runAll() {
 
 async function stopAll() {
   state.active = false;
+  abortActiveChapterDownload();
   state.abort?.abort();
   state.abort = null;
   clearTimeout(state.retryTimer);
@@ -949,6 +1052,7 @@ async function stopAll() {
   }
   state.overlays.clear();
   state.inFlight.clear();
+  state.inFlightPromises.clear();
   state.pendingCount = 0;
   state.chapterContext = [];
   state.badge?.hide();
@@ -981,7 +1085,11 @@ async function startObserving() {
 async function boot() {
   const host = hostOf(location.href);
   if (!host) return;
-  if (!(await isAllowed(host))) return;
+  const settings = await getSettings();
+  if (settings[PREFERENCE_KEY.SHOW_SITES_SIDEBAR] !== false) {
+    await ensureSitesDrawer({ autoShow: true });
+  }
+  if (!(await isSiteTranslationEnabled(host, settings))) return;
   state.active = true;
   await startObserving();
   await pumpWindow();
@@ -1001,25 +1109,65 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     stopAll().then(() => sendResponse({ ok: true }));
     return true;
   }
+  if (message.type === MESSAGE.TOGGLE_SITES_DRAWER) {
+    ensureSitesDrawer({ autoShow: true })
+      .then(() => {
+        state.sitesDrawerManuallyShown = true;
+        state.sitesDrawer.toggle();
+        sendResponse({ ok: true, open: state.sitesDrawer.isOpen() });
+      })
+      .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
+    return true;
+  }
   return false;
 });
 
 chrome.storage.onChanged.addListener(async (changes, area) => {
   if (area === "local") {
-    if (changes[PREFERENCE_KEY.BYOK_GLOSSARY]) {
-      state.settings = await getSettings();
+    if (changes[PREFERENCE_KEY.BYOK_GLOSSARY] || changes[PREFERENCE_KEY.CUSTOM_SITES]) {
+      const fresh = await getSettings();
+      if (state.settings || changes[PREFERENCE_KEY.BYOK_GLOSSARY]) state.settings = fresh;
+      if (changes[PREFERENCE_KEY.CUSTOM_SITES]) {
+        state.sitesDrawer?.sync({ settings: fresh });
+        if (!state.active) {
+          const host = hostOf(location.href);
+          if (host && (await isSiteTranslationEnabled(host, fresh))) {
+            state.active = true;
+            await startObserving();
+            await pumpWindow();
+          }
+        }
+      }
     }
     return;
   }
   if (area !== "sync") return;
+  if (changes[PREFERENCE_KEY.SHOW_SITES_SIDEBAR]) {
+    const showSidebar = changes[PREFERENCE_KEY.SHOW_SITES_SIDEBAR].newValue !== false;
+    if (state.settings) state.settings[PREFERENCE_KEY.SHOW_SITES_SIDEBAR] = showSidebar;
+    if (showSidebar) {
+      await ensureSitesDrawer({ autoShow: true });
+    } else {
+      state.sitesDrawerManuallyShown = false;
+      state.sitesDrawer?.hide();
+    }
+  }
   if (changes[PREFERENCE_KEY.UI_THEME]) {
     const theme = changes[PREFERENCE_KEY.UI_THEME].newValue;
     if (state.settings) state.settings[PREFERENCE_KEY.UI_THEME] = theme;
     state.drawer?.setTheme(theme);
+    state.sitesDrawer?.setTheme(theme);
+  }
+  if (changes[PREFERENCE_KEY.ALLOW_LIST] || changes[PREFERENCE_KEY.PINNED_SITES] || changes[PREFERENCE_KEY.HIDDEN_SITES]) {
+    if (state.sitesDrawer) {
+      const [fresh, allowList] = await Promise.all([getSettings(), getAllowList()]);
+      if (state.settings) state.settings = fresh;
+      state.sitesDrawer.sync({ settings: fresh, allowList });
+    }
   }
   if (changes[PREFERENCE_KEY.ALLOW_LIST]) {
     const host = hostOf(location.href);
-    const allowed = host ? await isAllowed(host) : false;
+    const allowed = host ? await isSiteTranslationEnabled(host) : false;
     if (!allowed && state.active) {
       await stopAll();
       return;
@@ -1035,7 +1183,7 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
     changes[PREFERENCE_KEY.BUBBLES_ONLY]
   ) {
     const host = hostOf(location.href);
-    const allowed = host ? await isAllowed(host) : false;
+    const allowed = host ? await isSiteTranslationEnabled(host) : false;
     state.settings = null;
     if (!state.active || !allowed) return;
     await stopAll();
@@ -1067,6 +1215,7 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
     setUiLang(state.settings[PREFERENCE_KEY.SYSTEM_LANGUAGE]);
     for (const entry of state.overlays.values()) entry.actions?.refreshLabels();
     state.drawer?.refreshLabels();
+    state.sitesDrawer?.refreshLabels();
     pruneDetachedOverlays();
     const translatedCount = liveTranslatedCount();
     if (state.pendingCount > 0) setStatus(STATUS.LOADING);

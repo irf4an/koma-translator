@@ -12,6 +12,7 @@ import {
   TRANSLATION_TONES,
 } from "../shared/consts.js";
 import { getSettings, setSettings, hostOf, isAllowed, toggleAllowed } from "../shared/storage.js";
+import { getStorageStats } from "../shared/chapter-db.js";
 import { parseGlossary } from "../shared/glossary.js";
 import { setUiLang, t } from "../shared/i18n.js";
 import { normalizeUiTheme, UI_THEMES, UI_THEME_CSS } from "../shared/ui-theme.js";
@@ -36,7 +37,16 @@ const ICON = {
   chevron: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`,
   info: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>`,
   trash: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V3h8v3m3 0-1 15H6L5 6m5 4v7m4-7v7"/></svg>`,
+  library: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>`,
 };
+
+function formatBytesMb(bytes) {
+  const value = Number(bytes) || 0;
+  if (value <= 0) return "0 MB";
+  const mb = value / (1024 * 1024);
+  if (mb < 0.1) return "0.1 MB";
+  return `${mb.toFixed(1)} MB`;
+}
 
 const el = (tag, props = {}, children = []) => {
   const node = document.createElement(tag);
@@ -167,7 +177,7 @@ async function render(root) {
   setUiLang(settings[PREFERENCE_KEY.SYSTEM_LANGUAGE]);
   const theme = normalizeUiTheme(settings[PREFERENCE_KEY.UI_THEME]);
   document.documentElement.dataset.mtTheme = theme;
-  const enabled = host ? await isAllowed(host) : false;
+  const sidebarEnabled = settings[PREFERENCE_KEY.SHOW_SITES_SIDEBAR] !== false;
 
   const header = el("header", { className: "head" }, [
     el("div", { className: "brand" }, [
@@ -181,18 +191,19 @@ async function render(root) {
 
   let main;
   if (uiState.tab === "translate") {
+    const libraryStats = await getStorageStats().catch(() => ({ chapterCount: 0, totalBytes: 0 }));
+    const chapterCount = Number(libraryStats?.chapterCount) || 0;
+    const totalBytes = Number(libraryStats?.totalBytes) || 0;
+
     main = el("main", { className: "panel" }, [
       el("div", { className: "site-row" }, [
-        el("span", { className: "site-label" }, t("toggleSite")),
+        el("span", { className: "site-label" }, t("showSitesSidebar")),
         el("div", { className: "site-state" }, [
-          el("span", { "aria-hidden": "true" }, t(enabled ? "switchOn" : "switchOff")),
-          toggleSwitch(enabled, {
-            label: t("toggleSite"),
-            disabled: !host,
+          el("span", { "aria-hidden": "true" }, t(sidebarEnabled ? "switchOn" : "switchOff")),
+          toggleSwitch(sidebarEnabled, {
+            label: t("showSitesSidebar"),
             onChange: async () => {
-              if (!host) return;
-              await toggleAllowed(host);
-              if (tab?.id) chrome.tabs.reload(tab.id);
+              await setSettings({ [PREFERENCE_KEY.SHOW_SITES_SIDEBAR]: !sidebarEnabled });
               render(root);
             },
           }),
@@ -212,6 +223,24 @@ async function render(root) {
           ),
         ]),
       ]),
+      el(
+        "button",
+        {
+          type: "button",
+          className: "library-row",
+          onclick: () => {
+            const url = chrome.runtime.getURL("src/reader/reader.html");
+            chrome.tabs.create({ url });
+          },
+        },
+        [
+          el("span", { className: "library-row-main" }, [
+            svgIcon(ICON.library),
+            el("span", { className: "library-row-label" }, t("offlineLibrary")),
+          ]),
+          el("span", { className: "library-row-meta" }, `${chapterCount} · ${formatBytesMb(totalBytes)}`),
+        ],
+      ),
       el(
         "button",
         {

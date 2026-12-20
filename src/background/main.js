@@ -1,10 +1,26 @@
-// Service worker: owns the offscreen OCR document, BYOK LLM text translation, context menu, and per-site toggles.
+// Service worker: owns the offscreen OCR document, BYOK LLM text translation, context menu, per-site toggles, and offline chapter DB bridge.
 import { MESSAGE } from "../shared/consts.js";
 import { hostOf, toggleAllowed, isAllowed, getSettings } from "../shared/storage.js";
+import {
+  base64ToBlob,
+  blobToBase64,
+  deleteChapter,
+  finalizeChapter,
+  getChapter,
+  getChapterPage,
+  getSavedPageIndices,
+  getStorageStats,
+  saveChapterPage,
+  saveChapterStart,
+} from "../shared/chapter-db.js";
 import { runByokTextTranslate, testByokConnection } from "./byok.js";
+import { fetchOfficialMangaCoverBlob } from "../shared/cover-fetcher.js";
 
 const OFFSCREEN_PATH = "src/offscreen/offscreen.html";
+const SIDEPANEL_PATH = "src/sidepanel/sidepanel.html";
+const READER_PATH = "src/reader/reader.html";
 const MENU_ID = "mt-toggle-site";
+const SITES_MENU_ID = "mt-open-sites-sidebar";
 
 let creatingOffscreen = null;
 
@@ -53,13 +69,96 @@ async function updateMenu(tab) {
     .catch(() => {});
 }
 
+function openSidePanelTabFallback() {
+  return Promise.resolve(chrome.tabs.create({ url: chrome.runtime.getURL(SIDEPANEL_PATH) })).catch(() => {});
+}
+
+function openSidePanel(windowId) {
+  if (windowId != null && typeof chrome.sidePanel?.open === "function") {
+    try {
+      Promise.resolve(chrome.sidePanel.open({ windowId })).catch(() => openSidePanelTabFallback());
+      return;
+    } catch {
+      openSidePanelTabFallback();
+      return;
+    }
+  }
+
+  void (async () => {
+    try {
+      let targetWindowId = windowId ?? null;
+      if (targetWindowId == null && chrome.tabs?.query) {
+        const [activeTab] = await Promise.resolve(
+          chrome.tabs.query({ active: true, lastFocusedWindow: true })
+        ).catch(() => []);
+        targetWindowId = activeTab?.windowId ?? null;
+      }
+      if (targetWindowId == null && chrome.windows?.getLastFocused) {
+        const win = await Promise.resolve(chrome.windows.getLastFocused()).catch(() => null);
+        targetWindowId = win?.id ?? null;
+      }
+      if (targetWindowId != null && typeof chrome.sidePanel?.open === "function") {
+        await chrome.sidePanel.open({ windowId: targetWindowId });
+        return;
+      }
+    } catch {
+      // Fall back to opening the side panel page in a tab.
+    }
+    await openSidePanelTabFallback();
+  })();
+}
+
+function toggleSitesDrawerOrFallback(tab) {
+  const sendToTab = (targetTab) => {
+    const windowId = targetTab?.windowId;
+    if (targetTab?.id != null && hostOf(targetTab.url || "")) {
+      try {
+        chrome.tabs.sendMessage(
+          targetTab.id,
+          { target: "content", type: MESSAGE.TOGGLE_SITES_DRAWER },
+          (res) => {
+            if (chrome.runtime.lastError || !res?.ok) {
+              openSidePanel(windowId);
+            }
+          }
+        );
+        return;
+      } catch {
+        openSidePanel(windowId);
+        return;
+      }
+    }
+    openSidePanel(windowId);
+  };
+
+  if (tab?.id != null) {
+    sendToTab(tab);
+    return;
+  }
+
+  void (async () => {
+    const [activeTab] = await Promise.resolve(
+      chrome.tabs.query({ active: true, lastFocusedWindow: true })
+    ).catch(() => []);
+    sendToTab(activeTab || null);
+  })();
+}
+
 chrome.runtime.onInstalled.addListener(() => {
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({ id: MENU_ID, title: "Toggle manga translation", contexts: ["all"] }, () => void chrome.runtime.lastError);
+    chrome.contextMenus.create(
+      { id: SITES_MENU_ID, title: "Open Comic Sites Sidebar", contexts: ["action"] },
+      () => void chrome.runtime.lastError
+    );
   });
 });
 
 chrome.contextMenus.onClicked.addListener((info, tab) => {
+  if (info.menuItemId === SITES_MENU_ID) {
+    toggleSitesDrawerOrFallback(tab);
+    return;
+  }
   if (info.menuItemId !== MENU_ID || !tab?.id) return;
   const host = hostOf(info.pageUrl || tab.url || "");
   if (!host) return;
@@ -69,15 +168,23 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
   });
 });
 
-chrome.commands.onCommand.addListener(async (command) => {
-  if (command !== "toggle-translation") return;
-  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  if (!tab?.id) return;
-  const host = hostOf(tab.url || "");
+async function handleToggleTranslationCommand(tab) {
+  const targetTab = tab?.id ? tab : (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0];
+  if (!targetTab?.id) return;
+  const host = hostOf(targetTab.url || "");
   if (!host) return;
   const enabled = await toggleAllowed(host);
-  await notifyTab(tab.id, enabled);
-  chrome.tabs.reload(tab.id);
+  await notifyTab(targetTab.id, enabled);
+  chrome.tabs.reload(targetTab.id);
+}
+
+chrome.commands.onCommand.addListener((command, tab) => {
+  if (command === "open-sites-sidebar") {
+    toggleSitesDrawerOrFallback(tab);
+    return;
+  }
+  if (command !== "toggle-translation") return;
+  void handleToggleTranslationCommand(tab);
 });
 
 async function notifyTab(tabId, enabled) {
@@ -298,6 +405,104 @@ async function handleTranslateFetch(payload) {
   return { ok: true, status: response.status, json };
 }
 
+function stripBlobFields(chapter) {
+  if (!chapter) return null;
+  const { coverBlob, ...rest } = chapter;
+  return {
+    ...rest,
+    hasCover: Boolean(coverBlob),
+  };
+}
+
+async function handleChapterDbSaveStart(payload) {
+  const chapter = await saveChapterStart(payload || {});
+  return { ok: true, chapter: stripBlobFields(chapter) };
+}
+
+async function handleChapterDbSavePage(payload = {}) {
+  if (!payload.blobBase64) {
+    throw new Error("Missing blobBase64");
+  }
+  const blob = base64ToBlob(payload.blobBase64, payload.mimeType || "image/webp");
+  const coverBlob = payload.coverBase64
+    ? base64ToBlob(payload.coverBase64, payload.coverMimeType || "image/webp")
+    : null;
+  const chapter = await saveChapterPage({
+    chapterId: payload.chapterId,
+    pageIndex: payload.pageIndex,
+    sourceUrl: payload.sourceUrl,
+    width: payload.width,
+    height: payload.height,
+    blob,
+    coverBlob,
+  });
+  const stats = await getStorageStats();
+  return { ok: true, chapter: stripBlobFields(chapter), stats };
+}
+
+async function handleChapterDbFinalize(payload = {}) {
+  const chapter = await finalizeChapter(payload.chapterId, {
+    status: payload.status,
+    pageCount: payload.pageCount,
+  });
+  const stats = await getStorageStats();
+  return { ok: true, chapter: stripBlobFields(chapter), stats };
+}
+
+async function handleChapterDbGetStatus(payload = {}) {
+  const chapterId = payload.chapterId;
+  const [chapter, savedIndices, stats] = await Promise.all([
+    getChapter(chapterId),
+    getSavedPageIndices(chapterId),
+    getStorageStats(),
+  ]);
+  return {
+    ok: true,
+    chapter: stripBlobFields(chapter),
+    savedIndices,
+    stats,
+  };
+}
+
+async function handleChapterDbGetPage(payload = {}) {
+  const page = await getChapterPage(payload.chapterId, payload.pageIndex);
+  if (!page) {
+    return { ok: true, page: null };
+  }
+  const { base64, mimeType } = await blobToBase64(page.blob);
+  return {
+    ok: true,
+    page: {
+      pageIndex: page.pageIndex,
+      sourceUrl: page.sourceUrl,
+      width: page.width,
+      height: page.height,
+      bytes: page.bytes,
+      blobBase64: base64,
+      mimeType,
+    },
+  };
+}
+
+async function handleChapterDbDelete(payload = {}) {
+  await deleteChapter(payload.chapterId);
+  const stats = await getStorageStats();
+  return { ok: true, stats };
+}
+
+async function handleChapterDbStats() {
+  const stats = await getStorageStats();
+  return { ok: true, stats };
+}
+
+async function handleOpenReader(payload = {}) {
+  const chapterId = String(payload.chapterId || "").trim();
+  const suffix = chapterId ? `#chapter=${encodeURIComponent(chapterId)}` : "";
+  const url = chrome.runtime.getURL(`${READER_PATH}${suffix}`);
+  await chrome.tabs.create({ url });
+  return { ok: true };
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.target === "background" && message.type === MESSAGE.TRANSLATE_FETCH) {
     handleTranslateFetch(message.payload)
@@ -340,6 +545,67 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.target === "background" && message.type === MESSAGE.OFFSCREEN_READY) {
     sendResponse({ ok: true });
     return false;
+  }
+  if (message?.target === "background" && message.type === MESSAGE.CHAPTER_DB_SAVE_START) {
+    handleChapterDbSaveStart(message.payload)
+      .then((response) => sendResponse(response))
+      .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
+    return true;
+  }
+  if (message?.target === "background" && message.type === MESSAGE.CHAPTER_DB_SAVE_PAGE) {
+    handleChapterDbSavePage(message.payload)
+      .then((response) => sendResponse(response))
+      .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
+    return true;
+  }
+  if (message?.target === "background" && message.type === MESSAGE.CHAPTER_DB_FINALIZE) {
+    handleChapterDbFinalize(message.payload)
+      .then((response) => sendResponse(response))
+      .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
+    return true;
+  }
+  if (message?.target === "background" && message.type === MESSAGE.CHAPTER_DB_GET_STATUS) {
+    handleChapterDbGetStatus(message.payload)
+      .then((response) => sendResponse(response))
+      .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
+    return true;
+  }
+  if (message?.target === "background" && message.type === MESSAGE.CHAPTER_DB_GET_PAGE) {
+    handleChapterDbGetPage(message.payload)
+      .then((response) => sendResponse(response))
+      .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
+    return true;
+  }
+  if (message?.target === "background" && message.type === MESSAGE.CHAPTER_DB_DELETE) {
+    handleChapterDbDelete(message.payload)
+      .then((response) => sendResponse(response))
+      .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
+    return true;
+  }
+  if (message?.target === "background" && message.type === MESSAGE.CHAPTER_DB_STATS) {
+    handleChapterDbStats()
+      .then((response) => sendResponse(response))
+      .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
+    return true;
+  }
+  if (message?.target === "background" && message.type === MESSAGE.OPEN_READER) {
+    handleOpenReader(message.payload)
+      .then((response) => sendResponse(response))
+      .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
+    return true;
+  }
+  if (message?.target === "background" && message.type === MESSAGE.FETCH_MANGA_COVER) {
+    fetchOfficialMangaCoverBlob(message.payload?.title || "", {
+      pageCoverUrl: message.payload?.pageCoverUrl || "",
+    })
+      .then(async (hit) => {
+        if (!hit?.blob) return { ok: true, found: false };
+        const { base64, mimeType } = await blobToBase64(hit.blob);
+        return { ok: true, found: true, coverBase64: base64, coverMimeType: mimeType, source: hit.source };
+      })
+      .then((response) => sendResponse(response))
+      .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
+    return true;
   }
   return false;
 });

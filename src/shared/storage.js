@@ -10,7 +10,10 @@ export function inferDefaultTargetLang() {
   return DEFAULT_VALUE[PREFERENCE_KEY.TO_LANG];
 }
 
-const LOCAL_ONLY_KEYS = new Set([PREFERENCE_KEY.BYOK_GLOSSARY]);
+export const LOCAL_ONLY_KEYS = new Set([
+  PREFERENCE_KEY.BYOK_GLOSSARY,
+  PREFERENCE_KEY.CUSTOM_SITES,
+]);
 
 export async function getSettings() {
   const allKeys = Object.keys(DEFAULT_VALUE);
@@ -41,30 +44,61 @@ export async function setSettings(patch) {
   await Promise.all(tasks);
 }
 
+let allowListQueue = Promise.resolve();
+
+function normalizeHost(host) {
+  return String(host || "").trim().toLowerCase();
+}
+
+function enqueueAllowListWrite(task) {
+  const next = allowListQueue.then(task, task);
+  allowListQueue = next.catch(() => {});
+  return next;
+}
+
 export async function getAllowList() {
   const stored = await chrome.storage.sync.get([PREFERENCE_KEY.ALLOW_LIST]);
-  return stored[PREFERENCE_KEY.ALLOW_LIST] ?? DEFAULT_VALUE[PREFERENCE_KEY.ALLOW_LIST];
+  const list = stored[PREFERENCE_KEY.ALLOW_LIST] ?? DEFAULT_VALUE[PREFERENCE_KEY.ALLOW_LIST];
+  return Array.isArray(list) ? list : [];
 }
 
 export async function isAllowed(host) {
+  const normalized = normalizeHost(host);
+  if (!normalized) return false;
   const list = await getAllowList();
-  return list.includes(host);
+  return list.some((item) => normalizeHost(item) === normalized);
+}
+
+export async function ensureAllowed(host) {
+  const normalized = normalizeHost(host);
+  if (!normalized) return false;
+  return enqueueAllowListWrite(async () => {
+    const list = await getAllowList();
+    if (list.some((item) => normalizeHost(item) === normalized)) return true;
+    await chrome.storage.sync.set({ [PREFERENCE_KEY.ALLOW_LIST]: [...list, normalized] });
+    return true;
+  });
 }
 
 export async function toggleAllowed(host) {
-  const list = await getAllowList();
-  const next = list.includes(host)
-    ? list.filter((item) => item !== host)
-    : [...list, host];
-  await chrome.storage.sync.set({ [PREFERENCE_KEY.ALLOW_LIST]: next });
-  return next.includes(host);
+  const normalized = normalizeHost(host);
+  if (!normalized) return false;
+  return enqueueAllowListWrite(async () => {
+    const list = await getAllowList();
+    const exists = list.some((item) => normalizeHost(item) === normalized);
+    const next = exists
+      ? list.filter((item) => normalizeHost(item) !== normalized)
+      : [...list, normalized];
+    await chrome.storage.sync.set({ [PREFERENCE_KEY.ALLOW_LIST]: next });
+    return !exists;
+  });
 }
 
 export function hostOf(url) {
   try {
     const parsed = new URL(url);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
-    return parsed.hostname;
+    return parsed.hostname ? parsed.hostname.toLowerCase() : null;
   } catch {
     return null;
   }

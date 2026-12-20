@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { groupAiDetections } from "../src/offscreen/bubble-detector.js";
+import { mergeHorizontalFragmentsInCluster, splitTallLineBoxesWithBlobs } from "../src/offscreen/paddle-ocr.js";
 
 const raw = [
   // Two speech bubbles (label 0) with nested text_bubble (label 1)
@@ -42,5 +43,81 @@ const lowerLeft = stagRegions.find((r) => r.bubbleBox.x === 33);
 assert.ok(lowerLeft, "Lower-left bubble present");
 assert.equal(lowerLeft.hasTextDet, false, "Lower-left bubble must not steal giant cross-bubble text_bubble");
 assert.ok(lowerLeft.textBox.y >= lowerLeft.bubbleBox.y, "Lower-left textBox must stay inside its bubbleBox");
+
+// Fused multi-line splitting regression tests (tightly spaced 4-line and 5-line English bubbles
+// fused by page-scale DBNet on wide spreads, while preserving single tall headings).
+const makeRowBlobs = (xStart, y, count, charW, charH, gapX) =>
+  Array.from({ length: count }, (_, i) => ({
+    x: xStart + i * (charW + gapX),
+    y,
+    w: charW,
+    h: charH,
+  }));
+
+// 4-line fused box (99x77) with 9px letter blobs (e.g. "YOU'VE / NEVER SAID / THAT TO ME / BEFORE!").
+const fourLineBox = [{ x: 822, y: 670, w: 99, h: 77, score: 0.9 }];
+const fourLineBlobs = [
+  ...makeRowBlobs(846, 682, 5, 7, 9, 2),
+  ...makeRowBlobs(831, 696, 8, 7, 9, 2),
+  ...makeRowBlobs(830, 710, 8, 7, 9, 2),
+  ...makeRowBlobs(841, 724, 6, 7, 9, 2),
+];
+const fourSplit = splitTallLineBoxesWithBlobs(
+  fourLineBox,
+  { blobs: fourLineBlobs, capH: 9, medH: 9 },
+  1467,
+  930,
+  "en",
+);
+assert.equal(fourSplit.length, 4, `Expected 4-line fused box to split into 4 lines, got ${fourSplit.length}`);
+
+// 5-line fused box (128x80) with 9px letter blobs (e.g. "WAS THERE / A PARTICULAR / REASON YOU / HAD TO SHOUT, / THOUGH?").
+const fiveLineBox = [{ x: 484, y: 757, w: 128, h: 80, score: 0.9 }];
+const fiveLineBlobs = [
+  ...makeRowBlobs(506, 760, 7, 8, 9, 2),
+  ...makeRowBlobs(498, 775, 9, 8, 9, 2),
+  ...makeRowBlobs(504, 790, 8, 8, 9, 2),
+  ...makeRowBlobs(495, 805, 9, 8, 9, 2),
+  ...makeRowBlobs(515, 820, 6, 8, 9, 2),
+];
+const fiveSplit = splitTallLineBoxesWithBlobs(
+  fiveLineBox,
+  { blobs: fiveLineBlobs, capH: 9, medH: 9 },
+  1467,
+  930,
+  "en",
+);
+assert.equal(fiveSplit.length, 5, `Expected 5-line fused box to split into 5 lines, got ${fiveSplit.length}`);
+
+// Single tall 50px heading box (140x56) must NOT be split.
+const headingBox = [{ x: 100, y: 100, w: 140, h: 56, score: 0.95 }];
+const headingBlobs = makeRowBlobs(106, 103, 5, 22, 50, 4);
+const headingSplit = splitTallLineBoxesWithBlobs(
+  headingBox,
+  { blobs: headingBlobs, capH: 30, medH: 28 },
+  1200,
+  1600,
+  "en",
+);
+assert.equal(headingSplit.length, 1, "Single tall heading must remain unsplit");
+
+// A tall border artifact next to two stacked 9px dialogue lines must NOT bridge them into one row.
+const bridgedTest = mergeHorizontalFragmentsInCluster([
+  { x: 829, y: 709, w: 82, h: 9, score: 0.98 },
+  { x: 840, y: 724, w: 60, h: 8, score: 0.99 },
+  { x: 905, y: 717, w: 18, h: 33, score: 0.75 },
+]);
+assert.equal(bridgedTest.length, 3, `Expected 3 separate boxes, got ${bridgedTest.length}`);
+assert.ok(bridgedTest.find((b) => b.y === 709)?.h <= 10, "Top line height must stay <= 10");
+assert.ok(bridgedTest.find((b) => b.y === 724)?.h <= 10, "Bottom line height must stay <= 10");
+
+// Same-row fragments with matching heights must still merge into one line.
+const sameRowMerged = mergeHorizontalFragmentsInCluster([
+  { x: 830, y: 696, w: 47, h: 9, score: 0.99 },
+  { x: 876, y: 696, w: 35, h: 9, score: 0.99 },
+]);
+assert.equal(sameRowMerged.length, 1, "Same-row fragments must merge into 1 box");
+assert.equal(sameRowMerged[0].x, 830);
+assert.equal(sameRowMerged[0].w, 81);
 
 console.log("PASS bubble-detector unit tests");

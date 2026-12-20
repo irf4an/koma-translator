@@ -140,6 +140,7 @@ export async function ensurePaddleReady(sourceLang = "auto") {
 
 async function detectLinesOnSlice(session, ort, sourceCanvas, width, tileY, tileH) {
   const maxSide = 800;
+  const probThresh = DET_PROB_THRESH;
   const scale = Math.min(maxSide / Math.max(1, width), maxSide / Math.max(1, tileH), 1);
   const detW = Math.max(32, Math.round((width * scale) / 32) * 32);
   const detH = Math.max(32, Math.round((tileH * scale) / 32) * 32);
@@ -193,7 +194,7 @@ async function detectLinesOnSlice(session, ort, sourceCanvas, width, tileY, tile
   const lines = [];
 
   for (let i = 0; i < area; i += 1) {
-    if (vis[i] || prob[i] < DET_PROB_THRESH) continue;
+    if (vis[i] || prob[i] < probThresh) continue;
     let hd = 0;
     let tl = 0;
     vis[i] = 1;
@@ -214,19 +215,19 @@ async function detectLinesOnSlice(session, ort, sourceCanvas, width, tileY, tile
       if (py > y2) y2 = py;
       sumP += prob[idx];
 
-      if (px > 0 && !vis[idx - 1] && prob[idx - 1] >= DET_PROB_THRESH) {
+      if (px > 0 && !vis[idx - 1] && prob[idx - 1] >= probThresh) {
         vis[idx - 1] = 1;
         queue[tl++] = idx - 1;
       }
-      if (px + 1 < detW && !vis[idx + 1] && prob[idx + 1] >= DET_PROB_THRESH) {
+      if (px + 1 < detW && !vis[idx + 1] && prob[idx + 1] >= probThresh) {
         vis[idx + 1] = 1;
         queue[tl++] = idx + 1;
       }
-      if (py > 0 && !vis[idx - detW] && prob[idx - detW] >= DET_PROB_THRESH) {
+      if (py > 0 && !vis[idx - detW] && prob[idx - detW] >= probThresh) {
         vis[idx - detW] = 1;
         queue[tl++] = idx - detW;
       }
-      if (py + 1 < detH && !vis[idx + detW] && prob[idx + detW] >= DET_PROB_THRESH) {
+      if (py + 1 < detH && !vis[idx + detW] && prob[idx + detW] >= probThresh) {
         vis[idx + detW] = 1;
         queue[tl++] = idx + detW;
       }
@@ -278,7 +279,11 @@ export async function detectPageLines(sourceCanvas, width, height) {
   return mergeTiledLineBoxes(allLines);
 }
 
-export async function recognizeLineBox(sourceCanvas, box, { invert = false, recKind = "multi" } = {}) {
+export async function recognizeLineBox(
+  sourceCanvas,
+  box,
+  { invert = false, recKind = "multi", glowCore = false } = {},
+) {
   const { recSess, dict, recH } = await ensureRecReady(recKind);
   const ort = globalThis.ort;
 
@@ -319,7 +324,14 @@ export async function recognizeLineBox(sourceCanvas, box, { invert = false, recK
       } else {
         const o = i << 2;
         const lum = (pr[o] * 77 + pr[o + 1] * 150 + pr[o + 2] * 29) >> 8;
-        v = Math.max(0, Math.min(255, Math.round((255 - lum) * 1.15)));
+        if (glowCore) {
+          // Suppress colored glow halos (lum <= 155 -> white bg) while turning bright white glyph strokes crisp black.
+          if (lum <= 155) v = 255;
+          else if (lum >= 230) v = 0;
+          else v = Math.round(((230 - lum) / 75) * 255);
+        } else {
+          v = Math.max(0, Math.min(255, Math.round((255 - lum) * 1.15)));
+        }
       }
       const norm = v * inv1275 - 1;
       recArr[i] = norm;
@@ -382,7 +394,312 @@ export async function recognizeLineBox(sourceCanvas, box, { invert = false, recK
   };
 }
 
-function mergeHorizontalFragmentsInCluster(lines) {
+// Recognize a vertical Japanese/CJK column (tategaki) by segmenting upright characters along Y,
+// selectively rotating only vertical-only punctuation ("ー", 「」『』) -90deg, and repacking the
+// upright glyphs left-to-right into a horizontal strip for PP-OCRv5 rec_multi.
+export async function recognizeVerticalColumnBox(
+  sourceCanvas,
+  box,
+  { invert = false, glowTight = false } = {},
+) {
+  const padX = 2;
+  const padY = 2;
+  const sx = Math.max(0, Math.floor(box.x) - padX);
+  const sy = Math.max(0, Math.floor(box.y) - padY);
+  const sw = Math.min(sourceCanvas.width - sx, Math.ceil(box.w) + padX * 2);
+  const sh = Math.min(sourceCanvas.height - sy, Math.ceil(box.h) + padY * 2);
+  if (sw < 6 || sh < 12) return { text: "", confidence: 0 };
+
+  const sctx = sourceCanvas.getContext("2d", { willReadFrequently: true });
+  const imgData = sctx.getImageData(sx, sy, sw, sh).data;
+
+  const xStart = Math.max(0, Math.floor(sw * 0.08));
+  const xEnd = Math.min(sw, Math.ceil(sw * 0.92));
+  const lightThresh = glowTight ? 228 : 206;
+  const darkThresh = glowTight ? 128 : 148;
+  const rowInk = new Float32Array(sh);
+  const colInk = new Float32Array(sw);
+
+  for (let y = 0; y < sh; y += 1) {
+    let sum = 0;
+    for (let x = xStart; x < xEnd; x += 1) {
+      const o = (y * sw + x) << 2;
+      const lum = (imgData[o] * 77 + imgData[o + 1] * 150 + imgData[o + 2] * 29) >> 8;
+      const isInk = invert ? lum >= lightThresh : lum <= darkThresh;
+      if (isInk) {
+        sum += 1;
+        colInk[x] += 1;
+      }
+    }
+    rowInk[y] = sum;
+  }
+
+  let ix0 = sw;
+  let ix1 = 0;
+  for (let x = 0; x < sw; x += 1) {
+    if (colInk[x] >= 2) {
+      if (x < ix0) ix0 = x;
+      if (x > ix1) ix1 = x;
+    }
+  }
+  const rawPitch = ix1 > ix0 ? ix1 - ix0 + 1 : box.w * 0.8;
+  // Cap charPitch on glowing light-on-dark captions where outer glow widens apparent width.
+  const charPitch = Math.max(10, invert ? Math.min(rawPitch, sw * 0.74) : rawPitch);
+
+  const rawSegs = [];
+  let inRun = false;
+  let rStart = 0;
+  for (let y = 0; y < sh; y += 1) {
+    if (rowInk[y] >= 1) {
+      if (!inRun) {
+        inRun = true;
+        rStart = y;
+      }
+    } else if (inRun) {
+      rawSegs.push({ y0: rStart, y1: y - 1 });
+      inRun = false;
+    }
+  }
+  if (inRun) rawSegs.push({ y0: rStart, y1: sh - 1 });
+  if (!rawSegs.length) return { text: "", confidence: 0 };
+
+  const merged = [];
+  for (const seg of rawSegs) {
+    if (!merged.length) {
+      merged.push({ ...seg });
+      continue;
+    }
+    const prev = merged[merged.length - 1];
+    const gap = seg.y0 - prev.y1 - 1;
+    const combinedH = seg.y1 - prev.y0 + 1;
+    const prevH = prev.y1 - prev.y0 + 1;
+    const segH = seg.y1 - seg.y0 + 1;
+    const shouldMerge =
+      (gap <= Math.max(2, charPitch * 0.14) && combinedH <= charPitch * 1.15) ||
+      (gap <= Math.max(4, charPitch * 0.25) &&
+        (prevH < charPitch * 0.52 || segH < charPitch * 0.52) &&
+        combinedH <= charPitch * 1.18);
+    if (shouldMerge) prev.y1 = seg.y1;
+    else merged.push({ ...seg });
+  }
+
+  const cells = [];
+  for (const seg of merged) {
+    const queue = [seg];
+    while (queue.length) {
+      const cur = queue.shift();
+      const ch = cur.y1 - cur.y0 + 1;
+      if (ch < charPitch * 1.55) {
+        cells.push(cur);
+        continue;
+      }
+      const nChars = Math.max(2, Math.round(ch / charPitch));
+      const targetY = cur.y0 + Math.round(ch / nChars);
+      const searchLo = Math.max(cur.y0 + Math.round(charPitch * 0.45), targetY - Math.round(charPitch * 0.35));
+      const searchHi = Math.min(cur.y1 - Math.round(charPitch * 0.45), targetY + Math.round(charPitch * 0.35));
+      if (searchHi <= searchLo) {
+        cells.push(cur);
+        continue;
+      }
+      let bestY = targetY;
+      let bestVal = Infinity;
+      let peakVal = 0;
+      for (let y = cur.y0; y <= cur.y1; y += 1) {
+        if (rowInk[y] > peakVal) peakVal = rowInk[y];
+      }
+      for (let y = searchLo; y <= searchHi; y += 1) {
+        if (rowInk[y] < bestVal) {
+          bestVal = rowInk[y];
+          bestY = y;
+        }
+      }
+      // Do not slice a single tall/narrow kana like "く" whose stroke has no genuine valley near midpoint.
+      if (ch < charPitch * 1.95 && peakVal > 0 && bestVal > peakVal * 0.52) {
+        cells.push(cur);
+        continue;
+      }
+      queue.unshift({ y0: bestY + 1, y1: cur.y1 });
+      queue.unshift({ y0: cur.y0, y1: bestY });
+    }
+  }
+  if (!cells.length) return { text: "", confidence: 0 };
+
+  const cellH = 40;
+  const gapX = 3;
+  const padOuter = 6;
+  const drawCells = cells.map((seg, idx) => {
+    const ch = seg.y1 - seg.y0 + 1;
+    let bx0 = sw;
+    let bx1 = 0;
+    for (let y = seg.y0; y <= seg.y1; y += 1) {
+      for (let x = xStart; x < xEnd; x += 1) {
+        const o = (y * sw + x) << 2;
+        const lum = (imgData[o] * 77 + imgData[o + 1] * 150 + imgData[o + 2] * 29) >> 8;
+        const isInk = invert ? lum >= lightThresh : lum <= darkThresh;
+        if (isInk) {
+          if (x < bx0) bx0 = x;
+          if (x > bx1) bx1 = x;
+        }
+      }
+    }
+    const inkW = bx1 >= bx0 ? bx1 - bx0 + 1 : sw;
+    // Distinguish continuous vertical prolonged sound bar "ー" from "！" (which has a gap above its bottom dot).
+    let hasInternalGap = false;
+    for (let y = seg.y0 + 2; y <= seg.y1 - 2; y += 1) {
+      if (rowInk[y] === 0) {
+        hasInternalGap = true;
+        break;
+      }
+    }
+    // A Japanese word never starts with prolonged bar "ー", and a true vertical "ー" is thin & straight
+    // (height >= 2.6 * inkW), preventing curved kana like "く", "し", "ノ" from being rotated 90deg.
+    const isVertBar =
+      idx > 0 &&
+      !hasInternalGap &&
+      inkW <= charPitch * 0.32 &&
+      ch >= Math.max(charPitch * 0.68, inkW * 2.6);
+    const isVertBracket =
+      ch <= charPitch * 0.56 &&
+      inkW >= charPitch * 0.45 &&
+      (idx === 0 || idx === cells.length - 1 || ch <= charPitch * 0.44);
+    return { y0: seg.y0, y1: seg.y1, ch, rotateCCW: isVertBar || isVertBracket };
+  });
+
+  const cellScale = cellH / Math.max(12, charPitch * 1.15);
+  const totalW =
+    padOuter * 2 +
+    drawCells.reduce(
+      (acc, c) => acc + Math.max(14, Math.round((c.rotateCCW ? c.ch : sw) * cellScale)) + gapX,
+      0,
+    );
+  const strip = document.createElement("canvas");
+  strip.width = Math.max(48, Math.min(REC_MAX_WIDTH, totalW));
+  strip.height = 48;
+  const ctx = strip.getContext("2d", { willReadFrequently: true });
+  ctx.fillStyle = invert ? "#000000" : "#ffffff";
+  ctx.fillRect(0, 0, strip.width, strip.height);
+
+  let cursorX = padOuter;
+  for (const c of drawCells) {
+    const srcY = Math.max(0, sy + c.y0 - 1);
+    const srcH = Math.min(sourceCanvas.height - srcY, c.ch + 2);
+    const dstH = Math.min(42, Math.max(10, Math.round(srcH * cellScale)));
+    const dstW = Math.max(14, Math.round((c.rotateCCW ? srcH : sw) * cellScale));
+    if (cursorX + dstW > strip.width - 2) break;
+    if (c.rotateCCW) {
+      ctx.save();
+      ctx.translate(cursorX + dstW / 2, 24);
+      ctx.rotate(-Math.PI / 2);
+      const rotW = Math.min(42, Math.max(10, Math.round(sw * cellScale)));
+      ctx.drawImage(sourceCanvas, sx, srcY, sw, srcH, -rotW / 2, -dstW / 2, rotW, dstW);
+      ctx.restore();
+    } else {
+      const dstY = Math.round((48 - dstH) / 2);
+      ctx.drawImage(sourceCanvas, sx, srcY, sw, srcH, cursorX, dstY, dstW, dstH);
+    }
+    cursorX += dstW + gapX;
+  }
+
+  return recognizeLineBox(
+    strip,
+    { x: 0, y: 0, w: strip.width, h: strip.height },
+    { invert, recKind: "multi", glowCore: invert },
+  );
+}
+
+// Split a fused multi-column vertical CJK box (e.g. DBNet merging 2-3 adjacent vertical
+// columns into one 100x124 rectangle) into individual vertical column boxes using X-projection valleys.
+function splitFusedVerticalColumns(sourceCanvas, box, { invert = false } = {}) {
+  const bx = Math.max(0, Math.floor(box.x));
+  const by = Math.max(0, Math.floor(box.y));
+  const bw = Math.min(sourceCanvas.width - bx, Math.ceil(box.w));
+  const bh = Math.min(sourceCanvas.height - by, Math.ceil(box.h));
+  if (bw < 36 || bh < 36) return [box];
+
+  const sctx = sourceCanvas.getContext("2d", { willReadFrequently: true });
+  const data = sctx.getImageData(bx, by, bw, bh).data;
+  const colInk = new Uint16Array(bw);
+  const yStart = Math.max(0, Math.floor(bh * 0.05));
+  const yEnd = Math.min(bh, Math.ceil(bh * 0.95));
+
+  for (let x = 0; x < bw; x += 1) {
+    let count = 0;
+    for (let y = yStart; y < yEnd; y += 1) {
+      const o = (y * bw + x) << 2;
+      const lum = (data[o] * 77 + data[o + 1] * 150 + data[o + 2] * 29) >> 8;
+      if (invert ? lum >= 208 : lum <= 155) count += 1;
+    }
+    colInk[x] = count;
+  }
+
+  // Find contiguous horizontal ink columns separated by empty or near-empty vertical gutters.
+  const runs = [];
+  let inRun = false;
+  let rStart = 0;
+  for (let x = 0; x < bw; x += 1) {
+    if (colInk[x] >= 2) {
+      if (!inRun) {
+        inRun = true;
+        rStart = x;
+      }
+    } else if (inRun) {
+      runs.push({ x0: rStart, x1: x - 1 });
+      inRun = false;
+    }
+  }
+  if (inRun) runs.push({ x0: rStart, x1: bw - 1 });
+  if (runs.length < 2) return [box];
+
+  // Merge narrow sub-stroke fragments (e.g. left/right kanji radicals separated by 1-3px)
+  // while keeping distinct vertical columns separated.
+  const maxCharW = Math.min(46, Math.max(18, Math.round(bh * 0.38)));
+  const merged = [];
+  for (const run of runs) {
+    if (!merged.length) {
+      merged.push({ ...run });
+      continue;
+    }
+    const prev = merged[merged.length - 1];
+    const gap = run.x0 - prev.x1 - 1;
+    const combW = run.x1 - prev.x0 + 1;
+    if (gap <= 2 && combW <= maxCharW) {
+      prev.x1 = run.x1;
+    } else {
+      merged.push({ ...run });
+    }
+  }
+  if (merged.length < 2) return [box];
+
+  const cols = [];
+  for (const seg of merged) {
+    const segW = seg.x1 - seg.x0 + 1;
+    if (segW < 5) continue;
+    // Measure tight Y extent of this column so short tail columns (e.g. "だ", "…") get exact bounds.
+    let y0 = bh;
+    let y1 = 0;
+    for (let y = 0; y < bh; y += 1) {
+      for (let x = seg.x0; x <= seg.x1; x += 1) {
+        const o = (y * bw + x) << 2;
+        const lum = (data[o] * 77 + data[o + 1] * 150 + data[o + 2] * 29) >> 8;
+        if (invert ? lum >= 208 : lum <= 155) {
+          if (y < y0) y0 = y;
+          if (y > y1) y1 = y;
+        }
+      }
+    }
+    if (y1 <= y0 + 4) continue;
+    const padX = 2;
+    const padY = 2;
+    const cx = Math.max(0, bx + seg.x0 - padX);
+    const cy = Math.max(0, by + y0 - padY);
+    const cw = Math.min(sourceCanvas.width - cx, segW + padX * 2);
+    const ch = Math.min(sourceCanvas.height - cy, y1 - y0 + 1 + padY * 2);
+    cols.push({ x: cx, y: cy, w: cw, h: ch, score: box.score || 0.8 });
+  }
+  return cols.length >= 2 ? cols : [box];
+}
+
+export function mergeHorizontalFragmentsInCluster(lines) {
   if (lines.length <= 1) return lines;
   const sorted = [...lines].sort((a, b) => a.y - b.y || a.x - b.x);
   const rows = [];
@@ -391,8 +708,9 @@ function mergeHorizontalFragmentsInCluster(lines) {
     const cy = box.y + box.h * 0.5;
     for (const row of rows) {
       const rowMidY = row.y + row.h * 0.5;
+      const minH = Math.min(box.h, row.h);
       const maxH = Math.max(box.h, row.h);
-      if (Math.abs(cy - rowMidY) <= maxH * 0.45) {
+      if (maxH <= minH * 1.85 && Math.abs(cy - rowMidY) <= minH * 0.6) {
         targetRow = row;
         break;
       }
@@ -436,7 +754,7 @@ function mergeHorizontalFragmentsInCluster(lines) {
   return merged;
 }
 
-function splitTallLineBoxesWithBlobs(lines, cluster, canvasW, canvasH, sourceLang) {
+export function splitTallLineBoxesWithBlobs(lines, cluster, canvasW, canvasH, sourceLang) {
   if (!lines.length || !Array.isArray(cluster.blobs) || cluster.blobs.length < 2) return lines;
   const refH = Math.max(6, cluster.capH || cluster.medH || 12);
   const out = [];
@@ -514,7 +832,7 @@ function splitTallLineBoxesWithBlobs(lines, cluster, canvasW, canvasH, sourceLan
 
     // Require genuine multi-row separation (each row substantial, minimal vertical overlap)
     // so broken serif strokes inside a single large heading are never split into thin shards.
-    const minRowH = Math.max(8, Math.round(box.h * 0.22));
+    const minRowH = Math.max(5, Math.min(Math.round(refH * 0.6), Math.round((box.h / Math.max(2, rows.length)) * 0.55)));
     const maxRowOverlap = Math.min(3, Math.round(refH * 0.15));
     let validSplit = rows.every((r) => r.y2 - r.y1 >= minRowH);
     if (validSplit) {
@@ -661,21 +979,140 @@ export async function recognizeClusterWithPaddle(
     return { words: null, skippedClaimed: true, allowTesseractFallback: false };
   }
 
-  // Tall vertical CJK strips require vertical reading support (let Tesseract handle them cleanly),
-  // but do not reject horizontal English bubbles that happen to contain a narrow single-char "I" line.
-  const vertCount = matched.filter((l) => l.h > l.w * 1.65).length;
-  const hasWideHoriz = matched.some((l) => l.w > l.h * 1.45);
-  if (
-    sourceLang !== "en" &&
-    pageState?.lockedRecKind !== "en" &&
-    vertCount > 0 &&
-    !hasWideHoriz &&
-    vertCount >= Math.ceil(matched.length * 0.6)
-  ) {
-    return { words: null, skippedClaimed: false, allowTesseractFallback: true };
+  const isLightOnDark = cluster.mode === "light-on-dark";
+  const isExplicitCjk =
+    sourceLang === "ja" || sourceLang === "ko" || sourceLang === "zh-CN" || sourceLang === "zh-TW";
+
+  // Native Vertical Japanese/CJK (tategaki) pipeline:
+  // Trigger when:
+  //  - At least 1 clear vertical column exists (h > w * 1.45, or h > w * 1.25 for explicit CJK)
+  //  - No wide horizontal line exists (w > h * 1.45)
+  //  - Either vertical columns represent >= 50% of line area (handles 2-col bubbles with a
+  //    1-character tail column like "高校二年生" + "だ" or "なんなんだ" + "…"), OR a fused
+  //    square-ish CJK bubble box splits cleanly into >= 2 vertical columns via X-projection valleys.
+  const expandedMatched = [];
+  for (const l of matched) {
+    if (
+      sourceLang !== "en" &&
+      l.w >= 48 &&
+      l.h >= 50 &&
+      l.w / Math.max(1, l.h) >= 0.45 &&
+      l.w / Math.max(1, l.h) <= 1.35
+    ) {
+      const splitCols = splitFusedVerticalColumns(sourceCanvas, l, { invert: isLightOnDark });
+      if (splitCols.length >= 2 && splitCols.some((c) => c.h > c.w * 1.45)) {
+        expandedMatched.push(...splitCols);
+        continue;
+      }
+    }
+    expandedMatched.push(l);
   }
 
-  const isLightOnDark = cluster.mode === "light-on-dark";
+  const vertAspectMin = isExplicitCjk ? 1.25 : 1.45;
+  const vertLines = expandedMatched.filter((l) => l.h > l.w * vertAspectMin);
+  const hasWideHoriz = expandedMatched.some((l) => l.w > l.h * 1.45);
+  const totalLineArea = expandedMatched.reduce((acc, l) => acc + Math.max(1, l.w * l.h), 0);
+  const vertLineArea = vertLines.reduce((acc, l) => acc + Math.max(1, l.w * l.h), 0);
+  const vertDominant =
+    vertLines.length > 0 &&
+    !hasWideHoriz &&
+    (vertLines.length >= Math.ceil(expandedMatched.length * 0.5) || vertLineArea >= totalLineArea * 0.52);
+
+  // Never let pageState.lockedRecKind === "en" block explicit CJK sourceLang or strong vertical columns.
+  const canTryVertical =
+    sourceLang !== "en" &&
+    vertDominant &&
+    (isExplicitCjk || pageState?.lockedRecKind !== "en" || vertLines.some((l) => l.h > l.w * 1.75));
+
+  if (canTryVertical) {
+    // Keep all vertical & single-character square-ish tail columns (e.g. "だ", "ね", "…", "今…").
+    let vertCols = expandedMatched.filter((l) => l.h >= l.w * 0.78);
+    if (!vertCols.length) vertCols = [...expandedMatched];
+
+    // Drop tiny furigana (ruby) side columns when >= 2 wider main kanji/kana columns exist.
+    if (vertCols.length >= 2) {
+      const widths = vertCols.map((c) => c.w).sort((a, b) => a - b);
+      const maxColW = widths[widths.length - 1];
+      const maxColH = Math.max(...vertCols.map((c) => c.h));
+      const mainCols = vertCols.filter((c) => !(c.w <= maxColW * 0.52 && c.h <= maxColH * 0.85));
+      if (mainCols.length >= 1) vertCols = mainCols;
+    }
+
+    // Standard Japanese vertical reading order: Right-to-Left, then Top-to-Bottom.
+    vertCols.sort((a, b) => b.x + b.w * 0.5 - (a.x + a.w * 0.5) || a.y - b.y);
+
+    const vWords = [];
+    const keptCols = [];
+    let sawCjk = false;
+
+    for (let ci = 0; ci < vertCols.length; ci += 1) {
+      const colBox = vertCols[ci];
+      let res = await recognizeVerticalColumnBox(sourceCanvas, colBox, {
+        invert: isLightOnDark,
+        glowTight: false,
+      });
+
+      // On glowing/low-contrast columns, test a tighter threshold and pick the stronger CJK reading.
+      if (isLightOnDark || !res.text || res.confidence < 80) {
+        const alt = await recognizeVerticalColumnBox(sourceCanvas, colBox, {
+          invert: isLightOnDark,
+          glowTight: true,
+        }).catch(() => null);
+        if (alt?.text) {
+          const scoreRes =
+            (res.text ? res.confidence : 0) +
+            (res.text.match(/[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]/g) || []).length * 10;
+          const scoreAlt =
+            alt.confidence +
+            (alt.text.match(/[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]/g) || []).length * 10;
+          if (scoreAlt > scoreRes + 2) res = alt;
+        }
+      }
+
+      if (!res.text) continue;
+      // Drop low-confidence standalone punctuation-only columns (e.g. vertical ellipsis "..." at c=33)
+      // when another solid CJK column exists, so they don't drag down bubble confidence.
+      const hasCjk = /[\u3000-\u9fff\uac00-\ud7af]/.test(res.text);
+      if (hasCjk) sawCjk = true;
+      keptCols.push(colBox);
+      vWords.push({
+        group: "0:0",
+        line: `0:0:${ci + 1}`,
+        order: ci,
+        vertical: true,
+        word: 1,
+        x: Math.max(0, Math.round(colBox.x - cluster.x)),
+        y: Math.max(0, Math.round(colBox.y - cluster.y)),
+        width: Math.round(colBox.w),
+        height: Math.round(colBox.h),
+        confidence: !hasCjk && /^[.…・!！?？]+$/.test(res.text) ? Math.max(res.confidence, 75) : res.confidence,
+        text: res.text,
+      });
+    }
+
+    if (sawCjk) {
+      sessionLatinStreak = 0;
+      if (pageState) pageState.lockedRecKind = "multi";
+    }
+
+    // Only accept vertical-repacked output when it actually read CJK (or explicit CJK sourceLang).
+    // In "auto" mode, if a narrow English bubble (e.g. stacked "OH / NO" or "I!") had tall boxes
+    // and produced zero CJK characters, fall through cleanly to standard horizontal recognition.
+    if (vWords.length && (sawCjk || isExplicitCjk)) {
+      return {
+        words: vWords,
+        matchedLines: matched,
+        lineBoxes: keptCols,
+        skippedClaimed: false,
+        allowTesseractFallback: false,
+        isVerticalCjk: sawCjk,
+      };
+    }
+    if (isExplicitCjk) {
+      return { words: null, skippedClaimed: false, allowTesseractFallback: true, isVerticalCjk: false };
+    }
+    // Otherwise fall through to normal horizontal pipeline for Latin/English bubbles in "auto" mode.
+  }
   // Exclude tall vertical side-SFX strips (e.g. vertical "STOMP" / "DASH" right beside a spiky
   // English bubble) from horizontal dialogue clusters without dropping normal single-char "I" lines.
   let filteredMatched = matched;
@@ -698,6 +1135,7 @@ export async function recognizeClusterWithPaddle(
   if (targetLines.length && Array.isArray(cluster.blobs) && cluster.blobs.length) {
     const refH = Math.max(6, cluster.capH || cluster.medH || 12);
     const minRecovH = Math.max(5, refH * 0.45);
+    const maxRecovH = Math.max(18, Math.round(refH * 1.65));
     let minLineY = Infinity;
     let maxLineY = -Infinity;
     for (const line of targetLines) {
@@ -706,7 +1144,13 @@ export async function recognizeClusterWithPaddle(
     }
     const maxVerticalGap = Math.max(20, Math.round(refH * 1.45));
     const uncovered = cluster.blobs.filter((blob) => {
-      if (blob.h < minRecovH || blob.w < 2) return false;
+      if (blob.h < minRecovH || blob.h > maxRecovH || blob.w < 2) return false;
+      if (
+        (blob.x <= cluster.x + 1 || blob.x + blob.w >= cluster.x + cluster.w - 1) &&
+        blob.h > refH * 1.35
+      ) {
+        return false;
+      }
       if (cluster.mode === "dark-on-light" && blob.avgFg != null && blob.avgFg >= 150) return false;
       // Ignore distant blobs (such as detached spiky bubble peaks far above/below the dialogue).
       if (blob.y + blob.h < minLineY - maxVerticalGap || blob.y > maxLineY + maxVerticalGap) return false;
@@ -790,11 +1234,13 @@ export async function recognizeClusterWithPaddle(
         if (enRes?.text && enRes.confidence >= confFloor) {
           res = enRes;
         }
-        sessionLatinStreak = Math.min(8, sessionLatinStreak + 1);
-        if (pageState) {
-          pageState.latinHits = (pageState.latinHits || 0) + 1;
-          if (pageState.latinHits >= 2) {
-            pageState.lockedRecKind = "en";
+        if (sourceLang === "auto") {
+          sessionLatinStreak = Math.min(8, sessionLatinStreak + 1);
+          if (pageState) {
+            pageState.latinHits = (pageState.latinHits || 0) + 1;
+            if (pageState.latinHits >= 2) {
+              pageState.lockedRecKind = "en";
+            }
           }
         }
       }

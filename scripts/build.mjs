@@ -10,6 +10,8 @@ const entries = [
   ["background", "src/background/main.js"],
   ["popup", "src/popup/main.js"],
   ["offscreen", "src/offscreen/ocr.js"],
+  ["sidepanel", "src/sidepanel/main.js"],
+  ["reader", "src/reader/main.js"],
 ];
 
 await rm(outdir, { recursive: true, force: true });

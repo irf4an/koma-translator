@@ -6,12 +6,17 @@
   "minimum_chrome_version": "116",
   "permissions": [
     "storage",
+    "unlimitedStorage",
     "contextMenus",
     "activeTab",
     "scripting",
     "offscreen",
-    "declarativeNetRequest"
+    "declarativeNetRequest",
+    "sidePanel"
   ],
+  "side_panel": {
+    "default_path": "src/sidepanel/sidepanel.html"
+  },
   "host_permissions": ["<all_urls>"],
   "background": {
     "service_worker": "dist/background.bundle.js"
@@ -35,6 +40,10 @@
     "toggle-translation": {
       "suggested_key": { "default": "Alt+T" },
       "description": "Toggle translation for the current site"
+    },
+    "open-sites-sidebar": {
+      "suggested_key": { "default": "Alt+B" },
+      "description": "Open Comic Sites Sidebar"
     }
   },
   "content_scripts": [

@@ -1,5 +1,5 @@
 // Overlay bubbles drawn on top of each detected image, plus the status badge.
-import { PREFERENCE_KEY, SOURCE_LANGS, STATUS, TARGET_LANGS } from "../shared/consts.js";
+import { PREFERENCE_KEY, STATUS, TARGET_LANGS } from "../shared/consts.js";
 import { t } from "../shared/i18n.js";
 import { normalizeUiTheme, UI_THEME_CSS } from "../shared/ui-theme.js";
 import { resolveBubbleOverlaps } from "./layout.js";
@@ -314,6 +314,82 @@ const CSS = `${UI_THEME_CSS}
   color: var(--mt-ui-accent);
   font-weight: 750;
 }
+.mt-drawer-offline {
+  border-top: 1px solid var(--mt-ui-ink);
+  margin-top: 4px;
+  padding-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.mt-drawer-offline-status {
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--mt-ui-muted);
+  line-height: 1.3;
+  word-break: break-word;
+}
+.mt-drawer-offline-status[data-error="1"] {
+  color: var(--mt-ui-accent);
+}
+.mt-drawer-progress {
+  width: 100%;
+  height: 6px;
+  background: var(--mt-ui-wash);
+  border: 1px solid var(--mt-ui-ink);
+  overflow: hidden;
+  box-sizing: border-box;
+}
+.mt-drawer-progress-fill {
+  height: 100%;
+  width: 0%;
+  background: var(--mt-ui-accent);
+  transition: width .15s ease;
+}
+.mt-drawer-btn-row {
+  display: flex;
+  gap: 5px;
+}
+.mt-drawer-btn {
+  all: unset;
+  box-sizing: border-box;
+  flex: 1;
+  min-height: 30px;
+  padding: 5px 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--mt-ui-ink);
+  background: var(--mt-ui-surface);
+  border: 1px solid var(--mt-ui-ink);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+.mt-drawer-btn:hover { background: var(--mt-ui-wash); }
+.mt-drawer-btn:disabled { opacity: 0.55; cursor: wait; }
+.mt-drawer-btn--primary {
+  background: var(--mt-ui-accent);
+  color: var(--mt-ui-surface);
+  border-color: var(--mt-ui-ink);
+}
+.mt-drawer-btn--primary:hover {
+  background: var(--mt-ui-accent);
+  filter: brightness(0.92);
+}
+.mt-drawer-btn--library {
+  width: 100%;
+  flex: none;
+  min-height: 28px;
+  font-size: 10.5px;
+  color: var(--mt-ui-ink);
+  background: var(--mt-ui-wash);
+}
+.mt-drawer-btn--library:hover { background: var(--mt-ui-surface); }
 .mt-drawer-tab {
   all: unset;
   box-sizing: border-box;
@@ -324,8 +400,10 @@ const CSS = `${UI_THEME_CSS}
   justify-content: center;
   background: var(--mt-ui-accent);
   color: var(--mt-ui-surface);
-  font: 13px/1 Impact, "Arial Narrow", sans-serif;
-  letter-spacing: 0.12em;
+  font: 800 11.5px/1 system-ui, -apple-system, "Segoe UI", sans-serif;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  -webkit-font-smoothing: antialiased;
   writing-mode: vertical-rl;
   text-orientation: mixed;
   border: 2px solid var(--mt-ui-ink);
@@ -338,7 +416,7 @@ const CSS = `${UI_THEME_CSS}
 .mt-drawer-tab:hover { filter: brightness(0.92); }
 .mt-drawer-tab:focus-visible { outline-offset: -4px; outline-color: var(--mt-ui-surface); }
 @media (prefers-reduced-motion: reduce) {
-  .mt-drawer, .mt-drawer-tab { transition: none; }
+  .mt-drawer, .mt-drawer-tab, .mt-drawer-progress-fill { transition: none; }
 }
 `;
 
@@ -1004,121 +1082,172 @@ export function createImageActions(
   };
 }
 
+const MAX_WEBP_DIM = 16383;
+
+function formatDrawerMb(bytes) {
+  const value = Number(bytes) || 0;
+  if (value <= 0) return "0 MB";
+  const mb = value / (1024 * 1024);
+  if (mb < 0.1) return "0.1 MB";
+  return `${mb.toFixed(1)} MB`;
+}
+
 export async function renderTranslatedImageBlob(
   baseSource,
   inpaintImg,
   entries,
-  { sourceWidth, sourceHeight, fontFamily, fontSizeOverride = "auto" },
-) {
-  const canvas = document.createElement("canvas");
-  canvas.width = sourceWidth;
-  canvas.height = sourceHeight;
-  const ctx = canvas.getContext("2d");
-  ctx.drawImage(baseSource, 0, 0, sourceWidth, sourceHeight);
-  if (inpaintImg) {
-    ctx.drawImage(inpaintImg, 0, 0, sourceWidth, sourceHeight);
-  }
-  ctx.textAlign = "center";
-  ctx.textBaseline = "middle";
-
-  const normalizedEntries = entries.map((entry) => ({
-    ...entry,
-    width: Math.max(20, entry.width),
-    height: Math.max(16, entry.height),
-  }));
-  const isManualFs =
-    typeof fontSizeOverride === "number" && Number.isFinite(fontSizeOverride) && fontSizeOverride >= 8;
-  const layouts = layoutPageBubbles(normalizedEntries, {
-    ctx,
+  {
+    sourceWidth,
+    sourceHeight,
     fontFamily,
-    fontSizeOverride,
-    getPad: (entry) => {
-      const hasContour = Array.isArray(entry.contour) && entry.contour.length >= 3;
-      if (isManualFs || (inpaintImg && entry.width <= 75)) return { padX: 0, padY: 0 };
-      return {
-        padX: hasContour ? 1 : inpaintImg ? 2 : 5,
-        padY: hasContour ? 1 : inpaintImg ? 2 : 4,
-      };
-    },
-  });
+    fontSizeOverride = "auto",
+    mimeType = "image/png",
+    quality,
+  } = {},
+) {
+  const srcW = Math.max(1, Math.round(Number(sourceWidth) || 0));
+  const srcH = Math.max(1, Math.round(Number(sourceHeight) || 0));
+  const needsClamp = mimeType === "image/webp" && Math.max(srcW, srcH) > MAX_WEBP_DIM;
+  const clampScale = needsClamp ? MAX_WEBP_DIM / Math.max(srcW, srcH) : 1;
+  const outWidth = needsClamp ? Math.max(1, Math.round(srcW * clampScale)) : srcW;
+  const outHeight = needsClamp ? Math.max(1, Math.round(srcH * clampScale)) : srcH;
 
-  for (let idx = 0; idx < normalizedEntries.length; idx++) {
-    const entry = normalizedEntries[idx];
-    const text = (entry.translated || entry.text || "").trim();
-    if (!text) continue;
-    const x = entry.x;
-    const y = entry.y;
-    const w = entry.width;
-    const h = entry.height;
-    const style = entry.style || "normal";
-
-    if (!inpaintImg) {
-      ctx.fillStyle = style === "inverted" ? "#111111" : "#ffffff";
-      ctx.fillRect(x, y, w, h);
-    }
-
-    const layout = layouts[idx];
-
-    const bestSize = layout.fontSize;
-    const lineH = bestSize * layout.lineHeight;
-    const bestLines = layout.lines;
-    const isSfx = style === "sfx";
-    const angleDeg = Number(entry.angleDeg) || 0;
-    const centerY = isSfx ? y + h / 2 : y + h * layout.opticalCenterY;
-    const startY = centerY - ((bestLines.length - 1) * lineH) / 2;
-    ctx.font = `${layout.fontStyle} ${layout.fontWeight} ${bestSize}px ${fontFamily}`;
-
-    ctx.save();
-    if (Math.abs(angleDeg) >= 2.5) {
-      ctx.translate(x + w / 2, centerY);
-      ctx.rotate((angleDeg * Math.PI) / 180);
-      ctx.translate(-(x + w / 2), -centerY);
-    }
-    for (let i = 0; i < bestLines.length; i++) {
-      const ly = startY + i * lineH;
-      const cx = x + w / 2 + (isSfx ? 0 : bestLines[i].centerOffsetPx || 0);
-      const lineText = bestLines[i].text;
-      if (style === "sfx") {
-        ctx.lineJoin = "round";
-        ctx.lineWidth = Math.max(4, bestSize * 0.24);
-        ctx.strokeStyle = "#ffffff";
-        ctx.strokeText(lineText, cx, ly);
-        ctx.fillStyle = entry.color || "#0d0d0d";
-        ctx.fillText(lineText, cx, ly);
-      } else if (style === "outlined") {
-        ctx.lineWidth = Math.max(3, bestSize * 0.16);
-        ctx.lineJoin = "round";
-        ctx.strokeStyle = "#111111";
-        ctx.strokeText(lineText, cx, ly);
-        ctx.fillStyle = "#ffffff";
-        ctx.fillText(lineText, cx, ly);
-      } else if (style === "halo") {
-        ctx.lineWidth = Math.max(3.5, bestSize * 0.22);
-        ctx.lineJoin = "round";
-        ctx.strokeStyle = "#ffffff";
-        ctx.strokeText(lineText, cx, ly);
-        ctx.fillStyle = entry.color || "#0d0d0d";
-        ctx.fillText(lineText, cx, ly);
-      } else if (style === "inverted") {
-        ctx.fillStyle = "#ffffff";
-        ctx.fillText(lineText, cx, ly);
-      } else {
-        ctx.fillStyle = entry.color || "#0d0d0d";
-        ctx.fillText(lineText, cx, ly);
-      }
-    }
-    ctx.restore();
+  const canvas = document.createElement("canvas");
+  canvas.width = outWidth;
+  canvas.height = outHeight;
+  const ctx = canvas.getContext("2d");
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  ctx.save();
+  if (needsClamp) {
+    ctx.scale(outWidth / srcW, outHeight / srcH);
   }
+  ctx.drawImage(baseSource, 0, 0, srcW, srcH);
+  if (inpaintImg) {
+    ctx.drawImage(inpaintImg, 0, 0, srcW, srcH);
+  }
+
+  const rawEntries = Array.isArray(entries) ? entries : [];
+  if (rawEntries.length > 0) {
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+
+    const normalizedEntries = rawEntries.map((entry) => ({
+      ...entry,
+      width: Math.max(20, entry.width),
+      height: Math.max(16, entry.height),
+    }));
+    const isManualFs =
+      typeof fontSizeOverride === "number" && Number.isFinite(fontSizeOverride) && fontSizeOverride >= 8;
+    const layouts = layoutPageBubbles(normalizedEntries, {
+      ctx,
+      fontFamily,
+      fontSizeOverride,
+      getPad: (entry) => {
+        const hasContour = Array.isArray(entry.contour) && entry.contour.length >= 3;
+        if (isManualFs || (inpaintImg && entry.width <= 75)) return { padX: 0, padY: 0 };
+        return {
+          padX: hasContour ? 1 : inpaintImg ? 2 : 5,
+          padY: hasContour ? 1 : inpaintImg ? 2 : 4,
+        };
+      },
+    });
+
+    for (let idx = 0; idx < normalizedEntries.length; idx++) {
+      const entry = normalizedEntries[idx];
+      const text = (entry.translated || entry.text || "").trim();
+      if (!text) continue;
+      const x = entry.x;
+      const y = entry.y;
+      const w = entry.width;
+      const h = entry.height;
+      const style = entry.style || "normal";
+
+      if (!inpaintImg) {
+        ctx.fillStyle = style === "inverted" ? "#111111" : "#ffffff";
+        ctx.fillRect(x, y, w, h);
+      }
+
+      const layout = layouts[idx];
+
+      const bestSize = layout.fontSize;
+      const lineH = bestSize * layout.lineHeight;
+      const bestLines = layout.lines;
+      const isSfx = style === "sfx";
+      const angleDeg = Number(entry.angleDeg) || 0;
+      const centerY = isSfx ? y + h / 2 : y + h * layout.opticalCenterY;
+      const startY = centerY - ((bestLines.length - 1) * lineH) / 2;
+      ctx.font = `${layout.fontStyle} ${layout.fontWeight} ${bestSize}px ${fontFamily}`;
+
+      ctx.save();
+      if (Math.abs(angleDeg) >= 2.5) {
+        ctx.translate(x + w / 2, centerY);
+        ctx.rotate((angleDeg * Math.PI) / 180);
+        ctx.translate(-(x + w / 2), -centerY);
+      }
+      for (let i = 0; i < bestLines.length; i++) {
+        const ly = startY + i * lineH;
+        const cx = x + w / 2 + (isSfx ? 0 : bestLines[i].centerOffsetPx || 0);
+        const lineText = bestLines[i].text;
+        if (style === "sfx") {
+          ctx.lineJoin = "round";
+          ctx.lineWidth = Math.max(4, bestSize * 0.24);
+          ctx.strokeStyle = "#ffffff";
+          ctx.strokeText(lineText, cx, ly);
+          ctx.fillStyle = entry.color || "#0d0d0d";
+          ctx.fillText(lineText, cx, ly);
+        } else if (style === "outlined") {
+          ctx.lineWidth = Math.max(3, bestSize * 0.16);
+          ctx.lineJoin = "round";
+          ctx.strokeStyle = "#111111";
+          ctx.strokeText(lineText, cx, ly);
+          ctx.fillStyle = "#ffffff";
+          ctx.fillText(lineText, cx, ly);
+        } else if (style === "halo") {
+          ctx.lineWidth = Math.max(3.5, bestSize * 0.22);
+          ctx.lineJoin = "round";
+          ctx.strokeStyle = "#ffffff";
+          ctx.strokeText(lineText, cx, ly);
+          ctx.fillStyle = entry.color || "#0d0d0d";
+          ctx.fillText(lineText, cx, ly);
+        } else if (style === "inverted") {
+          ctx.fillStyle = "#ffffff";
+          ctx.fillText(lineText, cx, ly);
+        } else {
+          ctx.fillStyle = entry.color || "#0d0d0d";
+          ctx.fillText(lineText, cx, ly);
+        }
+      }
+      ctx.restore();
+    }
+  }
+  ctx.restore();
 
   return new Promise((resolve, reject) => {
-    canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error("PNG export failed"))), "image/png");
+    const onBlob = (blob) => (blob ? resolve(blob) : reject(new Error(`${mimeType} export failed`)));
+    if (quality !== undefined) {
+      canvas.toBlob(onBlob, mimeType, quality);
+    } else {
+      canvas.toBlob(onBlob, mimeType);
+    }
   });
 }
 
 export function createSideDrawer(
   root,
   settings,
-  { onFromChange, onToChange, onViewChange, onFontSizeChange },
+  {
+    onToChange,
+    onViewChange,
+    onFontSizeChange,
+    onOfflineDownload = () => {},
+    onOfflineCancel = () => {},
+    onOfflineResume = () => {},
+    onOfflineRead = () => {},
+    onOfflineExportCbz = () => {},
+    onOfflineClear = () => {},
+    onOpenLibrary = () => {},
+  } = {},
 ) {
   const drawer = document.createElement("aside");
   drawer.className = "mt-drawer";
@@ -1151,12 +1280,6 @@ export function createSideDrawer(
     return { wrap, title, select };
   };
 
-  const fromField = makeSelectField(
-    "drawerFrom",
-    SOURCE_LANGS,
-    settings[PREFERENCE_KEY.FROM_LANG],
-    onFromChange,
-  );
   const toField = makeSelectField(
     "drawerTo",
     TARGET_LANGS,
@@ -1219,7 +1342,136 @@ export function createSideDrawer(
   sizeLabelRow.append(sizeLabel, sizeReadout);
   sizeWrap.append(sizeLabelRow, range, ticks);
 
-  card.append(fromField.wrap, toField.wrap, viewField.wrap, sizeWrap);
+  const offlineWrap = document.createElement("div");
+  offlineWrap.className = "mt-drawer-offline";
+  const offlineTitle = document.createElement("span");
+  offlineTitle.className = "mt-drawer-label";
+  offlineTitle.textContent = t("offlineChapter");
+  const offlineStatus = document.createElement("div");
+  offlineStatus.className = "mt-drawer-offline-status";
+  offlineStatus.hidden = true;
+  const offlineProgress = document.createElement("div");
+  offlineProgress.className = "mt-drawer-progress";
+  offlineProgress.hidden = true;
+  const offlineProgressFill = document.createElement("div");
+  offlineProgressFill.className = "mt-drawer-progress-fill";
+  offlineProgress.appendChild(offlineProgressFill);
+  const offlineActions = document.createElement("div");
+  offlineActions.className = "mt-drawer-btn-row";
+  const libraryBtn = document.createElement("button");
+  libraryBtn.type = "button";
+  libraryBtn.className = "mt-drawer-btn mt-drawer-btn--library";
+  libraryBtn.addEventListener("click", (event) => {
+    event.preventDefault();
+    onOpenLibrary?.();
+  });
+  offlineWrap.append(offlineTitle, offlineStatus, offlineProgress, offlineActions, libraryBtn);
+
+  let offlineState = {
+    status: "idle",
+    phase: "",
+    completedPages: 0,
+    pageCount: 0,
+    totalBytes: 0,
+    error: "",
+    libraryCount: 0,
+    libraryBytes: 0,
+  };
+
+  const makeOfflineButton = (label, { primary = false, action = "", onClick } = {}) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = primary ? "mt-drawer-btn mt-drawer-btn--primary" : "mt-drawer-btn";
+    if (action) btn.dataset.offlineAction = action;
+    btn.textContent = label;
+    btn.addEventListener("click", (event) => {
+      event.preventDefault();
+      onClick?.();
+    });
+    return btn;
+  };
+
+  const renderOffline = () => {
+    const st = offlineState;
+    offlineTitle.textContent = t("offlineChapter");
+    offlineActions.textContent = "";
+    offlineStatus.dataset.error = st.error ? "1" : "0";
+    offlineStatus.title = st.error || "";
+
+    if (st.status === "downloading") {
+      if (st.phase === "scanning" || st.pageCount === 0) {
+        offlineStatus.textContent =
+          st.pageCount > 0 ? `${t("offlineScanning")} (${st.pageCount})` : t("offlineScanning");
+        offlineProgressFill.style.width = "12%";
+      } else {
+        offlineStatus.textContent = `${t("offlineDownloading")} ${st.completedPages} / ${st.pageCount}`;
+        const pct = Math.min(100, Math.round((st.completedPages / st.pageCount) * 100));
+        offlineProgressFill.style.width = `${pct}%`;
+      }
+      offlineStatus.hidden = false;
+      offlineProgress.hidden = false;
+      offlineActions.append(
+        makeOfflineButton(t("offlineCancel"), { action: "cancel", onClick: onOfflineCancel }),
+      );
+    } else if (st.status === "partial") {
+      offlineProgress.hidden = true;
+      const baseText = `${st.completedPages} / ${st.pageCount} ${t("offlineSavedShort")}`;
+      offlineStatus.textContent = st.error ? `${baseText} · ${st.error}` : baseText;
+      offlineStatus.hidden = false;
+      offlineActions.append(
+        makeOfflineButton(t("offlineResume"), { primary: true, action: "resume", onClick: onOfflineResume }),
+        makeOfflineButton(t("offlineRead"), { action: "read", onClick: onOfflineRead }),
+        makeOfflineButton(t("offlineClear"), { action: "clear", onClick: onOfflineClear }),
+      );
+    } else if (st.status === "complete") {
+      offlineProgress.hidden = true;
+      const pageTotal = st.pageCount || st.completedPages;
+      offlineStatus.textContent = `${t("offlineSavedBadge")} · ${pageTotal}p · ${formatDrawerMb(st.totalBytes)}`;
+      offlineStatus.hidden = false;
+      offlineActions.append(
+        makeOfflineButton(t("offlineRead"), { primary: true, action: "read", onClick: onOfflineRead }),
+        makeOfflineButton(t("offlineExportCbz"), { action: "export-cbz", onClick: onOfflineExportCbz }),
+        makeOfflineButton(t("offlineClear"), { action: "clear", onClick: onOfflineClear }),
+      );
+    } else {
+      offlineProgress.hidden = true;
+      if (st.error) {
+        offlineStatus.textContent = st.error;
+        offlineStatus.hidden = false;
+      } else {
+        offlineStatus.textContent = "";
+        offlineStatus.hidden = true;
+      }
+      offlineActions.append(
+        makeOfflineButton(t("offlineDownload"), { primary: true, action: "download", onClick: onOfflineDownload }),
+      );
+    }
+
+    libraryBtn.textContent = `${t("offlineLibraryShort")} (${st.libraryCount} · ${formatDrawerMb(st.libraryBytes)})`;
+  };
+
+  const setOfflineState = (nextState = {}) => {
+    const rawStatus = nextState?.status;
+    const status =
+      rawStatus === "downloading" || rawStatus === "partial" || rawStatus === "complete"
+        ? rawStatus
+        : "idle";
+    offlineState = {
+      status,
+      phase: nextState?.phase ? String(nextState.phase) : "",
+      completedPages: Math.max(0, Number(nextState?.completedPages) || 0),
+      pageCount: Math.max(0, Number(nextState?.pageCount) || 0),
+      totalBytes: Math.max(0, Number(nextState?.totalBytes) || 0),
+      error: nextState?.error ? String(nextState.error) : "",
+      libraryCount: Math.max(0, Number(nextState?.libraryCount) || 0),
+      libraryBytes: Math.max(0, Number(nextState?.libraryBytes) || 0),
+    };
+    renderOffline();
+  };
+
+  renderOffline();
+
+  card.append(toField.wrap, viewField.wrap, sizeWrap, offlineWrap);
 
   const tab = document.createElement("button");
   tab.type = "button";
@@ -1245,9 +1497,9 @@ export function createSideDrawer(
 
   return {
     setTheme,
+    setOfflineState,
     sync(nextSettings, viewMode) {
       if (nextSettings) {
-        fromField.select.value = nextSettings[PREFERENCE_KEY.FROM_LANG];
         toField.select.value = nextSettings[PREFERENCE_KEY.TO_LANG];
         syncSliderDisplay(nextSettings[PREFERENCE_KEY.FONT_SIZE]);
         setTheme(nextSettings[PREFERENCE_KEY.UI_THEME]);
@@ -1255,7 +1507,6 @@ export function createSideDrawer(
       if (viewMode) viewField.select.value = viewMode;
     },
     refreshLabels() {
-      fromField.title.textContent = t("drawerFrom");
       toField.title.textContent = t("drawerTo");
       viewField.title.textContent = t("drawerView");
       viewField.select.options[0].textContent = t("viewTranslated");
@@ -1266,6 +1517,7 @@ export function createSideDrawer(
       tab.title = t("popupTitle");
       const val = Number(range.value);
       syncSliderDisplay(val <= 7 ? "auto" : val);
+      renderOffline();
     },
     hide() {
       drawer.hidden = true;

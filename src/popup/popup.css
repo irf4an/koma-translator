@@ -35,7 +35,7 @@ button:disabled { cursor: wait; opacity: 0.55; }
   gap: 8px;
   flex: none;
   min-height: 84px;
-  padding: 10px 17px;
+  padding: 10px 14px;
   overflow: hidden;
   border-bottom: 2px solid var(--mt-ui-ink);
   background: var(--mt-ui-header);
@@ -255,6 +255,43 @@ button:disabled { cursor: wait; opacity: 0.55; }
 }
 .btn-test { background: var(--mt-ui-ink); color: var(--mt-ui-surface); border-radius: 4px; }
 .secondary { display: flex; align-items: center; justify-content: center; gap: 7px; }
+.library-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 1px solid var(--mt-ui-ink);
+  background: var(--mt-ui-surface);
+  color: var(--mt-ui-ink);
+  font-size: 12px;
+  font-weight: 750;
+  text-align: left;
+}
+.library-row-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.library-row-main .ico svg { width: 15px; height: 15px; }
+.library-row-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.library-row-meta {
+  flex: none;
+  padding: 2px 6px;
+  border: 1px solid var(--mt-ui-ink);
+  background: var(--mt-ui-wash);
+  color: var(--mt-ui-muted);
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
 .byok-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .byok-link { font-size: 12px; color: var(--mt-ui-accent); font-weight: 750; text-underline-offset: 2px; }
 .byok-glossary-wrap { display: flex; flex-direction: column; gap: 4px; padding-top: 4px; border-top: 1px dashed var(--mt-ui-border, #00000033); }
@@ -296,4 +333,4 @@ button:disabled { cursor: wait; opacity: 0.55; }
 .tab .ico svg { width: 17px; height: 17px; }
 .tab.is-active { background: var(--mt-ui-active); color: var(--mt-ui-surface); }
 .tab:focus-visible { outline-offset: -4px; outline-color: currentColor; }
-.tab:hover, .secondary:hover, .theme-option:hover { filter: brightness(0.96); }
+.tab:hover, .secondary:hover, .library-row:hover, .theme-option:hover { filter: brightness(0.96); }

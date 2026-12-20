@@ -1,0 +1,1610 @@
+// Chapter metadata/lazy-URL helpers + offline chapter downloader orchestration.
+import {
+  MESSAGE,
+  PREFERENCE_KEY,
+  MIN_LENGTH_OF_IMAGE,
+  MIN_LENGTH_OF_IMAGE_MOBILE,
+} from "../shared/consts.js";
+import { normalizeChapterId, blobToBase64, base64ToBlob } from "../shared/chapter-db.js";
+import { buildCbzBlob, sanitizeCbzFilename } from "../shared/cbz.js";
+import { extractPageCoverUrl } from "../shared/cover-fetcher.js";
+import { t } from "../shared/i18n.js";
+import {
+  isDecorativeHref,
+  isCardOrChromeMeta,
+  isReaderContainerMeta,
+  filterCardGridItems,
+} from "./chapter-gate.js";
+import { collectAllTargets, targetSignature } from "./detect.js";
+import { downscale, toDataUrl, isCanvasPopulated } from "./image.js";
+import { renderTranslatedImageBlob, resolveFontFamily } from "./overlay.js";
+import { translateTexts, translateTextsWithByok } from "./translate.js";
+
+const MAX_WEBP_DIM = 16383;
+const COVER_MAX_WIDTH = 280;
+const DOWNLOAD_PACE_LOCAL_MS = 120;
+const DOWNLOAD_PACE_LLM_MS = 350;
+const MAX_TRANSLATE_RETRIES = 3;
+
+const CHAPTER_TEXT_RE = /\b(chapter|chap|ch\.?|episode|ep\.?|bab)\s*#?\s*(\d+(?:[.-]\d+)?)\b/i;
+const CHAPTER_SUFFIX_RE =
+  /\s*[-–—|•:]?\s*\b(?:chapter|chap|ch\.?|episode|ep\.?|bab)\s*#?\s*\d+(?:[.-]\d+)?(?:\s*[:\-–—|•(\[].*|\s+.*)?$/i;
+const CHAPTER_ONLY_RE =
+  /^(?:read\s+)?(?:chapter|chap|ch\.?|episode|ep\.?|bab)\s*#?\s*\d+(?:[.-]\d+)?(?:\s*[:\-–—|•(\[].*|\s+.*)?$/i;
+const GENERIC_BREADCRUMB_RE =
+  /^(?:home|index|manga|manhwa|manhua|comic|comics|webtoon|webtoons|series|titles|genres?|browse|all|reader)$/i;
+const SITE_BRAND_RE =
+  /\b(?:mangadex|mangaplus|webtoon|webtoons|asura|flame\s*scans|reaper\s*scans|luminous\s*scans|comick|bato|mangakakalot|manganato|mangabat|read\s+manga\s+online|manga\s+reader|free\s+manga)\b/i;
+const PLACEHOLDER_URL_RE =
+  /(?:^|\/)(?:blank|spacer|loading|placeholder|transparent|pixel|1x1|dummy|spinner|loader)\.(?:gif|png|jpg|jpeg|webp|svg)(?:$|[?#])/i;
+
+function formatChapterLabel(keyword, num) {
+  const kw = String(keyword || "").toLowerCase();
+  if (kw.startsWith("ep")) return `Episode ${num}`;
+  return `Chapter ${num}`;
+}
+
+function cleanSiteSuffixFromTitle(raw) {
+  let text = String(raw || "").replace(/\s+/g, " ").trim();
+  if (!text) return "";
+  text = text.replace(/^read\s+/i, "").trim();
+  const parts = text.split(/\s+[|—–]\s+|\s+-\s+/).map((p) => p.trim()).filter(Boolean);
+  if (parts.length >= 2) {
+    const filtered = parts.filter((part, idx) => {
+      if (idx === parts.length - 1 && SITE_BRAND_RE.test(part)) return false;
+      if (idx === parts.length - 1 && /\b(?:online|raw|english|scan|scans)\b/i.test(part) && parts.length > 1) {
+        return false;
+      }
+      return true;
+    });
+    if (filtered.length) text = filtered.join(" - ");
+  }
+  return text.trim();
+}
+
+function stripChapterFromTitle(raw) {
+  return String(raw || "")
+    .replace(CHAPTER_SUFFIX_RE, "")
+    .replace(/\s*[-–—|•:]+\s*$/, "")
+    .replace(/^read\s+/i, "")
+    .replace(/\s+(?:online|raw)\s*$/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function titleFromUrlSlug(urlString) {
+  if (!urlString) return { slugTitle: "", hostFallback: "" };
+  try {
+    const parsed = new URL(urlString);
+    const segments = parsed.pathname
+      .split("/")
+      .map((s) => decodeURIComponent(s).trim())
+      .filter(Boolean);
+    const seriesContainers = new Set([
+      "manga", "mangas", "manhwa", "manhua", "comic", "comics",
+      "series", "title", "titles", "webtoon", "webtoons",
+    ]);
+    const skip = new Set([
+      "en", "id", "ja", "jp", "ko", "kr", "zh", "read", "reader", "viewer",
+      "chapter", "chapters", "ch", "episode", "episodes", "ep",
+      ...seriesContainers,
+    ]);
+    const chapterSegRe = /^(?:chapter|chap|ch|episode|ep|bab)[-_.]?\d+/i;
+    const explicitChapterIdx = segments.findIndex((seg) => chapterSegRe.test(seg));
+    let candidate = "";
+    let numericCandidate = "";
+    for (let i = 0; i < segments.length; i += 1) {
+      const seg = segments[i];
+      if (skip.has(seg.toLowerCase())) continue;
+      if (chapterSegRe.test(seg)) break;
+      if (/^[0-9a-f]{8}-[0-9a-f-]{12,}$/i.test(seg)) continue;
+      if (/^\d+(?:[.-]\d+)?$/.test(seg)) {
+        const prevSeg = i > 0 ? segments[i - 1].toLowerCase() : "";
+        const followsContainer = seriesContainers.has(prevSeg);
+        const beforeExplicitChapter = explicitChapterIdx !== -1 && i < explicitChapterIdx;
+        if (beforeExplicitChapter || followsContainer) {
+          numericCandidate = seg;
+        }
+        continue;
+      }
+      candidate = seg;
+    }
+    const chosen = candidate || numericCandidate;
+    const slugTitle = chosen
+      ? chosen
+          .replace(/[-_]+/g, " ")
+          .replace(/\s+/g, " ")
+          .trim()
+          .replace(/\b\w/g, (c) => c.toUpperCase())
+      : "";
+    return { slugTitle, hostFallback: parsed.hostname || "" };
+  } catch {
+    return { slugTitle: "", hostFallback: "" };
+  }
+}
+
+export function extractChapterMetadata({
+  titleTag = "",
+  h1Text = "",
+  breadcrumbTexts = [],
+  url = "",
+} = {}) {
+  const crumbs = Array.isArray(breadcrumbTexts)
+    ? breadcrumbTexts.map((c) => String(c || "").replace(/\s+/g, " ").trim()).filter(Boolean)
+    : [];
+  const h1 = String(h1Text || "").replace(/\s+/g, " ").trim();
+  const docTitle = String(titleTag || "").replace(/\s+/g, " ").trim();
+
+  let chapterLabel = "";
+  const labelSources = [h1, ...crumbs.slice().reverse(), docTitle];
+  for (const src of labelSources) {
+    if (!src) continue;
+    const match = CHAPTER_TEXT_RE.exec(src);
+    if (match) {
+      chapterLabel = formatChapterLabel(match[1], match[2]);
+      break;
+    }
+  }
+
+  if (!chapterLabel && url) {
+    try {
+      const parsed = new URL(url, "https://example.invalid");
+      for (const key of ["episode", "episode_no", "ep", "chapter", "chapter_id", "ch"]) {
+        const val = parsed.searchParams.get(key);
+        if (val && /^\d+(?:[.-]\d+)?$/.test(val.trim())) {
+          chapterLabel = formatChapterLabel(key, val.trim());
+          break;
+        }
+      }
+      if (!chapterLabel) {
+        const pathMatch =
+          /(?:^|[/_-])(chapter|chap|ch|episode|ep)[-_.]?(\d+(?:[.-]\d+)?)(?:\/|$)/i.exec(
+            parsed.pathname,
+          ) ||
+          /\/(?:manga|comic|series|title|webtoon|manhwa|manhua)\/[^/]+\/(?:v\d+\/)?(?:c|ch|ep)?[-_.]?(\d+(?:[.-]\d+)?)\/?$/i.exec(
+            parsed.pathname,
+          );
+        if (pathMatch) {
+          if (pathMatch.length >= 3) {
+            chapterLabel = formatChapterLabel(pathMatch[1], pathMatch[2]);
+          } else if (pathMatch[1]) {
+            chapterLabel = `Chapter ${pathMatch[1]}`;
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed URLs.
+    }
+  }
+
+  let title = "";
+  if (h1 && !CHAPTER_ONLY_RE.test(h1)) {
+    const cleanedH1 = stripChapterFromTitle(h1);
+    if (cleanedH1 && !GENERIC_BREADCRUMB_RE.test(cleanedH1)) {
+      title = cleanedH1;
+    }
+  }
+
+  if (!title && docTitle) {
+    const cleanedDoc = cleanSiteSuffixFromTitle(docTitle);
+    const segments = cleanedDoc.split(/\s+[|—–]\s+|\s+-\s+/).map((s) => s.trim()).filter(Boolean);
+    for (const seg of segments) {
+      if (CHAPTER_ONLY_RE.test(seg)) continue;
+      const stripped = stripChapterFromTitle(seg);
+      if (stripped && !GENERIC_BREADCRUMB_RE.test(stripped) && !SITE_BRAND_RE.test(stripped)) {
+        title = stripped;
+        break;
+      }
+    }
+    if (!title) {
+      const strippedWhole = stripChapterFromTitle(cleanedDoc);
+      if (strippedWhole && !GENERIC_BREADCRUMB_RE.test(strippedWhole)) {
+        title = strippedWhole;
+      }
+    }
+  }
+
+  if (!title && crumbs.length) {
+    const chapterIdx = crumbs.findIndex((c) => CHAPTER_TEXT_RE.test(c));
+    const searchOrder =
+      chapterIdx > 0
+        ? crumbs.slice(0, chapterIdx).reverse()
+        : crumbs.slice().reverse();
+    for (const crumb of searchOrder) {
+      if (GENERIC_BREADCRUMB_RE.test(crumb) || CHAPTER_ONLY_RE.test(crumb)) continue;
+      const stripped = stripChapterFromTitle(crumb);
+      if (stripped && !GENERIC_BREADCRUMB_RE.test(stripped)) {
+        title = stripped;
+        break;
+      }
+    }
+  }
+
+  if (!title && url) {
+    const { slugTitle, hostFallback } = titleFromUrlSlug(url);
+    title = slugTitle || hostFallback;
+  }
+
+  return {
+    title: title || "Untitled",
+    chapterLabel,
+  };
+}
+
+function readAttr(node, name) {
+  if (!node) return "";
+  if (typeof node.getAttribute === "function") {
+    const val = node.getAttribute(name);
+    if (val != null && String(val).trim()) return String(val).trim();
+  }
+  if (node.attributes && typeof node.attributes === "object" && !Array.isArray(node.attributes)) {
+    const attrVal = node.attributes[name];
+    if (typeof attrVal === "string" && attrVal.trim()) return attrVal.trim();
+    if (attrVal && typeof attrVal.value === "string" && attrVal.value.trim()) return attrVal.value.trim();
+  }
+  if (name.startsWith("data-") && node.dataset) {
+    const camel = name
+      .slice(5)
+      .replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+    if (typeof node.dataset[camel] === "string" && node.dataset[camel].trim()) {
+      return node.dataset[camel].trim();
+    }
+  }
+  if (typeof node[name] === "string" && node[name].trim()) {
+    return node[name].trim();
+  }
+  return "";
+}
+
+function isPlaceholderImageUrl(raw) {
+  const value = String(raw || "").trim();
+  if (!value || value === "#" || value === "about:blank") return true;
+  if (/^javascript:/i.test(value)) return true;
+  if (/^data:image\/svg\+xml/i.test(value)) return true;
+  if (/^data:image\/gif/i.test(value) && value.length < 256) return true;
+  if (PLACEHOLDER_URL_RE.test(value)) return true;
+  return false;
+}
+
+function resolveImageCandidate(raw, baseUrl = "") {
+  const trimmed = String(raw || "").trim();
+  if (isPlaceholderImageUrl(trimmed)) return null;
+  if (/^(?:data|blob):/i.test(trimmed)) return trimmed;
+  try {
+    if (baseUrl) return new URL(trimmed, baseUrl).href;
+    return new URL(trimmed).href;
+  } catch {
+    return baseUrl ? null : trimmed;
+  }
+}
+
+function parseSrcsetCandidates(srcset) {
+  const input = String(srcset || "");
+  const candidates = [];
+  let i = 0;
+  const len = input.length;
+
+  while (i < len) {
+    while (i < len && (/\s/.test(input[i]) || input[i] === ",")) i += 1;
+    if (i >= len) break;
+
+    const urlStart = i;
+    while (i < len && !/\s/.test(input[i])) i += 1;
+    let url = input.slice(urlStart, i);
+
+    if (url.endsWith(",")) {
+      url = url.replace(/,+$/, "");
+      if (url) candidates.push({ url, desc: "" });
+      continue;
+    }
+
+    while (i < len && /\s/.test(input[i])) i += 1;
+
+    let desc = "";
+    if (i < len) {
+      const descStart = i;
+      let inParen = false;
+      while (i < len) {
+        const ch = input[i];
+        if (ch === "(") inParen = true;
+        else if (ch === ")" && inParen) inParen = false;
+        else if (ch === "," && !inParen) break;
+        i += 1;
+      }
+      desc = input.slice(descStart, i).trim();
+      if (i < len && input[i] === ",") i += 1;
+    }
+
+    if (url) candidates.push({ url, desc });
+  }
+
+  return candidates;
+}
+
+function pickSrcsetCandidate(srcset, baseUrl = "") {
+  const raw = String(srcset || "").trim();
+  if (!raw) return null;
+  const parts = parseSrcsetCandidates(raw);
+  let bestUrl = null;
+  let bestScore = -1;
+  for (let i = 0; i < parts.length; i += 1) {
+    const resolved = resolveImageCandidate(parts[i].url, baseUrl);
+    if (!resolved) continue;
+    let score = 0;
+    const desc = parts[i].desc.split(/\s+/)[0] || "";
+    if (/^\d+w$/i.test(desc)) score = Number.parseInt(desc, 10);
+    else if (/^[\d.]+x$/i.test(desc)) score = Number.parseFloat(desc) * 1000;
+    else score = i + 1;
+    if (score > bestScore) {
+      bestScore = score;
+      bestUrl = resolved;
+    }
+  }
+  return bestUrl;
+}
+
+export function extractLazyImageUrl(imgLike, baseUrl = "") {
+  if (!imgLike) return null;
+  const attrPriority = [
+    "data-src",
+    "data-original",
+    "data-lazy-src",
+    "data-url",
+    "data-lazy",
+    "data-cfsrc",
+    "data-image",
+    "data-img",
+    "data-page-src",
+    "data-full-src",
+    "data-hi-res-src",
+    "data-bg",
+    "data-background-image",
+  ];
+  for (const attr of attrPriority) {
+    const raw = readAttr(imgLike, attr);
+    const resolved = resolveImageCandidate(raw, baseUrl);
+    if (resolved) return resolved;
+  }
+  const srcsetRaw = readAttr(imgLike, "srcset") || readAttr(imgLike, "data-srcset");
+  const fromSrcset = pickSrcsetCandidate(srcsetRaw, baseUrl);
+  if (fromSrcset) return fromSrcset;
+
+  const parent = imgLike.parentElement;
+  if (parent && String(parent.tagName || "").toUpperCase() === "PICTURE") {
+    const sources = typeof parent.querySelectorAll === "function"
+      ? parent.querySelectorAll("source")
+      : Array.isArray(parent.children)
+        ? parent.children.filter((child) => String(child?.tagName || "").toUpperCase() === "SOURCE")
+        : [];
+    for (const source of sources) {
+      const picSrcset = readAttr(source, "data-srcset") || readAttr(source, "srcset");
+      const resolvedPic = pickSrcsetCandidate(picSrcset, baseUrl);
+      if (resolvedPic) return resolvedPic;
+    }
+  }
+
+  const currentSrc = typeof imgLike.currentSrc === "string" ? imgLike.currentSrc.trim() : "";
+  const resolvedCurrent = resolveImageCandidate(currentSrc, baseUrl);
+  if (resolvedCurrent) return resolvedCurrent;
+
+  const src = readAttr(imgLike, "src");
+  return resolveImageCandidate(src, baseUrl);
+}
+
+export function partitionTargetsForGridFilter(entries) {
+  const decodedLaidOut = [];
+  const unloadedOrUnlaidOut = [];
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    const target = entry?.target ?? entry;
+    const width = Number(entry?.width) || 0;
+    const height = Number(entry?.height) || 0;
+    const isDecoded = Boolean(
+      entry?.isDecoded !== undefined
+        ? entry.isDecoded
+        : target?.kind !== "img" ||
+          (target?.el?.complete && target.el.naturalWidth > 0 && target.el.naturalHeight > 0),
+    );
+    if (isDecoded && width >= 80 && height >= 80) {
+      decodedLaidOut.push(entry);
+    } else {
+      unloadedOrUnlaidOut.push(entry);
+    }
+  }
+  return { decodedLaidOut, unloadedOrUnlaidOut };
+}
+
+export function mergeDiscoveredTargets(existing, incoming) {
+  const list = [];
+  const byKey = new Map();
+  const byEl = new Map();
+
+  const register = (raw) => {
+    if (!raw) return;
+    const target = raw.target ?? raw;
+    const el = target?.el ?? null;
+    const rawUrl = String(target?.url || raw?.url || "").trim();
+    const url = rawUrl && !isPlaceholderImageUrl(rawUrl) ? rawUrl : "";
+    const orderTop = Number.isFinite(raw.orderTop) ? raw.orderTop : Number.isFinite(raw.top) ? raw.top : 0;
+    const orderLeft = Number.isFinite(raw.orderLeft) ? raw.orderLeft : Number.isFinite(raw.left) ? raw.left : 0;
+    const seq = Number.isFinite(raw.seq) ? raw.seq : list.length;
+
+    const urlKey = url ? `url:${url}` : null;
+    let found = urlKey ? byKey.get(urlKey) : null;
+    if (!found && el) found = byEl.get(el) || null;
+
+    if (found) {
+      if (url && !found.url) {
+        found.url = url;
+        found.target = { ...found.target, url };
+        byKey.set(`url:${url}`, found);
+      }
+      if (el) {
+        const oldEl = found.target?.el;
+        const oldConnected = Boolean(oldEl?.isConnected);
+        const newConnected = Boolean(el.isConnected);
+        const newDecoded = Boolean(el.complete && el.naturalWidth > 0 && el.naturalHeight > 0);
+        const oldDecoded = Boolean(oldEl?.complete && oldEl.naturalWidth > 0 && oldEl.naturalHeight > 0);
+        if ((!oldConnected && newConnected) || (!oldDecoded && newDecoded)) {
+          found.target = { ...found.target, el, url: found.url || url };
+          byEl.set(el, found);
+        }
+      }
+      if (orderTop < found.orderTop && orderTop > 0) found.orderTop = orderTop;
+      return;
+    }
+
+    const record = {
+      target: { ...target, url: url || target.url || "" },
+      url,
+      orderTop,
+      orderLeft,
+      seq,
+    };
+    list.push(record);
+    if (urlKey) byKey.set(urlKey, record);
+    if (el) byEl.set(el, record);
+  };
+
+  for (const item of Array.isArray(existing) ? existing : []) register(item);
+  for (const item of Array.isArray(incoming) ? incoming : []) register(item);
+
+  return list.sort((a, b) => {
+    if (Math.abs(a.orderTop - b.orderTop) >= 1) return a.orderTop - b.orderTop;
+    if (Math.abs(a.orderLeft - b.orderLeft) >= 1) return a.orderLeft - b.orderLeft;
+    return a.seq - b.seq;
+  });
+}
+
+export function computeMissingPageIndices(totalPages, savedIndices) {
+  const total = Math.max(0, Math.floor(Number(totalPages) || 0));
+  const saved = new Set(
+    (Array.isArray(savedIndices) ? savedIndices : []).filter(
+      (idx) => Number.isInteger(idx) && idx >= 0,
+    ),
+  );
+  const missing = [];
+  for (let i = 0; i < total; i += 1) {
+    if (!saved.has(i)) missing.push(i);
+  }
+  return missing;
+}
+
+export function computeBackoffDelayMs(
+  attempt,
+  { baseMs = 1500, maxMs = 20000, isRateLimit = false } = {},
+) {
+  const exp = Math.max(0, Number(attempt) || 0);
+  const raw = baseMs * Math.pow(2, exp) * (isRateLimit ? 2 : 1);
+  return Math.min(maxMs, Math.max(0, Math.round(raw)));
+}
+
+export function formatBytesMb(bytes) {
+  const value = Number(bytes) || 0;
+  if (value <= 0) return "0 MB";
+  const mb = value / (1024 * 1024);
+  if (mb < 0.1) return "0.1 MB";
+  return `${mb.toFixed(1)} MB`;
+}
+
+// --- Runtime helpers (only called inside browser content-script context) ---
+
+function minSidePx() {
+  if (typeof navigator !== "undefined") {
+    if (navigator.userAgentData?.platform === "Android") return MIN_LENGTH_OF_IMAGE_MOBILE;
+    if (/Android|iPhone|iPad|Mobile/i.test(navigator.userAgent || "")) return MIN_LENGTH_OF_IMAGE_MOBILE;
+  }
+  return MIN_LENGTH_OF_IMAGE;
+}
+
+function elementMetaString(el) {
+  if (!el || el.nodeType !== Node.ELEMENT_NODE) return "";
+  const cls = typeof el.className === "string" ? el.className : el.getAttribute?.("class") || "";
+  const id = el.id || "";
+  const alt = el.getAttribute?.("alt") || "";
+  const role = el.getAttribute?.("data-role") || "";
+  return `${cls} ${id} ${alt} ${role}`;
+}
+
+function hasReaderAncestor(el) {
+  let cur = el;
+  while (cur && cur !== document.documentElement) {
+    if (isReaderContainerMeta(elementMetaString(cur))) return true;
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+function isReaderPageWrapper(el) {
+  if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+  if (el.hasAttribute?.("data-page") || el.hasAttribute?.("data-number")) return true;
+  return isReaderContainerMeta(elementMetaString(el));
+}
+
+function isHiddenForLazy(el) {
+  let cur = el;
+  while (cur && cur !== document.documentElement) {
+    const cs = getComputedStyle(cur);
+    if (cs.display === "none" || cs.visibility === "hidden") {
+      return true;
+    }
+    if (cur !== el && Number(cs.opacity) <= 0.05 && !isReaderPageWrapper(cur)) {
+      return true;
+    }
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+function isEligibleLazyImg(img, rect, url = "") {
+  if (!img || !img.isConnected) return false;
+  if (img.classList.contains("mt-inpaint") || img.closest(".mt-layer, .mt-root")) return false;
+  if (img.closest("header, nav, footer, aside")) return false;
+  if (isHiddenForLazy(img)) return false;
+
+  const activeSrc = img.currentSrc || img.src || "";
+  const isDecoded = Boolean(img.complete && img.naturalWidth > 0 && img.naturalHeight > 0);
+  const canCheckDimensions =
+    isDecoded && !isPlaceholderImageUrl(activeSrc) && (!url || activeSrc === url);
+
+  const limit = minSidePx();
+  // If already decoded from the real target URL, reject small UI icons/avatars.
+  if (canCheckDimensions) {
+    if (img.naturalWidth < limit || img.naturalHeight < limit) return false;
+  }
+
+  const inReader = hasReaderAncestor(img);
+  const anchor = img.closest("a[href]");
+  if (anchor) {
+    if (isDecorativeHref(anchor.href, location.origin)) return false;
+    if (canCheckDimensions && rect.width > 0 && rect.height > 0 && (rect.width < 420 || rect.height < 450)) {
+      return false;
+    }
+  }
+
+  let cur = img;
+  for (let depth = 0; cur && cur !== document.body && depth <= 2; depth += 1) {
+    const meta = elementMetaString(cur);
+    if (isCardOrChromeMeta(meta)) {
+      if (!inReader) return false;
+      if (canCheckDimensions && rect.width > 0 && rect.height > 0 && (rect.width < 420 || rect.height < 420)) {
+        return false;
+      }
+    }
+    cur = cur.parentElement;
+  }
+
+  const vw = window.innerWidth || 1280;
+  if (
+    canCheckDimensions &&
+    vw >= 900 &&
+    !inReader &&
+    rect.width > 0 &&
+    rect.height > 0 &&
+    rect.width < 280 &&
+    rect.height < 380
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
+function collectChapterTargets() {
+  const baseTargets = collectAllTargets();
+  const seen = new Set(baseTargets.map((t) => t.el));
+  const lazyTargets = [];
+  const vw = window.innerWidth || 1280;
+
+  for (const img of document.querySelectorAll("img")) {
+    if (seen.has(img)) continue;
+    const url = extractLazyImageUrl(img, location.href);
+    if (!url) continue;
+    const rect = img.getBoundingClientRect();
+    if (!isEligibleLazyImg(img, rect, url)) continue;
+    seen.add(img);
+    lazyTargets.push({ kind: "img", el: img, url });
+  }
+
+  // Only filter decoded, laid-out multi-column card grids; never drop unloaded or small-placeholder lazy strip slots.
+  const measured = [...baseTargets, ...lazyTargets].map((target) => {
+    const rect = target.el.getBoundingClientRect();
+    const isDecoded =
+      target.kind !== "img" ||
+      Boolean(target.el.complete && target.el.naturalWidth > 0 && target.el.naturalHeight > 0);
+    return {
+      target,
+      top: rect.top + window.scrollY,
+      left: rect.left + window.scrollX,
+      width: rect.width,
+      height: rect.height,
+      isDecoded,
+    };
+  });
+
+  const { decodedLaidOut, unloadedOrUnlaidOut } = partitionTargetsForGridFilter(measured);
+  const keptLaidOut = filterCardGridItems(decodedLaidOut, vw).map((item) => item.target);
+  const merged = [...keptLaidOut, ...unloadedOrUnlaidOut.map((item) => item.target)];
+
+  return merged
+    .map((target) => {
+      const rect = target.el.getBoundingClientRect();
+      return {
+        target,
+        top: rect.top + window.scrollY,
+        left: rect.left + window.scrollX,
+      };
+    })
+    .sort((a, b) => {
+      if (Math.abs(a.top - b.top) >= 1) return a.top - b.top;
+      if (Math.abs(a.left - b.left) >= 1) return a.left - b.left;
+      const pos = a.target.el.compareDocumentPosition(b.target.el);
+      if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
+      if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1;
+      return 0;
+    })
+    .map((item) => item.target);
+}
+
+function findScrollSweepSlots() {
+  const unpopulatedCanvases = [];
+  for (const canvas of document.querySelectorAll("canvas")) {
+    if (canvas.closest(".mt-layer, .mt-root")) continue;
+    if (canvas.closest("header, nav, footer, aside")) continue;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width >= 200 && rect.height >= 200 && !isCanvasPopulated(canvas)) {
+      unpopulatedCanvases.push(canvas);
+    }
+  }
+
+  const emptyLazyImgs = [];
+  for (const img of document.querySelectorAll("img")) {
+    if (img.classList.contains("mt-inpaint") || img.closest(".mt-layer, .mt-root")) continue;
+    if (img.closest("header, nav, footer, aside")) continue;
+    if (isHiddenForLazy(img)) continue;
+    if (extractLazyImageUrl(img, location.href)) continue;
+    const rect = img.getBoundingClientRect();
+    const inReader = hasReaderAncestor(img);
+    if (!inReader && (rect.width < 200 || rect.height < 200)) continue;
+    if (isCardOrChromeMeta(elementMetaString(img))) continue;
+    emptyLazyImgs.push(img);
+  }
+
+  return [...unpopulatedCanvases, ...emptyLazyImgs];
+}
+
+function abortError() {
+  return new DOMException("aborted", "AbortError");
+}
+
+function sleepWithAbort(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(abortError());
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortError());
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function raceWithAbort(promise, signal) {
+  if (!promise) return Promise.resolve();
+  if (signal?.aborted) return Promise.reject(abortError());
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(abortError());
+    signal?.addEventListener("abort", onAbort, { once: true });
+    Promise.resolve(promise).then(
+      (val) => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal?.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+function findReaderScrollContainer(seedTargets = []) {
+  for (const target of seedTargets) {
+    let cur = target?.el?.parentElement || null;
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      const cs = getComputedStyle(cur);
+      if (/(auto|scroll|overlay)/i.test(cs.overflowY) && cur.scrollHeight > cur.clientHeight + 120) {
+        return cur;
+      }
+      cur = cur.parentElement;
+    }
+  }
+  return null;
+}
+
+function snapshotTargetsWithOrder(targets, scrollContainer) {
+  const scrollTop = scrollContainer ? scrollContainer.scrollTop : window.scrollY;
+  const scrollLeft = scrollContainer ? scrollContainer.scrollLeft : window.scrollX;
+  const containerRect = scrollContainer ? scrollContainer.getBoundingClientRect() : null;
+  return targets.map((target, idx) => {
+    const rect = target.el.getBoundingClientRect();
+    const relTop = containerRect ? rect.top - containerRect.top : rect.top;
+    const relLeft = containerRect ? rect.left - containerRect.left : rect.left;
+    return {
+      target,
+      url: target.url || "",
+      orderTop: relTop + scrollTop,
+      orderLeft: relLeft + scrollLeft,
+      seq: idx,
+    };
+  });
+}
+
+async function discoverAllChapterTargets(signal, { onScanProgress } = {}) {
+  const initialTargets = collectChapterTargets();
+  const scrollContainer = findReaderScrollContainer(initialTargets);
+  const origWinX = window.scrollX;
+  const origWinY = window.scrollY;
+  const origContainerTop = scrollContainer ? scrollContainer.scrollTop : 0;
+  const origContainerLeft = scrollContainer ? scrollContainer.scrollLeft : 0;
+
+  const getScrollHeight = () => {
+    if (scrollContainer) return scrollContainer.scrollHeight;
+    return Math.max(
+      document.scrollingElement?.scrollHeight || 0,
+      document.documentElement?.scrollHeight || 0,
+      document.body?.scrollHeight || 0,
+    );
+  };
+  const getClientHeight = () => {
+    if (scrollContainer) return Math.max(300, scrollContainer.clientHeight || 800);
+    return Math.max(300, window.innerHeight || 800);
+  };
+  const setScrollTop = (y) => {
+    if (scrollContainer) {
+      scrollContainer.scrollTop = y;
+    } else {
+      window.scrollTo(origWinX, y);
+    }
+  };
+
+  let discovered = mergeDiscoveredTargets([], snapshotTargetsWithOrder(initialTargets, scrollContainer));
+  onScanProgress?.(discovered.length);
+
+  try {
+    const maxSteps = 260;
+    let y = 0;
+    let bottomRetries = 0;
+
+    for (let stepIdx = 0; stepIdx < maxSteps; stepIdx += 1) {
+      if (signal?.aborted) throw abortError();
+      const ch = getClientHeight();
+      const sh = getScrollHeight();
+      if (sh <= ch + 120 && stepIdx > 0 && bottomRetries >= 1) break;
+
+      setScrollTop(y);
+      await sleepWithAbort(130, signal);
+
+      const snapshot = snapshotTargetsWithOrder(collectChapterTargets(), scrollContainer);
+      const prevLen = discovered.length;
+      discovered = mergeDiscoveredTargets(discovered, snapshot);
+      if (discovered.length !== prevLen) {
+        onScanProgress?.(discovered.length);
+      }
+
+      const nextSh = getScrollHeight();
+      const step = Math.max(360, Math.round(ch * 0.85));
+      if (y + ch >= nextSh - 24) {
+        if (bottomRetries < 2) {
+          bottomRetries += 1;
+          await sleepWithAbort(300, signal);
+          const lateSnapshot = snapshotTargetsWithOrder(collectChapterTargets(), scrollContainer);
+          const latePrevLen = discovered.length;
+          discovered = mergeDiscoveredTargets(discovered, lateSnapshot);
+          if (discovered.length !== latePrevLen) {
+            onScanProgress?.(discovered.length);
+          }
+          const grewSh = getScrollHeight();
+          if (grewSh > nextSh + 40) {
+            y += step;
+            continue;
+          }
+        }
+        break;
+      }
+      bottomRetries = 0;
+      y += step;
+    }
+
+    const slots = findScrollSweepSlots().slice(0, 60);
+    if (slots.length) {
+      for (const el of slots) {
+        if (signal?.aborted) throw abortError();
+        if (!el.isConnected) continue;
+        if (el.tagName === "IMG" && extractLazyImageUrl(el, location.href)) continue;
+        if (el.tagName === "CANVAS" && isCanvasPopulated(el)) continue;
+        el.scrollIntoView?.({ behavior: "instant", block: "center" });
+        await sleepWithAbort(180, signal);
+      }
+      const finalSnapshot = snapshotTargetsWithOrder(collectChapterTargets(), scrollContainer);
+      discovered = mergeDiscoveredTargets(discovered, finalSnapshot);
+      onScanProgress?.(discovered.length);
+    }
+  } finally {
+    if (scrollContainer) {
+      scrollContainer.scrollTop = origContainerTop;
+      scrollContainer.scrollLeft = origContainerLeft;
+    }
+    window.scrollTo(origWinX, origWinY);
+  }
+
+  const limit = minSidePx();
+  return discovered
+    .map((entry) => entry.target)
+    .filter((target) => {
+      if (target.kind !== "img") return true;
+      const el = target.el;
+      if (!el?.isConnected) return Boolean(target.url && !isPlaceholderImageUrl(target.url));
+      const activeSrc = el.currentSrc || el.src || "";
+      const isDecoded = Boolean(el.complete && el.naturalWidth > 0 && el.naturalHeight > 0);
+      if (
+        isDecoded &&
+        !isPlaceholderImageUrl(activeSrc) &&
+        (!target.url || activeSrc === target.url) &&
+        (el.naturalWidth < limit || el.naturalHeight < limit)
+      ) {
+        return false;
+      }
+      return true;
+    });
+}
+
+function sendBackgroundMessage(type, payload) {
+  return new Promise((resolve, reject) => {
+    chrome.runtime.sendMessage({ target: "background", type, payload }, (res) => {
+      if (chrome.runtime.lastError) {
+        reject(new Error(chrome.runtime.lastError.message));
+      } else if (res && res.ok === false) {
+        reject(new Error(res.error || `Background message ${type} failed`));
+      } else {
+        resolve(res || { ok: true });
+      }
+    });
+  });
+}
+
+function normalizeToCanvas(source) {
+  if (typeof HTMLCanvasElement !== "undefined" && source instanceof HTMLCanvasElement) {
+    return source;
+  }
+  const w = source?.naturalWidth || source?.videoWidth || source?.width || 0;
+  const h = source?.naturalHeight || source?.videoHeight || source?.height || 0;
+  if (w <= 0 || h <= 0) {
+    throw new Error("Decoded image has zero dimensions");
+  }
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  canvas.getContext("2d").drawImage(source, 0, 0, w, h);
+  return canvas;
+}
+
+async function fetchTargetBaseSource(target, { fetchCleanBaseImage, loadImageElement, signal }) {
+  const tryOnce = async () => {
+    if (target.kind === "img") {
+      const img = target.el;
+      const connected = Boolean(img?.isConnected);
+      const activeSrc = connected ? img.currentSrc || img.src || "" : "";
+      const sameLoaded =
+        connected &&
+        img.complete &&
+        img.naturalWidth > 0 &&
+        img.naturalHeight > 0 &&
+        !isPlaceholderImageUrl(activeSrc) &&
+        (!target.url || activeSrc === target.url);
+      if (sameLoaded) {
+        return fetchCleanBaseImage(target);
+      }
+      const url = target.url || (connected ? extractLazyImageUrl(img, location.href) : "");
+      if (!url) throw new Error("Missing image URL for target");
+      if (/^(?:data|blob):/i.test(url)) {
+        return loadImageElement(url);
+      }
+      const res = await sendBackgroundMessage(MESSAGE.FETCH_IMAGE, { imageUrl: url });
+      if (res?.dataUrl) return loadImageElement(res.dataUrl);
+      if (connected) return fetchCleanBaseImage({ ...target, url });
+      return loadImageElement(url);
+    }
+    return fetchCleanBaseImage(target);
+  };
+
+  try {
+    return await tryOnce();
+  } catch (firstErr) {
+    if (firstErr?.name === "AbortError" || signal?.aborted) throw firstErr;
+    const origX = window.scrollX;
+    const origY = window.scrollY;
+    try {
+      if (target.el?.isConnected && target.kind === "img" && !target.el.complete) {
+        target.el.scrollIntoView?.({ behavior: "instant", block: "center" });
+      }
+      await sleepWithAbort(280, signal);
+      return await tryOnce();
+    } finally {
+      window.scrollTo(origX, origY);
+    }
+  }
+}
+
+async function createCoverThumbnailFromSource(baseSource) {
+  try {
+    const srcW = Math.max(1, baseSource?.naturalWidth || baseSource?.videoWidth || baseSource?.width || 0);
+    const srcH = Math.max(1, baseSource?.naturalHeight || baseSource?.videoHeight || baseSource?.height || 0);
+    if (srcW <= 1 || srcH <= 1) return null;
+    const outW = Math.min(360, srcW);
+    const cropH = srcH > srcW * 2.2 ? Math.round(srcW * 1.5) : srcH;
+    const outH = Math.max(1, Math.round(cropH * (outW / srcW)));
+    const canvas = document.createElement("canvas");
+    canvas.width = outW;
+    canvas.height = outH;
+    const ctx = canvas.getContext("2d");
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(baseSource, 0, 0, srcW, cropH, 0, 0, outW, outH);
+    return await new Promise((resolve) => {
+      canvas.toBlob((thumb) => resolve(thumb || null), "image/webp", 0.85);
+    });
+  } catch {
+    return null;
+  }
+}
+
+async function createCoverThumbnailBlob(pageBlob, width, height) {
+  const objectUrl = URL.createObjectURL(pageBlob);
+  try {
+    const img = await new Promise((resolve, reject) => {
+      const node = new Image();
+      node.onload = () => resolve(node);
+      node.onerror = () => reject(new Error("Cover decode failed"));
+      node.src = objectUrl;
+    });
+    const srcW = Math.max(1, img.naturalWidth || width || COVER_MAX_WIDTH);
+    const srcH = Math.max(1, img.naturalHeight || height || COVER_MAX_WIDTH);
+    const outW = Math.min(COVER_MAX_WIDTH, srcW);
+    const cropH = srcH > srcW * 2.2 ? Math.round(srcW * 1.6) : srcH;
+    const outH = Math.max(1, Math.round(cropH * (outW / srcW)));
+    const canvas = document.createElement("canvas");
+    canvas.width = outW;
+    canvas.height = outH;
+    const ctx = canvas.getContext("2d");
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(img, 0, 0, srcW, cropH, 0, 0, outW, outH);
+    return await new Promise((resolve) => {
+      canvas.toBlob((thumb) => resolve(thumb || null), "image/webp", 0.8);
+    });
+  } catch {
+    return null;
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+function readPageMetadataFromDom() {
+  const h1 = document.querySelector("h1")?.textContent || "";
+  const breadcrumbs = [];
+  const crumbNodes = document.querySelectorAll(
+    "nav[aria-label*='breadcrumb' i] a, nav[aria-label*='breadcrumb' i] span, .breadcrumb a, .breadcrumb li, .breadcrumbs a, .breadcrumbs li",
+  );
+  for (const node of crumbNodes) {
+    const text = (node.textContent || "").trim();
+    if (text && breadcrumbs.length < 12) breadcrumbs.push(text);
+  }
+  return extractChapterMetadata({
+    titleTag: document.title || "",
+    h1Text: h1,
+    breadcrumbTexts: breadcrumbs,
+    url: location.href,
+  });
+}
+
+function deriveDrawerOfflineState(res, { isDownloading = false, error = "" } = {}) {
+  const chapter = res?.chapter ?? null;
+  const stats = {
+    chapterCount: Number(res?.stats?.chapterCount) || 0,
+    totalBytes: Number(res?.stats?.totalBytes) || 0,
+  };
+  const pageCount = Math.max(0, Number(chapter?.pageCount) || 0);
+  const completedPages = Math.max(0, Number(chapter?.completedPages) || 0);
+  const totalBytes = Math.max(0, Number(chapter?.totalBytes) || 0);
+
+  let status = "idle";
+  if (isDownloading) {
+    status = "downloading";
+  } else if (chapter) {
+    if (chapter.status === "complete") {
+      status = "complete";
+    } else if (chapter.status === "partial") {
+      status = completedPages > 0 ? "partial" : "idle";
+    } else if (chapter.status === "downloading") {
+      if (pageCount > 0 && completedPages >= pageCount) status = "complete";
+      else if (completedPages >= 1) status = "partial";
+      else status = "idle";
+    }
+  }
+
+  return {
+    status,
+    phase: "",
+    completedPages,
+    pageCount,
+    totalBytes,
+    error: error ? String(error) : "",
+    libraryCount: stats.chapterCount,
+    libraryBytes: stats.totalBytes,
+  };
+}
+
+export function createChapterDownloader({
+  getSettings,
+  getOverlays,
+  getInFlightPromises,
+  getChapterContext,
+  setChapterContext,
+  buildPunchedInpaintCanvas,
+  fetchCleanBaseImage,
+  loadImageElement,
+  isRateLimitError,
+  onStateChange = () => {},
+}) {
+  let activeAbort = null;
+  let activeRunPromise = null;
+  let exporting = false;
+  let lastError = "";
+
+  const currentChapterId = () => normalizeChapterId(location.href);
+
+  const emitStateFromStatus = (statusRes, { error = "" } = {}) => {
+    const state = deriveDrawerOfflineState(statusRes, {
+      isDownloading: Boolean(activeAbort && !activeAbort.signal.aborted),
+      error,
+    });
+    onStateChange(state);
+    return state;
+  };
+
+  async function refreshStatus({ error = "" } = {}) {
+    lastError = error || "";
+    const chapterId = currentChapterId();
+    try {
+      const res = await sendBackgroundMessage(MESSAGE.CHAPTER_DB_GET_STATUS, { chapterId });
+      return emitStateFromStatus(res, { error: lastError });
+    } catch {
+      return emitStateFromStatus(null, { error: lastError });
+    }
+  }
+
+  async function translateWithRetries(entries, { useLlm, from, to, signal }) {
+    let attempt = 0;
+    while (true) {
+      if (signal?.aborted) throw abortError();
+      try {
+        if (useLlm) {
+          return await translateTextsWithByok(entries, {
+            from,
+            to,
+            previousContext: getChapterContext() || [],
+            signal,
+          });
+        }
+        return await translateTexts(entries, { from, to, signal });
+      } catch (err) {
+        if (err?.name === "AbortError") throw err;
+        const rateLimited = isRateLimitError(err);
+        if (!rateLimited || attempt >= MAX_TRANSLATE_RETRIES) throw err;
+        const delayMs = computeBackoffDelayMs(attempt, { isRateLimit: true });
+        attempt += 1;
+        await sleepWithAbort(delayMs, signal);
+      }
+    }
+  }
+
+  async function processSinglePage({
+    target,
+    pageIndex,
+    settings,
+    signal,
+    officialCoverPromise = null,
+  }) {
+    if (signal?.aborted) throw abortError();
+
+    const inFlightPromises = getInFlightPromises();
+    const activeLive = inFlightPromises?.get(target.el);
+    if (activeLive) {
+      await raceWithAbort(activeLive.catch(() => {}), signal);
+    }
+    if (signal?.aborted) throw abortError();
+
+    const overlays = getOverlays();
+    const existing = target.el?.isConnected ? overlays?.get(target.el) : null;
+    const sig = target.el?.isConnected ? targetSignature(target) : target.url || "";
+    const usableOverlay = existing && existing.signature === sig && !existing.failed;
+
+    let baseSource = null;
+    let inpaintSource = null;
+    let activeEntries = [];
+    let sourceWidth = 0;
+    let sourceHeight = 0;
+    let usedNetworkOcr = false;
+
+    if (usableOverlay) {
+      if (existing.refinePromise) {
+        await raceWithAbort(Promise.resolve(existing.refinePromise).catch(() => {}), signal);
+      }
+      if (signal?.aborted) throw abortError();
+
+      if (existing.renderMeta) {
+        // Case A: Reuse live translated overlay without duplicate OCR or translation.
+        const { entries, sourceWidth: metaW, sourceHeight: metaH, inpaintDataUrl, restoredIndices } =
+          existing.renderMeta;
+        activeEntries = restoredIndices?.size
+          ? entries.filter((_, idx) => !restoredIndices.has(idx))
+          : entries;
+        baseSource = await fetchTargetBaseSource(target, { fetchCleanBaseImage, loadImageElement, signal });
+        inpaintSource = inpaintDataUrl ? await loadImageElement(inpaintDataUrl) : null;
+        if (inpaintSource && restoredIndices?.size) {
+          inpaintSource = buildPunchedInpaintCanvas(
+            inpaintSource,
+            metaW,
+            metaH,
+            entries,
+            restoredIndices,
+          );
+        }
+        sourceWidth = metaW;
+        sourceHeight = metaH;
+      } else if (existing.hasBubbles === false) {
+        // Case B: Overlay finished with zero detected bubbles; bake clean image directly.
+        const rawSource = await fetchTargetBaseSource(target, { fetchCleanBaseImage, loadImageElement, signal });
+        const baseCanvas = normalizeToCanvas(rawSource);
+        const scaled = downscale(baseCanvas);
+        baseSource = baseCanvas;
+        inpaintSource = null;
+        activeEntries = [];
+        sourceWidth = scaled.width;
+        sourceHeight = scaled.height;
+      }
+    }
+
+    if (!baseSource) {
+      usedNetworkOcr = true;
+      const rawSource = await fetchTargetBaseSource(target, { fetchCleanBaseImage, loadImageElement, signal });
+      if (signal?.aborted) throw abortError();
+
+      const baseCanvas = normalizeToCanvas(rawSource);
+      const scaled = downscale(baseCanvas);
+      baseSource = baseCanvas;
+
+      let dataUrl = null;
+      try {
+        dataUrl = toDataUrl(scaled);
+      } catch {
+        dataUrl = null;
+      }
+
+      const from = settings[PREFERENCE_KEY.FROM_LANG];
+      const to = settings[PREFERENCE_KEY.TO_LANG];
+      const useLlm = (settings[PREFERENCE_KEY.ENGINE_MODE] || "local") === "byok";
+      const bubblesOnly = Boolean(settings[PREFERENCE_KEY.BUBBLES_ONLY]);
+      const aiInpainting = settings[PREFERENCE_KEY.AI_INPAINTING] !== false;
+
+      const ocrRes = await raceWithAbort(
+        sendBackgroundMessage(MESSAGE.OFFSCREEN_OCR, {
+          dataUrl,
+          imageUrl: dataUrl ? undefined : target.url,
+          width: scaled.width,
+          height: scaled.height,
+          sourceLang: from,
+          bubblesOnly,
+          aiInpainting,
+          progressiveAiInpaint: true,
+        }),
+        signal,
+      );
+      const ocr = ocrRes.result;
+      if (signal?.aborted) throw abortError();
+
+      sourceWidth = ocr?.sourceWidth || scaled.width;
+      sourceHeight = ocr?.sourceHeight || scaled.height;
+
+      if (ocr?.bubbles?.length) {
+        const refinePromise = ocr.inpaintJobId
+          ? sendBackgroundMessage(MESSAGE.OFFSCREEN_INPAINT_REFINE, {
+              inpaintJobId: ocr.inpaintJobId,
+            })
+              .then((res) => res?.inpaintDataUrl || null)
+              .catch(() => null)
+          : null;
+
+        const translated = await translateWithRetries(ocr.bubbles, { useLlm, from, to, signal });
+        if (signal?.aborted) throw abortError();
+
+        if (useLlm && translated.length) {
+          const pagePairs = translated
+            .filter((b) => b.style !== "sfx" && b.text && b.translated)
+            .map((b) => ({ s: b.text, t: b.translated }));
+          if (pagePairs.length) setChapterContext(pagePairs.slice(-6));
+        }
+
+        const refinedUrl = refinePromise ? await raceWithAbort(refinePromise, signal) : null;
+        const finalInpaintUrl = refinedUrl || ocr.inpaintDataUrl || null;
+        inpaintSource = finalInpaintUrl ? await loadImageElement(finalInpaintUrl) : null;
+        activeEntries = translated;
+      } else {
+        activeEntries = [];
+        inpaintSource = null;
+      }
+    }
+
+    if (signal?.aborted) throw abortError();
+    await document.fonts?.ready?.catch(() => {});
+
+    const fontFamily = resolveFontFamily(settings?.[PREFERENCE_KEY.FONT_FAMILY]);
+    const fontSizeOverride = settings?.[PREFERENCE_KEY.FONT_SIZE];
+    const maxDim = Math.max(sourceWidth, sourceHeight);
+    const clampScale = maxDim > MAX_WEBP_DIM ? MAX_WEBP_DIM / maxDim : 1;
+    const outWidth = Math.max(1, Math.round(sourceWidth * clampScale));
+    const outHeight = Math.max(1, Math.round(sourceHeight * clampScale));
+
+    const blob = await renderTranslatedImageBlob(baseSource, inpaintSource, activeEntries, {
+      sourceWidth,
+      sourceHeight,
+      fontFamily,
+      fontSizeOverride,
+      mimeType: "image/webp",
+      quality: 0.9,
+    });
+    if (signal?.aborted) throw abortError();
+
+    const { base64: blobBase64, mimeType } = await blobToBase64(blob);
+    let coverBase64 = null;
+    let coverMimeType = null;
+    if (pageIndex === 0) {
+      let official = null;
+      if (officialCoverPromise) {
+        try {
+          official = await raceWithAbort(officialCoverPromise, signal);
+        } catch (err) {
+          if (err?.name === "AbortError") throw err;
+          official = null;
+        }
+      }
+      if (official?.found && official.coverBase64) {
+        coverBase64 = official.coverBase64;
+        coverMimeType = official.coverMimeType || "image/webp";
+      } else {
+        // Fallback to clean untranslated original page 1 (never OCR-overlaid text).
+        const coverBlob =
+          (await createCoverThumbnailFromSource(baseSource)) ||
+          (await createCoverThumbnailBlob(blob, outWidth, outHeight));
+        if (coverBlob) {
+          const encodedCover = await blobToBase64(coverBlob);
+          coverBase64 = encodedCover.base64;
+          coverMimeType = encodedCover.mimeType;
+        }
+      }
+    }
+
+    return {
+      usedNetworkOcr,
+      pagePayload: {
+        pageIndex,
+        sourceUrl: target.url || "",
+        width: outWidth,
+        height: outHeight,
+        blobBase64,
+        mimeType,
+        coverBase64,
+        coverMimeType,
+      },
+    };
+  }
+
+  async function startDownload({ resume = false } = {}) {
+    if (activeRunPromise) return activeRunPromise;
+
+    const controller = new AbortController();
+    activeAbort = controller;
+    const { signal } = controller;
+    lastError = "";
+
+    const onBeforeUnload = (event) => {
+      event.preventDefault();
+      event.returnValue = t("offlineLeaveWarning");
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+
+    const run = async () => {
+      const chapterId = currentChapterId();
+      const settings = await getSettings();
+      const fromLang = settings?.[PREFERENCE_KEY.FROM_LANG] || "auto";
+      const toLang = settings?.[PREFERENCE_KEY.TO_LANG] || "en";
+      const useLlm = (settings?.[PREFERENCE_KEY.ENGINE_MODE] || "local") === "byok";
+      const meta = readPageMetadataFromDom();
+
+      let savedCount = 0;
+      let totalPages = 0;
+      let libraryStats = { chapterCount: 0, totalBytes: 0 };
+
+      try {
+        let savedIndices = [];
+        if (resume) {
+          const statusRes = await sendBackgroundMessage(MESSAGE.CHAPTER_DB_GET_STATUS, { chapterId });
+          savedIndices = Array.isArray(statusRes?.savedIndices) ? statusRes.savedIndices : [];
+          savedCount = savedIndices.length;
+          libraryStats = {
+            chapterCount: Number(statusRes?.stats?.chapterCount) || 0,
+            totalBytes: Number(statusRes?.stats?.totalBytes) || 0,
+          };
+        }
+
+        onStateChange({
+          status: "downloading",
+          phase: "scanning",
+          completedPages: 0,
+          pageCount: 0,
+          totalBytes: 0,
+          error: "",
+          libraryCount: libraryStats.chapterCount,
+          libraryBytes: libraryStats.totalBytes,
+        });
+
+        const targets = await discoverAllChapterTargets(signal, {
+          onScanProgress: (foundCount) => {
+            onStateChange({
+              status: "downloading",
+              phase: "scanning",
+              completedPages: 0,
+              pageCount: foundCount,
+              totalBytes: 0,
+              error: "",
+              libraryCount: libraryStats.chapterCount,
+              libraryBytes: libraryStats.totalBytes,
+            });
+          },
+        });
+        if (signal.aborted) throw abortError();
+        totalPages = targets.length;
+        if (!totalPages) {
+          throw new Error(t("offlineNoPages"));
+        }
+
+        if (!resume) {
+          await sendBackgroundMessage(MESSAGE.CHAPTER_DB_DELETE, { chapterId }).catch(() => {});
+          savedCount = 0;
+        }
+
+        const startRes = await sendBackgroundMessage(MESSAGE.CHAPTER_DB_SAVE_START, {
+          id: chapterId,
+          title: meta.title,
+          chapterLabel: meta.chapterLabel,
+          siteHost: location.hostname || "",
+          sourceUrl: location.href,
+          fromLang,
+          toLang,
+          pageCount: totalPages,
+        });
+        if (startRes?.chapter) {
+          savedCount = Number(startRes.chapter.completedPages) || savedCount;
+        }
+
+        onStateChange({
+          status: "downloading",
+          phase: "downloading",
+          completedPages: savedCount,
+          pageCount: totalPages,
+          totalBytes: Number(startRes?.chapter?.totalBytes) || 0,
+          error: "",
+          libraryCount: libraryStats.chapterCount,
+          libraryBytes: libraryStats.totalBytes,
+        });
+
+        const missingIndices = resume
+          ? computeMissingPageIndices(totalPages, savedIndices)
+          : Array.from({ length: totalPages }, (_, idx) => idx);
+
+        const pageCoverUrl = extractPageCoverUrl(document, location.href);
+        const officialCoverPromise = missingIndices.includes(0)
+          ? sendBackgroundMessage(MESSAGE.FETCH_MANGA_COVER, {
+              title: meta.title,
+              pageCoverUrl,
+            }).catch(() => null)
+          : null;
+
+        for (let pos = 0; pos < missingIndices.length; pos += 1) {
+          if (signal.aborted) throw abortError();
+          const pageIndex = missingIndices[pos];
+          const target = targets[pageIndex];
+
+          const { usedNetworkOcr, pagePayload } = await processSinglePage({
+            target,
+            pageIndex,
+            settings,
+            signal,
+            officialCoverPromise: pageIndex === 0 ? officialCoverPromise : null,
+          });
+          if (signal.aborted) throw abortError();
+
+          const saveRes = await sendBackgroundMessage(MESSAGE.CHAPTER_DB_SAVE_PAGE, {
+            chapterId,
+            ...pagePayload,
+          });
+          savedCount = Number(saveRes?.chapter?.completedPages) || savedCount + 1;
+          if (saveRes?.stats) {
+            libraryStats = {
+              chapterCount: Number(saveRes.stats.chapterCount) || libraryStats.chapterCount,
+              totalBytes: Number(saveRes.stats.totalBytes) || libraryStats.totalBytes,
+            };
+          }
+
+          onStateChange({
+            status: "downloading",
+            phase: "downloading",
+            completedPages: savedCount,
+            pageCount: totalPages,
+            totalBytes: Number(saveRes?.chapter?.totalBytes) || 0,
+            error: "",
+            libraryCount: libraryStats.chapterCount,
+            libraryBytes: libraryStats.totalBytes,
+          });
+
+          if (usedNetworkOcr && pos + 1 < missingIndices.length) {
+            const paceMs = useLlm ? DOWNLOAD_PACE_LLM_MS : DOWNLOAD_PACE_LOCAL_MS;
+            await sleepWithAbort(paceMs, signal);
+          }
+        }
+
+        await sendBackgroundMessage(MESSAGE.CHAPTER_DB_FINALIZE, {
+          chapterId,
+          status: "complete",
+          pageCount: totalPages,
+        });
+      } catch (err) {
+        const isAbort = err?.name === "AbortError";
+        const errorText = isAbort ? "" : String(err?.message || t("offlineDownloadFailed"));
+        try {
+          if (savedCount >= 1) {
+            await sendBackgroundMessage(MESSAGE.CHAPTER_DB_FINALIZE, {
+              chapterId,
+              status: "partial",
+              pageCount: totalPages || savedCount,
+            });
+          } else {
+            await sendBackgroundMessage(MESSAGE.CHAPTER_DB_DELETE, { chapterId });
+          }
+        } catch {
+          // Ignore cleanup errors during abort/failure recovery.
+        }
+        if (!isAbort) {
+          lastError = errorText;
+        }
+      } finally {
+        window.removeEventListener("beforeunload", onBeforeUnload);
+        if (activeAbort === controller) activeAbort = null;
+        activeRunPromise = null;
+        await refreshStatus({ error: lastError });
+      }
+    };
+
+    activeRunPromise = run();
+    return activeRunPromise;
+  }
+
+  function cancelDownload() {
+    if (activeAbort && !activeAbort.signal.aborted) {
+      activeAbort.abort();
+    }
+  }
+
+  async function clearChapter() {
+    cancelDownload();
+    if (activeRunPromise) {
+      await activeRunPromise.catch(() => {});
+    }
+    const chapterId = currentChapterId();
+    await sendBackgroundMessage(MESSAGE.CHAPTER_DB_DELETE, { chapterId }).catch(() => {});
+    await refreshStatus();
+  }
+
+  async function openReader() {
+    const chapterId = currentChapterId();
+    await sendBackgroundMessage(MESSAGE.OPEN_READER, { chapterId }).catch(() => {});
+  }
+
+  async function openLibrary() {
+    await sendBackgroundMessage(MESSAGE.OPEN_READER, {}).catch(() => {});
+  }
+
+  async function exportCbz() {
+    if (exporting) return;
+    exporting = true;
+    try {
+      const chapterId = currentChapterId();
+      const statusRes = await sendBackgroundMessage(MESSAGE.CHAPTER_DB_GET_STATUS, { chapterId });
+      const chapter = statusRes?.chapter ?? null;
+      const savedIndices = Array.isArray(statusRes?.savedIndices)
+        ? [...statusRes.savedIndices].sort((a, b) => a - b)
+        : [];
+      if (!chapter || !savedIndices.length) return;
+
+      const pages = [];
+      for (const pageIndex of savedIndices) {
+        const pageRes = await sendBackgroundMessage(MESSAGE.CHAPTER_DB_GET_PAGE, {
+          chapterId,
+          pageIndex,
+        });
+        const page = pageRes?.page;
+        if (!page?.blobBase64) continue;
+        pages.push({
+          pageIndex: page.pageIndex,
+          blob: base64ToBlob(page.blobBase64, "image/webp"),
+        });
+      }
+      if (!pages.length) return;
+
+      const cbzBlob = await buildCbzBlob(pages);
+      const url = URL.createObjectURL(cbzBlob);
+      const link = document.createElement("a");
+      const meta = readPageMetadataFromDom();
+      link.href = url;
+      link.download = sanitizeCbzFilename(
+        chapter.title || meta.title,
+        chapter.chapterLabel || meta.chapterLabel,
+      );
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    } catch (err) {
+      console.warn("[manga-translator] CBZ export failed:", err);
+    } finally {
+      exporting = false;
+    }
+  }
+
+  return {
+    startDownload,
+    cancelDownload,
+    clearChapter,
+    openReader,
+    openLibrary,
+    exportCbz,
+    refreshStatus,
+    isDownloading: () => Boolean(activeAbort && !activeAbort.signal.aborted),
+  };
+}

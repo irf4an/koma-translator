@@ -93,6 +93,10 @@ export const PREFERENCE_KEY = {
   BYOK_BASE_URL: "byokBaseUrl",
   BYOK_TONE: "byokTone",
   BYOK_GLOSSARY: "byokGlossary",
+  CUSTOM_SITES: "customSites",
+  PINNED_SITES: "pinnedSites",
+  HIDDEN_SITES: "hiddenSites",
+  SHOW_SITES_SIDEBAR: "showSitesSidebar",
 };
 
 export const ENGINE_MODES = [
@@ -141,6 +145,10 @@ export const DEFAULT_VALUE = {
   [PREFERENCE_KEY.BYOK_BASE_URL]: "",
   [PREFERENCE_KEY.BYOK_TONE]: "casual",
   [PREFERENCE_KEY.BYOK_GLOSSARY]: "",
+  [PREFERENCE_KEY.CUSTOM_SITES]: [],
+  [PREFERENCE_KEY.PINNED_SITES]: [],
+  [PREFERENCE_KEY.HIDDEN_SITES]: [],
+  [PREFERENCE_KEY.SHOW_SITES_SIDEBAR]: true,
 };
 
 export const FONT_FAMILIES = [
@@ -202,6 +210,7 @@ export const CACHE_TTL_MS = 1000 * 60 * 60 * 24 * 7;
 
 export const MESSAGE = {
   TOGGLE_SITE: "toggle_site",
+  TOGGLE_SITES_DRAWER: "toggle_sites_drawer",
   GET_STATE: "get_state",
   TRANSLATE_IMAGE: "translate_image",
   TRANSLATE_FETCH: "translate_fetch",
@@ -213,6 +222,15 @@ export const MESSAGE = {
   BYOK_TRANSLATE: "byok_translate",
   BYOK_TEST: "byok_test",
   STATE_CHANGED: "state_changed",
+  CHAPTER_DB_SAVE_START: "chapter_db_save_start",
+  CHAPTER_DB_SAVE_PAGE: "chapter_db_save_page",
+  CHAPTER_DB_FINALIZE: "chapter_db_finalize",
+  CHAPTER_DB_GET_STATUS: "chapter_db_get_status",
+  CHAPTER_DB_GET_PAGE: "chapter_db_get_page",
+  CHAPTER_DB_DELETE: "chapter_db_delete",
+  CHAPTER_DB_STATS: "chapter_db_stats",
+  OPEN_READER: "open_reader",
+  FETCH_MANGA_COVER: "fetch_manga_cover",
 };
 
 export const STATUS = {

@@ -1,0 +1,795 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import {
+  computeBackoffDelayMs,
+  computeMissingPageIndices,
+  extractChapterMetadata,
+  extractLazyImageUrl,
+  formatBytesMb,
+  mergeDiscoveredTargets,
+  partitionTargetsForGridFilter,
+} from "../src/content/chapter-downloader.js";
+import { filterCardGridItems } from "../src/content/chapter-gate.js";
+import {
+  findAdjacentChapters,
+  groupChaptersBySeries,
+  parseChapterNumber,
+} from "../src/reader/series.js";
+import {
+  cleanTitleForCoverSearch,
+  isValidPageCoverUrl,
+  pickBestCoverCandidate,
+} from "../src/shared/cover-fetcher.js";
+import {
+  finalizeChapter,
+  normalizeChapterId,
+  saveChapterPage,
+  saveChapterStart,
+} from "../src/shared/chapter-db.js";
+import { MESSAGE } from "../src/shared/consts.js";
+import { setUiLang, t } from "../src/shared/i18n.js";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const readText = (relPath) => fs.readFileSync(path.join(ROOT, relPath), "utf8");
+
+// 1. extractChapterMetadata: headings, breadcrumbs, URL patterns, suffix stripping, fallbacks.
+{
+  const cases = [
+    {
+      name: "h1 with title and chapter",
+      input: { h1Text: "Solo Leveling Chapter 110", titleTag: "Solo Leveling - Chapter 110 - Asura Scans" },
+      expected: { title: "Solo Leveling", chapterLabel: "Chapter 110" },
+    },
+    {
+      name: "Read prefix and site brand suffix stripped from titleTag",
+      input: { titleTag: "Read Tower of God Chapter 10 - MangaDex" },
+      expected: { title: "Tower of God", chapterLabel: "Chapter 10" },
+    },
+    {
+      name: "decimal chapter in Ch. format with breadcrumbs and brand titleTag",
+      input: {
+        h1Text: "Ch. 15.5",
+        breadcrumbTexts: ["Home", "Manga", "Chainsaw Man", "Ch. 15.5"],
+        titleTag: "Ch. 15.5 | MangaDex",
+      },
+      expected: { title: "Chainsaw Man", chapterLabel: "Chapter 15.5" },
+    },
+    {
+      name: "breadcrumbs fallback when h1 and titleTag only contain chapter",
+      input: {
+        h1Text: "Chapter 42",
+        breadcrumbTexts: ["Home", "Series", "One Piece", "Chapter 42"],
+        titleTag: "Chapter 42 - Manga Reader",
+      },
+      expected: { title: "One Piece", chapterLabel: "Chapter 42" },
+    },
+    {
+      name: "episode URL pattern and title fallback from URL slug",
+      input: {
+        url: "https://www.webtoons.com/en/action/omniscient-reader/episode-4/viewer?title_no=1320",
+      },
+      expected: { title: "Omniscient Reader", chapterLabel: "Episode 4" },
+    },
+    {
+      name: "chapter slug in URL path with trailing slash",
+      input: {
+        url: "https://example.org/manga/jujutsu-kaisen/chapter-12/",
+      },
+      expected: { title: "Jujutsu Kaisen", chapterLabel: "Chapter 12" },
+    },
+    {
+      name: "query parameter chapter with hostname fallback",
+      input: {
+        url: "https://reader.example.net/read?chapter=7",
+      },
+      expected: { title: "reader.example.net", chapterLabel: "Chapter 7" },
+    },
+    {
+      name: "hyphenated chapter label Ep. 4.2 in titleTag",
+      input: {
+        titleTag: "Omniscient Reader - Ep. 4.2 - Webtoons",
+      },
+      expected: { title: "Omniscient Reader", chapterLabel: "Episode 4.2" },
+    },
+    {
+      name: "empty headings and empty URL fall back to Untitled",
+      input: {},
+      expected: { title: "Untitled", chapterLabel: "" },
+    },
+  ];
+
+  for (const tc of cases) {
+    assert.deepEqual(extractChapterMetadata(tc.input), tc.expected, tc.name);
+  }
+}
+
+// 2. extractLazyImageUrl: attribute priority, getAttribute vs plain objects, placeholders, srcset, baseUrl.
+{
+  const makeAttrEl = (attrs, props = {}) => ({
+    getAttribute: (name) => (Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null),
+    ...props,
+  });
+
+  // Priority order via getAttribute: data-src > data-original > data-lazy-src > data-url > data-lazy > data-cfsrc > srcset > currentSrc > src
+  assert.equal(
+    extractLazyImageUrl(
+      makeAttrEl(
+        {
+          "data-src": "https://cdn.example/1-data-src.webp",
+          "data-original": "https://cdn.example/2-data-original.webp",
+          "data-lazy-src": "https://cdn.example/3-data-lazy-src.webp",
+          "data-url": "https://cdn.example/4-data-url.webp",
+          "data-lazy": "https://cdn.example/5-data-lazy.webp",
+          "data-cfsrc": "https://cdn.example/6-data-cfsrc.webp",
+          srcset: "https://cdn.example/7-srcset.webp 1x",
+          src: "https://cdn.example/9-src.webp",
+        },
+        { currentSrc: "https://cdn.example/8-currentSrc.webp" },
+      ),
+    ),
+    "https://cdn.example/1-data-src.webp",
+  );
+
+  // Fallback chain through each priority slot via direct plain properties.
+  const priorityChain = [
+    ["data-src", "https://cdn.example/a.webp"],
+    ["data-original", "https://cdn.example/b.webp"],
+    ["data-lazy-src", "https://cdn.example/c.webp"],
+    ["data-url", "https://cdn.example/d.webp"],
+    ["data-lazy", "https://cdn.example/e.webp"],
+    ["data-cfsrc", "https://cdn.example/f.webp"],
+    ["srcset", "https://cdn.example/g.webp 2x"],
+    ["currentSrc", "https://cdn.example/h.webp"],
+    ["src", "https://cdn.example/i.webp"],
+  ];
+
+  for (let start = 0; start < priorityChain.length; start += 1) {
+    const obj = {};
+    for (let j = start; j < priorityChain.length; j += 1) {
+      obj[priorityChain[j][0]] = priorityChain[j][1];
+    }
+    const expected = priorityChain[start][0] === "srcset"
+      ? "https://cdn.example/g.webp"
+      : priorityChain[start][1];
+    assert.equal(extractLazyImageUrl(obj), expected, `Expected ${priorityChain[start][0]} to win`);
+  }
+
+  // Placeholders ignored in higher-priority attrs, falling back to real URL resolved against baseUrl.
+  const placeholders = [
+    "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg'/>",
+    "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
+    "https://cdn.example/assets/blank.gif",
+    "/static/spacer.gif?v=2",
+    "https://cdn.example/img/loading.gif",
+    "   ",
+    "",
+    "#",
+    "about:blank",
+    "javascript:void(0)",
+  ];
+  for (const ph of placeholders) {
+    assert.equal(
+      extractLazyImageUrl(
+        makeAttrEl({
+          "data-src": ph,
+          "data-original": "../pages/002.webp",
+        }),
+        "https://reader.example/series/ch-1/",
+      ),
+      "https://reader.example/series/pages/002.webp",
+      `Placeholder ${ph} should be skipped`,
+    );
+    assert.equal(extractLazyImageUrl({ src: ph }), null, `Standalone placeholder ${ph} must return null`);
+  }
+
+  // srcset picks highest resolution descriptor and ignores placeholder candidate.
+  assert.equal(
+    extractLazyImageUrl(
+      makeAttrEl({
+        srcset: "data:image/svg+xml,<svg/> 1x, /pages/low.webp 480w, /pages/high.webp 1280w",
+      }),
+      "https://reader.example/ch-10",
+    ),
+    "https://reader.example/pages/high.webp",
+  );
+  assert.equal(
+    extractLazyImageUrl({
+      srcset: "https://cdn.example/1x.jpg 1x, https://cdn.example/2x.jpg 2x",
+    }),
+    "https://cdn.example/2x.jpg",
+  );
+
+  // Relative src resolution and non-placeholder data URI preservation.
+  assert.equal(
+    extractLazyImageUrl({ src: "/uploads/p01.png" }, "https://manga.example/read/1"),
+    "https://manga.example/uploads/p01.png",
+  );
+  const realDataUri = `data:image/gif;base64,${"A".repeat(260)}`;
+  assert.equal(extractLazyImageUrl({ src: realDataUri }), realDataUri);
+  assert.equal(extractLazyImageUrl(null), null);
+}
+
+// 3. computeMissingPageIndices: fresh, partial resume, duplicates/out-of-order/out-of-bounds, complete.
+{
+  assert.deepEqual(computeMissingPageIndices(5, []), [0, 1, 2, 3, 4]);
+  assert.deepEqual(computeMissingPageIndices(6, [0, 2, 4]), [1, 3, 5]);
+  assert.deepEqual(computeMissingPageIndices(5, [4, 2, 2, -1, 5, 99, 1.5, "0"]), [0, 1, 3]);
+  assert.deepEqual(computeMissingPageIndices(4, [0, 1, 2, 3]), []);
+  assert.deepEqual(computeMissingPageIndices(0, []), []);
+  assert.deepEqual(computeMissingPageIndices(-3, [0]), []);
+}
+
+// 4. computeBackoffDelayMs & formatBytesMb.
+{
+  assert.equal(computeBackoffDelayMs(0), 1500);
+  assert.equal(computeBackoffDelayMs(1), 3000);
+  assert.equal(computeBackoffDelayMs(2), 6000);
+  assert.equal(computeBackoffDelayMs(0, { isRateLimit: true }), 3000);
+  assert.equal(computeBackoffDelayMs(1, { isRateLimit: true }), 6000);
+  assert.equal(computeBackoffDelayMs(3, { isRateLimit: true }), 20000);
+  assert.equal(computeBackoffDelayMs(4, { baseMs: 1000, maxMs: 5000 }), 5000);
+  assert.equal(computeBackoffDelayMs(-2, { baseMs: 1000 }), 1000);
+
+  assert.equal(formatBytesMb(0), "0 MB");
+  assert.equal(formatBytesMb(-128), "0 MB");
+  assert.equal(formatBytesMb(1024), "0.1 MB");
+  assert.equal(formatBytesMb(Math.round(7.4 * 1024 * 1024)), "7.4 MB");
+  assert.equal(formatBytesMb(10 * 1024 * 1024), "10.0 MB");
+}
+
+// 5. Structural & contract assertions (manifest, build entries, MESSAGE consts, popup, reader, i18n).
+{
+  const manifest = JSON.parse(readText("manifest.json"));
+  for (const perm of [
+    "storage",
+    "unlimitedStorage",
+    "contextMenus",
+    "activeTab",
+    "scripting",
+    "offscreen",
+    "declarativeNetRequest",
+    "sidePanel",
+  ]) {
+    assert.ok(manifest.permissions.includes(perm), `manifest.json must include permission ${perm}`);
+  }
+  assert.deepEqual(manifest.side_panel, { default_path: "src/sidepanel/sidepanel.html" });
+  assert.equal(manifest.action?.default_popup, "src/popup/popup.html");
+  assert.ok(manifest.commands?.["toggle-translation"]);
+  assert.ok(manifest.commands?.["open-sites-sidebar"]);
+  assert.ok(Array.isArray(manifest.content_scripts) && manifest.content_scripts.length > 0);
+  assert.ok(Array.isArray(manifest.web_accessible_resources) && manifest.web_accessible_resources.length > 0);
+  assert.ok(manifest.content_security_policy?.extension_pages);
+
+  const buildScript = readText("scripts/build.mjs");
+  for (const [name, entry] of [
+    ["content", "src/content/main.js"],
+    ["background", "src/background/main.js"],
+    ["popup", "src/popup/main.js"],
+    ["offscreen", "src/offscreen/ocr.js"],
+    ["sidepanel", "src/sidepanel/main.js"],
+    ["reader", "src/reader/main.js"],
+  ]) {
+    assert.ok(
+      buildScript.includes(`"${name}"`) && buildScript.includes(`"${entry}"`),
+      `scripts/build.mjs must include ${name} -> ${entry}`,
+    );
+  }
+
+  for (const msgKey of [
+    "CHAPTER_DB_SAVE_START",
+    "CHAPTER_DB_SAVE_PAGE",
+    "CHAPTER_DB_FINALIZE",
+    "CHAPTER_DB_GET_STATUS",
+    "CHAPTER_DB_GET_PAGE",
+    "CHAPTER_DB_DELETE",
+    "CHAPTER_DB_STATS",
+    "OPEN_READER",
+  ]) {
+    assert.ok(typeof MESSAGE[msgKey] === "string" && MESSAGE[msgKey].length > 0, `Missing MESSAGE.${msgKey}`);
+  }
+
+  const popupMain = readText("src/popup/main.js");
+  assert.ok(popupMain.includes("site-row"), "Popup must preserve Sites Sidebar row");
+  assert.ok(popupMain.includes("showSitesSidebar"), "Popup must preserve showSitesSidebar toggle");
+  assert.ok(!popupMain.includes("sitesButton"), "Popup header must not add a Sites button");
+
+  for (const rel of ["src/reader/reader.html", "src/reader/reader.css", "src/reader/main.js"]) {
+    assert.ok(fs.existsSync(path.join(ROOT, rel)), `Expected reader file ${rel}`);
+  }
+
+  // Verify EN/ID parity and zero emoticons across all offline/reader i18n keys.
+  const prevChrome = globalThis.chrome;
+  globalThis.chrome = { i18n: { getUILanguage: () => "en" } };
+  try {
+    const requiredKeys = [
+      "offlineChapter",
+      "offlineDownload",
+      "offlineScanning",
+      "offlineDownloading",
+      "offlineCancel",
+      "offlineResume",
+      "offlineRead",
+      "offlineExportCbz",
+      "offlineClear",
+      "offlineSavedShort",
+      "offlineSavedBadge",
+      "offlineLibrary",
+      "offlineLibraryShort",
+      "offlineLeaveWarning",
+      "offlineNoPages",
+      "offlineDownloadFailed",
+      "readerLibraryTitle",
+      "readerSearchPlaceholder",
+      "readerClearAll",
+      "readerClearAllConfirm",
+      "readerEmptyLibrary",
+      "readerEmptyHint",
+      "readerBadgeComplete",
+      "readerBadgePartial",
+      "readerRename",
+      "readerSave",
+      "readerDelete",
+      "readerBackToLibrary",
+      "readerModeVertical",
+      "readerModeSingle",
+      "readerZoomFit",
+      "readerZoomWide",
+      "readerZoomOriginal",
+      "readerPrevPage",
+      "readerNextPage",
+      "readerChaptersCount",
+      "readerNotFound",
+    ];
+    const emoticonRe = /\p{Extended_Pictographic}/u;
+    for (const key of requiredKeys) {
+      setUiLang("en");
+      const enVal = t(key);
+      assert.ok(enVal && enVal !== key, `Missing EN i18n string for ${key}`);
+      assert.equal(emoticonRe.test(enVal), false, `Emoticon found in EN string for ${key}`);
+
+      setUiLang("id");
+      const idVal = t(key);
+      assert.ok(idVal && idVal !== key, `Missing ID i18n string for ${key}`);
+      assert.equal(emoticonRe.test(idVal), false, `Emoticon found in ID string for ${key}`);
+      if (key !== "offlineExportCbz") {
+        assert.notEqual(idVal, enVal, `Expected distinct ID translation for ${key}`);
+      }
+    }
+
+    // Check full STRINGS.en and STRINGS.id key parity in source.
+    const i18nSrc = readText("src/shared/i18n.js");
+    const enBlockMatch = /en:\s*\{([\s\S]*?)\n\s*\},\n\s*id:/m.exec(i18nSrc);
+    const idBlockMatch = /id:\s*\{([\s\S]*?)\n\s*\},\n\};/m.exec(i18nSrc);
+    assert.ok(enBlockMatch && idBlockMatch, "Could not locate en/id tables in src/shared/i18n.js");
+    const extractKeys = (block) => [...block.matchAll(/^\s*([A-Za-z0-9_]+)\s*:/gm)].map((m) => m[1]);
+    assert.deepEqual(extractKeys(idBlockMatch[1]), extractKeys(enBlockMatch[1]), "EN and ID key tables must match");
+  } finally {
+    setUiLang("auto");
+    globalThis.chrome = prevChrome;
+  }
+}
+
+// 6. Gate 2 regression probes: metadata suffixes/numeric URL slugs, srcset commas, IDB resume preservation.
+{
+  const idMeta = extractChapterMetadata({
+    titleTag: "Komik Solo Leveling Chapter 10 Bahasa Indonesia",
+  });
+  assert.equal(idMeta.chapterLabel, "Chapter 10");
+  assert.equal(idMeta.title, "Komik Solo Leveling");
+
+  const babMeta = extractChapterMetadata({
+    titleTag: "Baca Komik Solo Leveling Bab 10 Bahasa Indonesia - Komiku",
+  });
+  assert.equal(babMeta.chapterLabel, "Chapter 10");
+  assert.ok(!/\b(?:bab|chapter)\s*10\b/i.test(babMeta.title), `Expected chapter suffix stripped from title, got: ${babMeta.title}`);
+
+  const numericTitleMeta = extractChapterMetadata({
+    url: "https://example.com/manga/86/chapter-12/",
+  });
+  assert.deepEqual(numericTitleMeta, { title: "86", chapterLabel: "Chapter 12" });
+
+  assert.equal(
+    extractLazyImageUrl(
+      {
+        srcset: "https://ex.com/cdn-cgi/image/width=800,quality=85/page1.webp 800w",
+      },
+      "https://ex.com/ch1",
+    ),
+    "https://ex.com/cdn-cgi/image/width=800,quality=85/page1.webp",
+  );
+  assert.equal(
+    extractLazyImageUrl(
+      {
+        srcset:
+          "https://cdn.ex/img/w=600,q=80/1.webp 600w, https://cdn.ex/img/w=1200,q=80/1.webp 1200w",
+      },
+      "https://ex.com/ch1",
+    ),
+    "https://cdn.ex/img/w=1200,q=80/1.webp",
+  );
+
+  // Mock IndexedDB regression for saveChapterStart resume preservation & page overwrite without double-counting.
+  const prevIndexedDb = globalThis.indexedDB;
+  try {
+    const dbs = new Map();
+    const makeReq = () => ({
+      result: undefined,
+      error: null,
+      onsuccess: null,
+      onerror: null,
+      onupgradeneeded: null,
+      onblocked: null,
+    });
+    const fire = (fn, ev) => {
+      if (typeof fn === "function") fn(ev);
+    };
+    globalThis.indexedDB = {
+      open(name, version) {
+        const req = makeReq();
+        queueMicrotask(() => {
+          let dbState = dbs.get(name);
+          const isNew = !dbState;
+          if (!dbState) {
+            dbState = { version, stores: new Map() };
+            dbs.set(name, dbState);
+          }
+          const db = {
+            name,
+            version,
+            onclose: null,
+            onversionchange: null,
+            objectStoreNames: { contains: (s) => dbState.stores.has(s) },
+            createObjectStore(sName, opts) {
+              const storeState = { keyPath: opts.keyPath, data: new Map(), indexes: new Map() };
+              dbState.stores.set(sName, storeState);
+              return {
+                createIndex(idxName, keyPath, idxOpts) {
+                  storeState.indexes.set(idxName, { keyPath, opts: idxOpts });
+                },
+              };
+            },
+            transaction(_storeNames, mode) {
+              const tx = {
+                mode,
+                error: null,
+                oncomplete: null,
+                onerror: null,
+                onabort: null,
+                _pending: 0,
+                _doneScheduled: false,
+              };
+              const maybeComplete = () => {
+                if (tx._pending === 0 && !tx._doneScheduled) {
+                  tx._doneScheduled = true;
+                  queueMicrotask(() => fire(tx.oncomplete, {}));
+                }
+              };
+              const wrapOp = (fn) => {
+                const opReq = makeReq();
+                tx._pending += 1;
+                queueMicrotask(() => {
+                  try {
+                    opReq.result = fn();
+                    fire(opReq.onsuccess, { target: opReq });
+                  } catch (err) {
+                    opReq.error = err;
+                    tx.error = err;
+                    fire(opReq.onerror, { target: opReq });
+                  } finally {
+                    tx._pending -= 1;
+                    maybeComplete();
+                  }
+                });
+                return opReq;
+              };
+              tx.objectStore = (sName) => {
+                const storeState = dbState.stores.get(sName);
+                return {
+                  get: (k) => wrapOp(() => storeState.data.get(k)),
+                  put: (val) => wrapOp(() => {
+                    const k = val[storeState.keyPath];
+                    storeState.data.set(k, val);
+                    return k;
+                  }),
+                  delete: (k) => wrapOp(() => { storeState.data.delete(k); }),
+                  clear: () => wrapOp(() => { storeState.data.clear(); }),
+                  getAll: () => wrapOp(() => Array.from(storeState.data.values())),
+                  index: (idxName) => {
+                    const idx = storeState.indexes.get(idxName);
+                    return {
+                      getAll: (key) => wrapOp(() => Array.from(storeState.data.values()).filter((v) => v[idx.keyPath] === key)),
+                      getAllKeys: (key) => wrapOp(() => Array.from(storeState.data.values()).filter((v) => v[idx.keyPath] === key).map((v) => v[storeState.keyPath])),
+                    };
+                  },
+                };
+              };
+              queueMicrotask(maybeComplete);
+              return tx;
+            },
+            close() { fire(db.onclose, {}); },
+          };
+          req.result = db;
+          if (isNew) fire(req.onupgradeneeded, { target: req });
+          fire(req.onsuccess, { target: req });
+        });
+        return req;
+      },
+    };
+
+    const cid = normalizeChapterId("https://EXAMPLE.com:8080/manga/solo/ch-1/#p=2");
+    const started = await saveChapterStart({
+      id: cid,
+      title: "Solo Leveling",
+      chapterLabel: "Chapter 1",
+      pageCount: 3,
+    });
+    const cover = new Blob([new Uint8Array([1, 2, 3])], { type: "image/webp" });
+    await saveChapterPage({
+      chapterId: cid,
+      pageIndex: 0,
+      blob: new Blob([new Uint8Array(1000)], { type: "image/webp" }),
+      coverBlob: cover,
+    });
+    await saveChapterPage({
+      chapterId: cid,
+      pageIndex: 2,
+      blob: new Blob([new Uint8Array(2000)], { type: "image/webp" }),
+    });
+    const afterOverwrite = await saveChapterPage({
+      chapterId: cid,
+      pageIndex: 0,
+      blob: new Blob([new Uint8Array(1500)], { type: "image/webp" }),
+      coverBlob: null,
+    });
+    assert.equal(afterOverwrite.completedPages, 2);
+    assert.equal(afterOverwrite.totalBytes, 3500);
+    assert.equal(afterOverwrite.coverBlob?.size, 3);
+
+    await finalizeChapter(cid, { status: "partial", pageCount: 3 });
+    const resumed = await saveChapterStart({
+      id: cid,
+      title: "Solo Leveling",
+      pageCount: 3,
+    });
+    assert.equal(resumed.createdAt, started.createdAt);
+    assert.equal(resumed.completedPages, 2);
+    assert.equal(resumed.totalBytes, 3500);
+    assert.equal(resumed.coverBlob?.size, 3);
+    assert.equal(resumed.chapterLabel, "Chapter 1", "Omitting chapterLabel on resume must preserve existing chapterLabel");
+  } finally {
+    globalThis.indexedDB = prevIndexedDb;
+  }
+}
+
+// 7. Regression tests for extended lazy attrs, unloaded stack exemption, and virtualized scroll merge.
+{
+  // Extended lazy attributes (placed after data-cfsrc and before srcset).
+  assert.equal(
+    extractLazyImageUrl({ "data-image": "https://cdn.example/data-image.webp" }),
+    "https://cdn.example/data-image.webp",
+  );
+  assert.equal(
+    extractLazyImageUrl({ "data-page-src": "https://cdn.example/data-page-src.webp" }),
+    "https://cdn.example/data-page-src.webp",
+  );
+  assert.equal(
+    extractLazyImageUrl({ "data-full-src": "https://cdn.example/data-full-src.webp" }),
+    "https://cdn.example/data-full-src.webp",
+  );
+  // data-cfsrc still outranks extended attrs; extended attrs outrank srcset.
+  assert.equal(
+    extractLazyImageUrl({
+      "data-cfsrc": "https://cdn.example/cfsrc.webp",
+      "data-image": "https://cdn.example/data-image.webp",
+    }),
+    "https://cdn.example/cfsrc.webp",
+  );
+  assert.equal(
+    extractLazyImageUrl({
+      "data-page-src": "https://cdn.example/page-src.webp",
+      srcset: "https://cdn.example/srcset.webp 1200w",
+    }),
+    "https://cdn.example/page-src.webp",
+  );
+  // <picture><source srcset / data-srcset> fallback when <img> has only placeholder src.
+  const pictureParent = {
+    tagName: "PICTURE",
+    children: [
+      { tagName: "SOURCE", "data-srcset": "/pages/01.avif 600w, /pages/01-hd.avif 1200w" },
+      { tagName: "SOURCE", srcset: "/pages/01.webp 800w" },
+    ],
+  };
+  assert.equal(
+    extractLazyImageUrl(
+      {
+        src: "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
+        parentElement: pictureParent,
+      },
+      "https://reader.example/ch-5/",
+    ),
+    "https://reader.example/pages/01-hd.avif",
+  );
+
+  // Stacked unloaded lazy <img> placeholders (24x24) must NOT be dropped by filterCardGridItems,
+  // while a decoded 4-column thumbnail row MUST still be dropped.
+  const unloadedStack = Array.from({ length: 20 }, (_, i) => ({
+    target: { kind: "img", el: { complete: false, naturalWidth: 0, naturalHeight: 0 }, url: `https://cdn.ex/p${i}.webp` },
+    top: i * 24,
+    left: 200,
+    width: 24,
+    height: 24,
+    isDecoded: false,
+  }));
+  const decodedGridRow = Array.from({ length: 4 }, (_, i) => ({
+    target: { kind: "img", el: { complete: true, naturalWidth: 300, naturalHeight: 420 }, url: `https://cdn.ex/thumb${i}.webp` },
+    top: 1000,
+    left: i * 240,
+    width: 220,
+    height: 300,
+    isDecoded: true,
+  }));
+  const { decodedLaidOut, unloadedOrUnlaidOut } = partitionTargetsForGridFilter([
+    ...unloadedStack,
+    ...decodedGridRow,
+  ]);
+  const kept = [...filterCardGridItems(decodedLaidOut, 1280), ...unloadedOrUnlaidOut];
+  assert.equal(unloadedOrUnlaidOut.length, 20, "All 20 unloaded placeholders must bypass grid filter");
+  assert.equal(filterCardGridItems(decodedLaidOut, 1280).length, 0, "Decoded 4-col thumbnail grid must be dropped");
+  assert.equal(kept.length, 20);
+
+  // mergeDiscoveredTargets deduplicates by URL, keeps top-to-bottom order across snapshots,
+  // preserves unmounted (virtualized) pages, and upgrades placeholder/disconnected entries.
+  const elPlaceholder = { isConnected: true, complete: false, naturalWidth: 0, naturalHeight: 0 };
+  const elPage1 = { isConnected: false, complete: false, naturalWidth: 0, naturalHeight: 0 };
+  const elPage2Old = { isConnected: true, complete: false, naturalWidth: 0, naturalHeight: 0 };
+  const elPage2Decoded = { isConnected: true, complete: true, naturalWidth: 800, naturalHeight: 1200 };
+  const elPage3 = { isConnected: true, complete: true, naturalWidth: 800, naturalHeight: 1200 };
+
+  const snap1 = mergeDiscoveredTargets([], [
+    { target: { kind: "img", el: elPage1, url: "https://cdn.ex/1.webp" }, orderTop: 0, orderLeft: 0, seq: 0 },
+    { target: { kind: "img", el: elPage2Old, url: "https://cdn.ex/2.webp" }, orderTop: 1200, orderLeft: 0, seq: 1 },
+    { target: { kind: "img", el: elPlaceholder, url: "" }, orderTop: 2400, orderLeft: 0, seq: 2 },
+  ]);
+  // In snap2, page 1 scrolled out and unmounted, page 2 decoded, placeholder got real URL, page 3 appeared.
+  const snap2 = mergeDiscoveredTargets(snap1, [
+    { target: { kind: "img", el: elPage2Decoded, url: "https://cdn.ex/2.webp" }, orderTop: 1200, orderLeft: 0, seq: 0 },
+    { target: { kind: "img", el: elPlaceholder, url: "https://cdn.ex/3.webp" }, orderTop: 2400, orderLeft: 0, seq: 1 },
+    { target: { kind: "img", el: elPage3, url: "https://cdn.ex/4.webp" }, orderTop: 3600, orderLeft: 0, seq: 2 },
+  ]);
+  assert.deepEqual(
+    snap2.map((entry) => entry.url),
+    [
+      "https://cdn.ex/1.webp",
+      "https://cdn.ex/2.webp",
+      "https://cdn.ex/3.webp",
+      "https://cdn.ex/4.webp",
+    ],
+  );
+  assert.equal(snap2[1].target.el, elPage2Decoded, "Should upgrade to decoded element for page 2");
+  assert.equal(snap2[2].url, "https://cdn.ex/3.webp", "Should upgrade placeholder element with real URL");
+}
+
+// 8. Offline Library series grouping & adjacent chapter navigation tests.
+{
+  assert.equal(parseChapterNumber("Chapter 2"), 2);
+  assert.equal(parseChapterNumber("Ch. 12.5"), 12.5);
+  assert.equal(parseChapterNumber("Episode 4"), 4);
+  assert.equal(parseChapterNumber("", "https://mangafire.to/read/ato/chapter-10"), 10);
+
+  const coverCh1 = new Blob([new Uint8Array([1, 2, 3, 4])], { type: "image/webp" });
+  const coverCh2 = new Blob([new Uint8Array([9, 9])], { type: "image/webp" });
+  const chapters = [
+    {
+      id: "https://mangafire.to/read/ato/ch-2",
+      title: "Ato Ippo, Soba ni Kite",
+      chapterLabel: "Chapter 2",
+      siteHost: "mangafire.to",
+      status: "complete",
+      pageCount: 26,
+      completedPages: 26,
+      totalBytes: 5_300_000,
+      coverBlob: coverCh2,
+      updatedAt: 2000,
+    },
+    {
+      id: "https://mangafire.to/read/ato/ch-1",
+      title: "Ato Ippo, Soba ni Kite",
+      chapterLabel: "Chapter 1",
+      siteHost: "mangafire.to",
+      status: "complete",
+      pageCount: 84,
+      completedPages: 84,
+      totalBytes: 21_400_000,
+      coverBlob: coverCh1,
+      updatedAt: 1000,
+    },
+    {
+      id: "https://mangafire.to/read/ato/ch-10",
+      title: "Ato Ippo, Soba ni Kite",
+      chapterLabel: "Chapter 10",
+      siteHost: "mangafire.to",
+      status: "partial",
+      pageCount: 30,
+      completedPages: 12,
+      totalBytes: 2_100_000,
+      coverBlob: null,
+      updatedAt: 3000,
+    },
+    {
+      id: "https://asuracomic.net/solo/ch-1",
+      title: "Solo Leveling",
+      chapterLabel: "Chapter 1",
+      siteHost: "asuracomic.net",
+      status: "complete",
+      pageCount: 40,
+      completedPages: 40,
+      totalBytes: 8_000_000,
+      coverBlob: coverCh2,
+      updatedAt: 1500,
+    },
+  ];
+
+  const grouped = groupChaptersBySeries(chapters);
+  assert.equal(grouped.length, 2, "3 chapters of same title must collapse into 1 series card");
+  assert.equal(grouped[0].title, "Ato Ippo, Soba ni Kite", "Most recently updated series first");
+  assert.equal(grouped[0].chapterCount, 3);
+  assert.equal(grouped[0].totalBytes, 28_800_000);
+  assert.equal(grouped[0].hasPartial, true);
+  assert.equal(grouped[0].coverBlob, coverCh1, "Series cover must prefer earliest chapter (Chapter 1)");
+  assert.deepEqual(
+    grouped[0].chapters.map((c) => c.chapterLabel),
+    ["Chapter 1", "Chapter 2", "Chapter 10"],
+    "Chapters inside series must sort numerically ascending",
+  );
+
+  const adjMid = findAdjacentChapters(chapters, "https://mangafire.to/read/ato/ch-2");
+  assert.equal(adjMid.prevChapter?.chapterLabel, "Chapter 1");
+  assert.equal(adjMid.nextChapter?.chapterLabel, "Chapter 10");
+  assert.equal(adjMid.index, 1);
+  assert.equal(adjMid.total, 3);
+}
+
+// 9. Official cover title cleaning & candidate matching (MyAnimeList / AniList).
+{
+  assert.equal(
+    cleanTitleForCoverSearch("The Stellar Swordmaster [Official] (Colored)"),
+    "The Stellar Swordmaster",
+  );
+  assert.equal(
+    cleanTitleForCoverSearch("Ato Ippo, Soba ni Kite - Chapter 1"),
+    "Ato Ippo, Soba ni Kite",
+  );
+
+  const malCandidates = [
+    {
+      titles: ["Completely Unrelated Romance", "Other Manga"],
+      coverUrl: "https://cdn.myanimelist.net/images/manga/1/wrong.jpg",
+      source: "myanimelist",
+    },
+    {
+      titles: ["Ato Ippo, Soba ni Kite", "Come One Step Closer", "あと一歩、そばに来て"],
+      coverUrl: "https://cdn.myanimelist.net/images/manga/2/right.webp",
+      source: "myanimelist",
+    },
+  ];
+  const picked = pickBestCoverCandidate("Ato Ippo, Soba ni Kite", malCandidates);
+  assert.equal(picked?.coverUrl, "https://cdn.myanimelist.net/images/manga/2/right.webp");
+  assert.equal(picked?.source, "myanimelist");
+
+  const noMatch = pickBestCoverCandidate("Totally Nonexistent Indie Comic 9999", malCandidates);
+  assert.equal(noMatch, null, "Unrelated candidates must be rejected");
+
+  assert.equal(isValidPageCoverUrl("https://cdn.mangafire.to/posters/utopia-cover.jpg"), true);
+  assert.equal(isValidPageCoverUrl("/images/posters/123.webp", "https://mangafire.to/title/abc"), true);
+  assert.equal(isValidPageCoverUrl("https://mangafire.to/assets/logo.png"), false);
+  assert.equal(isValidPageCoverUrl("https://mangafire.to/favicon.ico"), false);
+  assert.equal(isValidPageCoverUrl("https://mangafire.to/og-default.jpg"), false);
+  assert.equal(isValidPageCoverUrl("https://mangafire.to/banner.svg"), false);
+}
+
+console.log(
+  "PASS chapter-downloader unit tests (metadata, lazy URLs, missing indices, backoff, MB format, and contracts)",
+);

@@ -6,8 +6,8 @@
   "scripts": {
     "setup": "node scripts/fetch-models.mjs",
     "build": "bun scripts/build.mjs",
-    "test": "node tests/typography.test.mjs && node tests/translate.test.mjs && node tests/chapter-gate.test.mjs && node tests/bubble-detector.test.mjs && node tests/vertical-tiling.test.mjs && node tests/contour.test.mjs && node tests/inpaint.test.mjs && node tests/byok.test.mjs && node tests/e2e.mjs",
-    "test:unit": "node tests/typography.test.mjs && node tests/translate.test.mjs && node tests/chapter-gate.test.mjs && node tests/bubble-detector.test.mjs && node tests/vertical-tiling.test.mjs && node tests/contour.test.mjs && node tests/inpaint.test.mjs && node tests/byok.test.mjs",
+    "test": "node tests/typography.test.mjs && node tests/translate.test.mjs && node tests/chapter-gate.test.mjs && node tests/bubble-detector.test.mjs && node tests/vertical-tiling.test.mjs && node tests/contour.test.mjs && node tests/inpaint.test.mjs && node tests/byok.test.mjs && node tests/sites.test.mjs && node tests/vertical-jp.test.mjs && node tests/cbz.test.mjs && node tests/chapter-downloader.test.mjs && node tests/e2e.mjs",
+    "test:unit": "node tests/typography.test.mjs && node tests/translate.test.mjs && node tests/chapter-gate.test.mjs && node tests/bubble-detector.test.mjs && node tests/vertical-tiling.test.mjs && node tests/contour.test.mjs && node tests/inpaint.test.mjs && node tests/byok.test.mjs && node tests/sites.test.mjs && node tests/vertical-jp.test.mjs && node tests/cbz.test.mjs && node tests/chapter-downloader.test.mjs",
     "eval:visual": "node tests/visual-eval.mjs"
   },
   "dependencies": {
