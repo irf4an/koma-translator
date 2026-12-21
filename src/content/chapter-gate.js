@@ -81,6 +81,31 @@ export function classifyPageUrl(urlString) {
   return "unknown";
 }
 
+export function isLikelySeriesPageUrl(urlString) {
+  if (!urlString) return false;
+  let parsed;
+  try {
+    parsed = new URL(urlString);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  if (classifyPageUrl(parsed.href) === "reader") return false;
+
+  const strippedPath = (parsed.pathname || "/").replace(LANG_PREFIX_RE, "") || "/";
+  if (strippedPath === "/" || strippedPath === "") return false;
+
+  if (DETAIL_PAGE_RE.test(strippedPath) || UUID_DETAIL_PAGE_RE.test(strippedPath)) {
+    return true;
+  }
+  if (SERIES_LIST_TAIL_RE.test(strippedPath)) {
+    return true;
+  }
+  if (NON_READER_SECTION_RE.test(strippedPath)) return false;
+
+  return false;
+}
+
 export function isDecorativeHref(href, pageOrigin = "") {
   if (!href) return false;
   let parsed;

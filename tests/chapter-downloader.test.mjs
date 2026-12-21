@@ -19,15 +19,22 @@ import {
   parseChapterNumber,
 } from "../src/reader/series.js";
 import {
+  cleanSynopsisText,
   cleanTitleForCoverSearch,
+  extractSlugSearchHint,
   isValidPageCoverUrl,
+  normalizeAuthorName,
   pickBestCoverCandidate,
+  pickBestMetadataCandidate,
 } from "../src/shared/cover-fetcher.js";
 import {
+  deleteSeriesMeta,
   finalizeChapter,
+  getSeriesMeta,
   normalizeChapterId,
   saveChapterPage,
   saveChapterStart,
+  saveSeriesMeta,
 } from "../src/shared/chapter-db.js";
 import { MESSAGE } from "../src/shared/consts.js";
 import { setUiLang, t } from "../src/shared/i18n.js";
@@ -559,6 +566,23 @@ const readText = (relPath) => fs.readFileSync(path.join(ROOT, relPath), "utf8");
     assert.equal(resumed.totalBytes, 3500);
     assert.equal(resumed.coverBlob?.size, 3);
     assert.equal(resumed.chapterLabel, "Chapter 1", "Omitting chapterLabel on resume must preserve existing chapterLabel");
+
+    const savedMeta = await saveSeriesMeta("mangafire.to::utopia", {
+      format: "One-shot",
+      year: 2025,
+      status: "Finished",
+      safe: true,
+      storyAuthors: ["Yugureuchusen"],
+      artAuthors: ["Yugureuchusen"],
+      synopsis: "In 2045, extreme summer weather...",
+    });
+    assert.equal(savedMeta.key, "mangafire.to::utopia");
+    assert.equal(savedMeta.year, 2025);
+    const loadedMeta = await getSeriesMeta("mangafire.to::utopia");
+    assert.equal(loadedMeta?.format, "One-shot");
+    assert.deepEqual(loadedMeta?.storyAuthors, ["Yugureuchusen"]);
+    await deleteSeriesMeta("mangafire.to::utopia");
+    assert.equal(await getSeriesMeta("mangafire.to::utopia"), null);
   } finally {
     globalThis.indexedDB = prevIndexedDb;
   }
@@ -788,6 +812,131 @@ const readText = (relPath) => fs.readFileSync(path.join(ROOT, relPath), "utf8");
   assert.equal(isValidPageCoverUrl("https://mangafire.to/favicon.ico"), false);
   assert.equal(isValidPageCoverUrl("https://mangafire.to/og-default.jpg"), false);
   assert.equal(isValidPageCoverUrl("https://mangafire.to/banner.svg"), false);
+
+  assert.equal(
+    cleanSynopsisText("In 2045,<br/> extreme <i>heat</i> &amp; A.I. [Written by MAL Rewrite] (Source: MAL)"),
+    "In 2045, extreme heat & A.I.",
+  );
+  assert.equal(normalizeAuthorName("Takeda, Toriumon"), "Toriumon Takeda");
+  assert.equal(normalizeAuthorName("Yugureuchusen"), "Yugureuchusen");
+  assert.equal(
+    extractSlugSearchHint("https://mangafire.to/title/0m3m3-utopia-yugureuchusen/chapter/v5ez5jz", "utopia"),
+    "utopia yugureuchusen",
+  );
+  assert.equal(
+    extractSlugSearchHint("https://mangafire.to/title/0m3m3-utopia/chapter/v5ez5jz", "utopia"),
+    "",
+  );
+
+  // Multiple exact "utopia" matches: romanized author slug hint must pick the 2025 oneshot.
+  const utopiaCands = [
+    {
+      title: "Utopia",
+      titles: ["Utopia", "ゆーとぴあ"],
+      year: 1982,
+      coverUrl: "https://anilist.co/1982.jpg",
+      meta: { storyAuthors: ["Hisao Maki"], artAuthors: ["Kazuo Kamimura"], popularityCount: 49, synopsis: "Set in Ginza." },
+    },
+    {
+      title: "utopia",
+      titles: ["utopia", "ユートピア"],
+      year: 2025,
+      coverUrl: "https://anilist.co/2025.jpg",
+      meta: { storyAuthors: ["Yuugureuchuusen"], artAuthors: ["Yuugureuchuusen"], popularityCount: 136, synopsis: "In 2045..." },
+    },
+  ];
+  const pickedUtopia = pickBestMetadataCandidate("utopia", utopiaCands, {
+    sourceUrl: "https://mangafire.to/title/0m3m3-utopia-yugureuchusen/chapter/v5ez5jz",
+  });
+  assert.equal(pickedUtopia?.year, 2025, "Slug hint yugureuchusen must disambiguate Yuugureuchuusen");
+
+  // Multiple exact matches without slug hint must pick the popular main series instead of null.
+  const bleachCands = [
+    {
+      title: "Bleach",
+      titles: ["Bleach"],
+      year: 2020,
+      coverUrl: "https://anilist.co/bleach-minor.jpg",
+      meta: { storyAuthors: ["Other"], artAuthors: ["Other"], popularityCount: 20, synopsis: "" },
+    },
+    {
+      title: "Bleach",
+      titles: ["Bleach"],
+      year: 2001,
+      coverUrl: "https://anilist.co/bleach-main.jpg",
+      meta: { storyAuthors: ["Tite Kubo"], artAuthors: ["Tite Kubo"], popularityCount: 120000, synopsis: "Ichigo Kurosaki..." },
+    },
+  ];
+  const pickedBleach = pickBestMetadataCandidate("Bleach", bleachCands);
+  assert.equal(pickedBleach?.year, 2001, "Popular main series must win when multiple exact matches exist");
+}
+
+// 9. Offline Reader progress persistence & Continue button helpers.
+{
+  const {
+    formatShortChapterLabel,
+    saveReadingProgress,
+    getChapterReadingProgress,
+    getSeriesReadingProgress,
+    clearChapterReadingProgress,
+    migrateSeriesReadingProgress,
+    clearAllReadingProgress,
+  } = await import("../src/reader/progress.js");
+
+  assert.equal(formatShortChapterLabel("Chapter 1"), "Ch. 1");
+  assert.equal(formatShortChapterLabel("Chapter 12.5"), "Ch. 12.5");
+  assert.equal(formatShortChapterLabel("Episode 3"), "Ep. 3");
+  assert.equal(formatShortChapterLabel("Prologue"), "Prologue");
+
+  const mem = new Map();
+  const mockStorage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+    removeItem: (k) => mem.delete(k),
+  };
+
+  const series = {
+    key: "mangafire.to::before you go extinct",
+    chapters: [
+      { id: "ch1", chapterLabel: "Chapter 1", pageCount: 37 },
+      { id: "ch2", chapterLabel: "Chapter 2", pageCount: 24 },
+    ],
+  };
+
+  assert.equal(getSeriesReadingProgress(series, mockStorage), null);
+
+  saveReadingProgress(
+    { seriesKey: series.key, chapterId: "ch1", pageIndex: 16, totalPages: 37 },
+    mockStorage,
+  );
+  const chProg = getChapterReadingProgress("ch1", mockStorage);
+  assert.equal(chProg?.pageIndex, 16);
+  assert.equal(chProg?.totalPages, 37);
+
+  const serProg = getSeriesReadingProgress(series, mockStorage);
+  assert.equal(serProg?.chapter.id, "ch1");
+  assert.equal(serProg?.pageIndex, 16);
+
+  // Migrate progress on series rename.
+  const nextKey = "mangafire.to::before you go extinct renamed";
+  migrateSeriesReadingProgress(series.key, nextKey, mockStorage);
+  assert.equal(getSeriesReadingProgress(series, mockStorage), null);
+  assert.equal(
+    getSeriesReadingProgress({ ...series, key: nextKey }, mockStorage)?.chapter.id,
+    "ch1",
+  );
+
+  // Deleting chapter clears both chapter and series pointer.
+  clearChapterReadingProgress("ch1", nextKey, mockStorage);
+  assert.equal(getChapterReadingProgress("ch1", mockStorage), null);
+  assert.equal(getSeriesReadingProgress({ ...series, key: nextKey }, mockStorage), null);
+
+  saveReadingProgress(
+    { seriesKey: nextKey, chapterId: "ch2", pageIndex: 5, totalPages: 24 },
+    mockStorage,
+  );
+  clearAllReadingProgress(mockStorage);
+  assert.equal(getChapterReadingProgress("ch2", mockStorage), null);
 }
 
 console.log(

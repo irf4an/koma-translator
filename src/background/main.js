@@ -10,11 +10,15 @@ import {
   getChapterPage,
   getSavedPageIndices,
   getStorageStats,
+  listChapters,
+  normalizeChapterId,
   saveChapterPage,
   saveChapterStart,
+  saveSeriesMeta,
 } from "../shared/chapter-db.js";
 import { runByokTextTranslate, testByokConnection } from "./byok.js";
-import { fetchOfficialMangaCoverBlob } from "../shared/cover-fetcher.js";
+import { createBatchManager } from "./batch-downloader.js";
+import { fetchBestSeriesMetadata, fetchOfficialMangaCoverBlob } from "../shared/cover-fetcher.js";
 
 const OFFSCREEN_PATH = "src/offscreen/offscreen.html";
 const SIDEPANEL_PATH = "src/sidepanel/sidepanel.html";
@@ -23,6 +27,17 @@ const MENU_ID = "mt-toggle-site";
 const SITES_MENU_ID = "mt-open-sites-sidebar";
 
 let creatingOffscreen = null;
+
+const batchManager = createBatchManager({
+  getChapter,
+  getStorageStats,
+});
+
+if (chrome.tabs?.onRemoved) {
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    batchManager.handleTabRemoved(tabId);
+  });
+}
 
 async function hasOffscreen() {
   if (chrome.runtime.getContexts) {
@@ -495,6 +510,30 @@ async function handleChapterDbStats() {
   return { ok: true, stats };
 }
 
+async function handleChapterDbCheckSaved(payload = {}) {
+  const ids = Array.isArray(payload.chapterIds) ? payload.chapterIds : [];
+  const [chapters, stats] = await Promise.all([listChapters().catch(() => []), getStorageStats()]);
+  const byId = new Map();
+  for (const ch of chapters) {
+    if (ch?.id) byId.set(ch.id, ch);
+  }
+  const savedIds = [];
+  const partialIds = [];
+  for (const rawId of ids) {
+    const id = normalizeChapterId(rawId);
+    const ch = byId.get(id);
+    if (!ch) continue;
+    const total = Number(ch.pageCount) || 0;
+    const done = Number(ch.completedPages) || 0;
+    if (ch.status === "complete" && total > 0 && done >= total) {
+      savedIds.push(id);
+    } else if (done > 0) {
+      partialIds.push(id);
+    }
+  }
+  return { ok: true, savedIds, partialIds, stats };
+}
+
 async function handleOpenReader(payload = {}) {
   const chapterId = String(payload.chapterId || "").trim();
   const suffix = chapterId ? `#chapter=${encodeURIComponent(chapterId)}` : "";
@@ -511,6 +550,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
   if (message?.target === "background" && message.type === MESSAGE.OFFSCREEN_OCR) {
+    batchManager.touchWorkerActivity(sender?.tab?.id ?? null);
     handleOcrRequest(message, sender)
       .then((response) => sendResponse(response))
       .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
@@ -553,6 +593,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
   if (message?.target === "background" && message.type === MESSAGE.CHAPTER_DB_SAVE_PAGE) {
+    batchManager.touchWorkerActivity(sender?.tab?.id ?? null);
     handleChapterDbSavePage(message.payload)
       .then((response) => sendResponse(response))
       .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
@@ -588,6 +629,43 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
     return true;
   }
+  if (message?.target === "background" && message.type === MESSAGE.CHAPTER_DB_CHECK_SAVED) {
+    handleChapterDbCheckSaved(message.payload)
+      .then((response) => sendResponse(response))
+      .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
+    return true;
+  }
+  if (message?.target === "background" && message.type === MESSAGE.BATCH_START) {
+    const payload = message.payload || {};
+    batchManager
+      .startBatch({
+        seriesTitle: payload.seriesTitle,
+        seriesUrl: payload.seriesUrl,
+        seriesCoverUrl: payload.seriesCoverUrl,
+        siteHost: payload.siteHost,
+        chapters: payload.chapters,
+        sourceTabId: sender?.tab?.id ?? null,
+      })
+      .then((state) => sendResponse({ ok: true, state }))
+      .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
+    return true;
+  }
+  if (message?.target === "background" && message.type === MESSAGE.BATCH_CANCEL) {
+    batchManager
+      .cancelBatch()
+      .then((state) => sendResponse({ ok: true, state }))
+      .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
+    return true;
+  }
+  if (message?.target === "background" && message.type === MESSAGE.BATCH_GET_STATE) {
+    sendResponse({ ok: true, state: batchManager.getState() });
+    return false;
+  }
+  if (message?.target === "background" && message.type === MESSAGE.BATCH_CHAPTER_PROGRESS) {
+    batchManager.handleWorkerProgress(sender?.tab?.id ?? null, message.payload || {});
+    sendResponse({ ok: true });
+    return false;
+  }
   if (message?.target === "background" && message.type === MESSAGE.OPEN_READER) {
     handleOpenReader(message.payload)
       .then((response) => sendResponse(response))
@@ -595,10 +673,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
   if (message?.target === "background" && message.type === MESSAGE.FETCH_MANGA_COVER) {
-    fetchOfficialMangaCoverBlob(message.payload?.title || "", {
-      pageCoverUrl: message.payload?.pageCoverUrl || "",
-    })
+    const title = message.payload?.title || "";
+    const pageCoverUrl = message.payload?.pageCoverUrl || "";
+    const seriesKey = message.payload?.seriesKey || "";
+    const sourceUrl = message.payload?.sourceUrl || "";
+    fetchOfficialMangaCoverBlob(title, { pageCoverUrl, sourceUrl })
       .then(async (hit) => {
+        if (seriesKey) {
+          const meta =
+            hit?.meta || (await fetchBestSeriesMetadata(title, { sourceUrl }).catch(() => null));
+          if (meta) {
+            await saveSeriesMeta(seriesKey, meta).catch(() => {});
+          }
+        }
         if (!hit?.blob) return { ok: true, found: false };
         const { base64, mimeType } = await blobToBase64(hit.blob);
         return { ok: true, found: true, coverBase64: base64, coverMimeType: mimeType, source: hit.source };

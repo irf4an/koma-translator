@@ -1,7 +1,8 @@
 const DB_NAME = "koma-offline-chapters";
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const CHAPTERS_STORE = "chapters";
 const PAGES_STORE = "pages";
+const SERIES_META_STORE = "seriesMeta";
 const BASE64_CHUNK_SIZE = 0x8000;
 
 let cachedDbPromise = null;
@@ -73,6 +74,9 @@ export function openChapterDb() {
       if (!db.objectStoreNames.contains(PAGES_STORE)) {
         const pages = db.createObjectStore(PAGES_STORE, { keyPath: "key" });
         pages.createIndex("chapterId", "chapterId", { unique: false });
+      }
+      if (!db.objectStoreNames.contains(SERIES_META_STORE)) {
+        db.createObjectStore(SERIES_META_STORE, { keyPath: "key" });
       }
     };
 
@@ -433,10 +437,56 @@ export async function deleteChapter(chapterId) {
 
 export async function clearAllChapters() {
   const db = await openChapterDb();
-  const tx = db.transaction([CHAPTERS_STORE, PAGES_STORE], "readwrite");
+  const storeNames = db.objectStoreNames.contains(SERIES_META_STORE)
+    ? [CHAPTERS_STORE, PAGES_STORE, SERIES_META_STORE]
+    : [CHAPTERS_STORE, PAGES_STORE];
+  const tx = db.transaction(storeNames, "readwrite");
   const done = txDone(tx);
   tx.objectStore(CHAPTERS_STORE).clear();
   tx.objectStore(PAGES_STORE).clear();
+  if (db.objectStoreNames.contains(SERIES_META_STORE)) {
+    tx.objectStore(SERIES_META_STORE).clear();
+  }
+  await done;
+}
+
+export async function getSeriesMeta(seriesKey) {
+  const key = String(seriesKey || "").trim();
+  if (!key) return null;
+  const db = await openChapterDb();
+  if (!db.objectStoreNames.contains(SERIES_META_STORE)) return null;
+  const tx = db.transaction([SERIES_META_STORE], "readonly");
+  const done = txDone(tx);
+  const record = await reqToPromise(tx.objectStore(SERIES_META_STORE).get(key));
+  await done;
+  return record || null;
+}
+
+export async function saveSeriesMeta(seriesKey, meta = {}) {
+  const key = String(seriesKey || "").trim();
+  if (!key || !meta || typeof meta !== "object") return null;
+  const db = await openChapterDb();
+  if (!db.objectStoreNames.contains(SERIES_META_STORE)) return null;
+  const tx = db.transaction([SERIES_META_STORE], "readwrite");
+  const done = txDone(tx);
+  const record = {
+    ...meta,
+    key,
+    updatedAt: Date.now(),
+  };
+  await reqToPromise(tx.objectStore(SERIES_META_STORE).put(record));
+  await done;
+  return record;
+}
+
+export async function deleteSeriesMeta(seriesKey) {
+  const key = String(seriesKey || "").trim();
+  if (!key) return;
+  const db = await openChapterDb();
+  if (!db.objectStoreNames.contains(SERIES_META_STORE)) return;
+  const tx = db.transaction([SERIES_META_STORE], "readwrite");
+  const done = txDone(tx);
+  tx.objectStore(SERIES_META_STORE).delete(key);
   await done;
 }
 

@@ -5,25 +5,33 @@ import { normalizeUiTheme, UI_THEME_CSS } from "../shared/ui-theme.js";
 import {
   clearAllChapters,
   deleteChapter,
-  getChapterPage,
+  deleteSeriesMeta,
   getChapterWithPages,
+  getSeriesMeta,
   getStorageStats,
   listChapters,
   normalizeChapterId,
   renameChapter,
-  updateChapterCover,
+  saveSeriesMeta,
 } from "../shared/chapter-db.js";
 import { buildCbzBlob, sanitizeCbzFilename } from "../shared/cbz.js";
-import {
-  fetchCoverBlobFromUrl,
-  searchOfficialCoverCandidates,
-} from "../shared/cover-fetcher.js";
+import { fetchBestSeriesMetadata } from "../shared/cover-fetcher.js";
 import {
   findAdjacentChapters,
   groupChaptersBySeries,
   isChapterComplete,
   normalizeSeriesKey,
 } from "./series.js";
+import {
+  clearAllReadingProgress,
+  clearChapterReadingProgress,
+  clearSeriesReadingProgress,
+  formatShortChapterLabel,
+  getChapterReadingProgress,
+  getSeriesReadingProgress,
+  migrateSeriesReadingProgress,
+  saveReadingProgress,
+} from "./progress.js";
 
 const MODE_STORAGE_KEY = "koma_reader_mode";
 const ZOOM_STORAGE_KEY = "koma_reader_zoom";
@@ -40,6 +48,9 @@ const ICON = {
   next: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>`,
   sort: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 15l5 5 5-5"/><path d="M7 9l5-5 5 5"/></svg>`,
   refresh: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>`,
+  globe: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.5"/><path d="M2.5 12h19"/><path d="M12 2.5a14 14 0 0 1 0 19"/><path d="M12 2.5a14 14 0 0 0 0 19"/></svg>`,
+  star: `<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"><polygon points="12 2.5 15.09 8.76 22 9.77 17 14.64 18.18 21.52 12 18.27 5.82 21.52 7 14.64 2 9.77 8.91 8.76 12 2.5"/></svg>`,
+  chevronDown: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`,
   coverFallback: `<svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="10" x2="21" y2="10"/><line x1="11" y1="10" x2="11" y2="21"/></svg>`,
 };
 
@@ -81,6 +92,27 @@ function formatBytesMb(bytes) {
   if (num <= 0) return "0 MB";
   const mb = num / (1024 * 1024);
   return `${mb >= 100 ? mb.toFixed(0) : mb.toFixed(1)} MB`;
+}
+
+function formatCompactCount(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return "";
+  if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+  if (num >= 1_000) return `${(num / 1_000).toFixed(1).replace(/\.0$/, "")}k`;
+  return String(Math.round(num));
+}
+
+function localizeSeriesStatus(rawStatus) {
+  const s = String(rawStatus || "").trim();
+  if (!s) return "";
+  if (uiLang() !== "id") return s;
+  const low = s.toLowerCase();
+  if (low === "finished") return "Tamat";
+  if (low === "publishing") return "Berlangsung";
+  if (low === "on hiatus") return "Hiatus";
+  if (low === "cancelled") return "Dibatalkan";
+  if (low === "upcoming") return "Segera Terbit";
+  return s;
 }
 
 function formatDate(timestamp) {
@@ -151,6 +183,21 @@ function localizedExtra(key, param = "") {
   if (key === "coverSearchBtn") return isId ? "Cari" : "Search";
   if (key === "usePageOne") return isId ? "Pakai Halaman 1" : "Use Page 1";
   if (key === "close") return isId ? "Tutup" : "Close";
+  if (key === "storyLabel") return isId ? "Cerita" : "Story";
+  if (key === "artLabel") return isId ? "Ilustrasi" : "Art";
+  if (key === "authorLabel") return isId ? "Penulis" : "Author";
+  if (key === "safeLabel") return isId ? "Aman" : "Safe";
+  if (key === "showMore") return isId ? "Selengkapnya" : "Show more";
+  if (key === "showLess") return isId ? "Tutup" : "Show less";
+  if (key === "toggleAltTitles") return isId ? "Tampilkan judul alternatif" : "Toggle alternative titles";
+  if (key === "chapterSingular") return "chapter";
+  if (key === "genresHeading") return isId ? "Genre" : "Genres";
+  if (key === "themesHeading") return isId ? "Tema" : "Themes";
+  if (key === "tagsHeading") return isId ? "Tag" : "Tags";
+  if (key === "trackersHeading") return isId ? "Tautan" : "Trackers";
+  if (key === "moreInLibrary") return isId ? "Lainnya di Pustaka" : "More in Library";
+  if (key === "chapterSearchPlaceholder") return isId ? "Cari chapter…" : "Chapter no.";
+  if (key === "continueReading") return isId ? "Lanjutkan" : "Continue";
   return key;
 }
 
@@ -163,10 +210,16 @@ const state = {
   chapters: [],
   stats: { chapterCount: 0, totalBytes: 0 },
   searchQuery: "",
+  chapterSearch: "",
   chapterSort: readStoredChoice(CHAPTER_SORT_STORAGE_KEY, ["asc", "desc"], "asc"),
   editingSeriesTitle: false,
   editingChapterId: "",
   confirmDialogOpen: false,
+  activeSeriesMeta: null,
+  metaLoadingKey: "",
+  altTitlesExpanded: false,
+  synopsisExpanded: false,
+  metaFetchedKeys: new Set(),
   activeChapter: null,
   activePages: [],
   activePageUrls: [],
@@ -177,6 +230,7 @@ const state = {
   topbarVisible: true,
   lastScrollY: 0,
   suppressAutoHideUntil: 0,
+  suppressProgressUntil: 0,
 };
 
 const dom = {
@@ -495,6 +549,7 @@ function openClearAllConfirm() {
     confirmLabel: t("readerClearAll"),
     onConfirm: async () => {
       await clearAllChapters();
+      clearAllReadingProgress();
       await refreshLibraryData();
     },
   });
@@ -639,7 +694,12 @@ function buildChapterListRow(chapter, series) {
     return form;
   }
 
-  const metaParts = [pageText, formatBytesMb(chapter.totalBytes)];
+  const chProgress = getChapterReadingProgress(chapter.id);
+  const hasResume = Boolean(chProgress && chProgress.pageIndex > 0);
+  const displayPageText = hasResume
+    ? `p. ${chProgress.pageIndex + 1} / ${chProgress.totalPages || completedPages || totalPages}`
+    : pageText;
+  const metaParts = [displayPageText, formatBytesMb(chapter.totalBytes)];
   const dateStr = formatDate(chapter.updatedAt || chapter.createdAt);
   if (dateStr) metaParts.push(dateStr);
 
@@ -669,7 +729,7 @@ function buildChapterListRow(chapter, series) {
           className: "btn btn-primary btn-compact",
           onclick: () => navigateToChapter(chapter.id),
         },
-        [svgIcon(ICON.book), el("span", {}, t("offlineRead"))],
+        [svgIcon(ICON.book), el("span", {}, hasResume ? localizedExtra("continueReading") : t("offlineRead"))],
       ),
       el(
         "button",
@@ -709,6 +769,7 @@ function buildChapterListRow(chapter, series) {
               confirmLabel: t("readerDelete"),
               onConfirm: async () => {
                 await deleteChapter(chapter.id);
+                clearChapterReadingProgress(chapter.id, series.key);
                 await refreshLibraryData();
               },
             });
@@ -718,166 +779,6 @@ function buildChapterListRow(chapter, series) {
       ),
     ]),
   ]);
-}
-
-function openCoverPickerDialog(series, firstChapter) {
-  if (!firstChapter || state.confirmDialogOpen) return;
-  state.confirmDialogOpen = true;
-  let searchController = null;
-
-  const closeModal = () => {
-    searchController?.abort();
-    state.confirmDialogOpen = false;
-    backdrop.remove();
-  };
-
-  const searchInput = el("input", {
-    type: "search",
-    className: "inline-input",
-    value: series.title || "",
-    placeholder: localizedExtra("titlePlaceholder"),
-    "aria-label": localizedExtra("titlePlaceholder"),
-  });
-
-  const statusLine = el("p", { className: "cover-picker-status" }, localizedExtra("refreshingCover"));
-  const gridEl = el("div", { className: "cover-picker-grid" });
-
-  const applyCoverBlob = async (blob) => {
-    if (!blob || blob.size <= 0) return;
-    await updateChapterCover(firstChapter.id, blob);
-    closeModal();
-    await refreshLibraryData();
-  };
-
-  const runSearch = async (queryText) => {
-    searchController?.abort();
-    searchController = new AbortController();
-    const { signal } = searchController;
-    gridEl.textContent = "";
-    statusLine.textContent = localizedExtra("refreshingCover");
-    statusLine.hidden = false;
-
-    const candidates = await searchOfficialCoverCandidates(queryText, { signal }).catch(() => []);
-    if (signal.aborted) return;
-
-    if (!candidates.length) {
-      statusLine.textContent = localizedExtra("coverNotFound");
-      statusLine.hidden = false;
-      return;
-    }
-
-    statusLine.hidden = true;
-    const frag = document.createDocumentFragment();
-    for (const cand of candidates) {
-      const subText = cand.year ? `${cand.source} · ${cand.year}` : cand.source;
-      const itemBtn = el(
-        "button",
-        {
-          type: "button",
-          className: "cover-choice",
-          onclick: async () => {
-            itemBtn.disabled = true;
-            const blob = await fetchCoverBlobFromUrl(cand.coverUrl);
-            if (blob) {
-              await applyCoverBlob(blob);
-            } else {
-              itemBtn.disabled = false;
-            }
-          },
-        },
-        [
-          el("div", { className: "cover-choice-thumb" }, [
-            el("img", { src: cand.coverUrl, alt: cand.title, loading: "lazy" }),
-          ]),
-          el("span", { className: "cover-choice-title", title: cand.title }, cand.title),
-          el("span", { className: "cover-choice-source" }, subText),
-        ],
-      );
-      frag.append(itemBtn);
-    }
-    gridEl.append(frag);
-  };
-
-  const searchForm = el(
-    "form",
-    {
-      className: "cover-picker-search",
-      onsubmit: (event) => {
-        event.preventDefault();
-        void runSearch(searchInput.value);
-      },
-    },
-    [
-      searchInput,
-      el("button", { type: "submit", className: "btn btn-primary btn-compact" }, localizedExtra("coverSearchBtn")),
-    ],
-  );
-
-  const usePageOneBtn = el(
-    "button",
-    {
-      type: "button",
-      className: "btn btn-compact",
-      onclick: async () => {
-        usePageOneBtn.disabled = true;
-        try {
-          const pageZero = await getChapterPage(firstChapter.id, 0);
-          if (pageZero?.blob) {
-            await applyCoverBlob(pageZero.blob);
-            return;
-          }
-        } finally {
-          usePageOneBtn.disabled = false;
-        }
-      },
-    },
-    localizedExtra("usePageOne"),
-  );
-
-  const closeBtn = el(
-    "button",
-    {
-      type: "button",
-      className: "btn btn-compact",
-      onclick: closeModal,
-    },
-    localizedExtra("close"),
-  );
-
-  const backdrop = el(
-    "div",
-    {
-      className: "modal-backdrop",
-      role: "dialog",
-      "aria-modal": "true",
-      "aria-label": localizedExtra("coverPickerTitle"),
-      onclick: (event) => {
-        if (event.target === backdrop) closeModal();
-      },
-      onkeydown: (event) => {
-        if (event.key === "Escape") {
-          event.preventDefault();
-          closeModal();
-        }
-      },
-    },
-    [
-      el("div", { className: "modal-card cover-picker-modal" }, [
-        el("div", { className: "cover-picker-head" }, [
-          el("h2", { className: "cover-picker-title" }, localizedExtra("coverPickerTitle")),
-          closeBtn,
-        ]),
-        searchForm,
-        statusLine,
-        gridEl,
-        el("div", { className: "cover-picker-footer" }, [usePageOneBtn]),
-      ]),
-    ],
-  );
-
-  document.body.append(backdrop);
-  searchInput.focus();
-  void runSearch(series.title || "");
 }
 
 function mountSeriesDetailShell() {
@@ -917,9 +818,13 @@ function mountSeriesDetailShell() {
                 message: localizedExtra("deleteSeriesConfirm", series.title),
                 confirmLabel: localizedExtra("deleteSeries"),
                 onConfirm: async () => {
+                  const ids = series.chapters.map((ch) => ch.id);
                   for (const ch of series.chapters) {
                     await deleteChapter(ch.id);
                   }
+                  clearSeriesReadingProgress(series.key, ids);
+                  await deleteSeriesMeta(series.key).catch(() => {});
+                  state.activeSeriesMeta = null;
                   await refreshLibraryData();
                 },
               });
@@ -958,6 +863,14 @@ function mountSeriesDetailShell() {
           }
           state.editingSeriesTitle = false;
           const nextKey = normalizeSeriesKey({ title: nextTitle, siteHost: series.siteHost });
+          migrateSeriesReadingProgress(series.key, nextKey);
+          if (state.activeSeriesMeta) {
+            const migrated = await saveSeriesMeta(nextKey, state.activeSeriesMeta).catch(() => null);
+            await deleteSeriesMeta(series.key).catch(() => {});
+            state.activeSeriesMeta = migrated;
+          } else {
+            state.metaFetchedKeys.delete(nextKey);
+          }
           state.routeSeriesKey = nextKey;
           const [chapters, stats] = await Promise.all([listChapters(), getStorageStats()]);
           state.chapters = chapters;
@@ -1006,56 +919,303 @@ function mountSeriesDetailShell() {
   }
 
   const firstChapter = series.chapters[0];
+  const meta =
+    state.activeSeriesMeta && state.activeSeriesMeta.key === series.key
+      ? state.activeSeriesMeta
+      : null;
+
+  const chapterCountText =
+    series.chapterCount === 1
+      ? `1 ${localizedExtra("chapterSingular")}`
+      : `${series.chapterCount} ${t("readerChaptersCount")}`;
   const heroMeta = [
     series.siteHost || "local",
-    `${series.chapterCount} ${t("readerChaptersCount")}`,
+    chapterCountText,
     `${series.totalPages} p`,
     formatBytesMb(series.totalBytes),
   ].join(" · ");
 
-  const refreshCoverBtn = el(
-    "button",
-    {
-      type: "button",
-      className: "btn",
-      onclick: () => openCoverPickerDialog(series, firstChapter),
-    },
-    [svgIcon(ICON.refresh), el("span", {}, localizedExtra("refreshCover"))],
-  );
+  // 1. Metadata chips row (Format, Year, Status dot, Safe), or subtle skeleton while fetching.
+  let badgesRow = null;
+  if (!meta && state.metaLoadingKey === series.key) {
+    badgesRow = el("div", { className: "series-meta-skeleton", "aria-hidden": "true" }, [
+      el("span", { className: "series-skeleton-pill" }),
+      el("span", { className: "series-skeleton-pill is-short" }),
+      el("span", { className: "series-skeleton-pill" }),
+    ]);
+  } else if (meta && (meta.format || meta.year || meta.status || meta.safe)) {
+    const chips = [];
+    if (meta.format) {
+      chips.push(el("span", { className: "series-badge" }, meta.format));
+    }
+    if (meta.year) {
+      chips.push(el("span", { className: "series-badge" }, String(meta.year)));
+    }
+    if (meta.status) {
+      const lowStatus = String(meta.status).toLowerCase();
+      const dotClass =
+        lowStatus === "finished"
+          ? "is-finished"
+          : lowStatus === "publishing"
+            ? "is-publishing"
+            : "is-other";
+      chips.push(
+        el("span", { className: "series-badge series-badge-status" }, [
+          el("span", { className: `series-status-dot ${dotClass}`, "aria-hidden": "true" }),
+          el("span", {}, localizeSeriesStatus(meta.status)),
+        ]),
+      );
+    }
+    if (meta.safe) {
+      chips.push(el("span", { className: "series-badge" }, localizedExtra("safeLabel")));
+    }
+    if (chips.length) {
+      badgesRow = el("div", { className: "series-badges-row" }, chips);
+    }
+  }
+
+  // 2. Story & Art credits row.
+  let creditsRow = null;
+  const storyList = Array.isArray(meta?.storyAuthors) ? meta.storyAuthors.filter(Boolean) : [];
+  const artList = Array.isArray(meta?.artAuthors) ? meta.artAuthors.filter(Boolean) : [];
+  if (storyList.length || artList.length) {
+    const items = [];
+    if (storyList.length && artList.length) {
+      items.push(
+        el("span", { className: "series-credit-item" }, [
+          el("span", { className: "series-credit-label" }, localizedExtra("storyLabel")),
+          el("span", { className: "series-credit-val" }, storyList.join(", ")),
+        ]),
+      );
+      items.push(
+        el("span", { className: "series-credit-item" }, [
+          el("span", { className: "series-credit-label" }, localizedExtra("artLabel")),
+          el("span", { className: "series-credit-val" }, artList.join(", ")),
+        ]),
+      );
+    } else if (storyList.length) {
+      items.push(
+        el("span", { className: "series-credit-item" }, [
+          el("span", { className: "series-credit-label" }, localizedExtra("authorLabel")),
+          el("span", { className: "series-credit-val" }, storyList.join(", ")),
+        ]),
+      );
+    } else {
+      items.push(
+        el("span", { className: "series-credit-item" }, [
+          el("span", { className: "series-credit-label" }, localizedExtra("artLabel")),
+          el("span", { className: "series-credit-val" }, artList.join(", ")),
+        ]),
+      );
+    }
+    creditsRow = el("div", { className: "series-credits-row" }, items);
+  }
+
+  // 3. Expandable alternative titles row.
+  let altTitlesRow = null;
+  const altTitles = Array.isArray(meta?.altTitles) ? meta.altTitles.filter(Boolean) : [];
+  if (altTitles.length) {
+    const joinedAlt = altTitles.join(" / ");
+    const canExpandAlt = altTitles.length > 1 || joinedAlt.length > 55;
+    const altTextEl = el(
+      "span",
+      { className: `series-alt-text${state.altTitlesExpanded ? " is-expanded" : ""}` },
+      joinedAlt,
+    );
+    const toggleAltBtn = canExpandAlt
+      ? el(
+          "button",
+          {
+            type: "button",
+            className: `series-alt-toggle${state.altTitlesExpanded ? " is-expanded" : ""}`,
+            "aria-label": localizedExtra("toggleAltTitles"),
+            "aria-expanded": String(state.altTitlesExpanded),
+            onclick: () => {
+              state.altTitlesExpanded = !state.altTitlesExpanded;
+              mountSeriesDetailShell();
+            },
+          },
+          [svgIcon(ICON.chevronDown)],
+        )
+      : null;
+    altTitlesRow = el("div", { className: "series-alt-row" }, [
+      svgIcon(ICON.globe, "ico series-alt-ico"),
+      altTextEl,
+      toggleAltBtn,
+    ]);
+  }
+
+  // 4. Score & popularity row.
+  let ratingRow = null;
+  const hasScore = typeof meta?.score === "number" && meta.score > 0;
+  const hasPop = typeof meta?.popularityCount === "number" && meta.popularityCount > 0;
+  if (hasScore || hasPop) {
+    const parts = [];
+    if (hasScore) {
+      parts.push(
+        el("span", { className: "series-score-group" }, [
+          svgIcon(ICON.star, "ico series-star-ico"),
+          el("span", { className: "series-score-val" }, meta.score.toFixed(1)),
+          meta.scoreCount
+            ? el("span", { className: "series-score-count" }, `(${formatCompactCount(meta.scoreCount)})`)
+            : null,
+        ]),
+      );
+    }
+    if (hasPop) {
+      parts.push(
+        el("span", { className: "series-pop-group" }, [
+          el("span", { className: "series-pop-val" }, formatCompactCount(meta.popularityCount)),
+          el("span", { className: "series-pop-label" }, meta.popularityLabel || "follows"),
+        ]),
+      );
+    }
+    ratingRow = el("div", { className: "series-rating-row" }, parts);
+  }
+
+  // Actions row keeps Read/Continue only (no Change Cover, no Bookmark, no 3 extra icons, no Share row).
+  const resumeInfo = getSeriesReadingProgress(series);
+  let primaryCtaBtn = null;
+  if (resumeInfo) {
+    const chShort = formatShortChapterLabel(resumeInfo.chapter.chapterLabel);
+    const resumeTip = resumeInfo.totalPages > 0
+      ? `${localizedExtra("continueReading")} · ${resumeInfo.chapter.chapterLabel || localizedExtra("untitledChapter")} (${resumeInfo.pageIndex + 1} / ${resumeInfo.totalPages})`
+      : `${localizedExtra("continueReading")} · ${resumeInfo.chapter.chapterLabel || localizedExtra("untitledChapter")}`;
+    primaryCtaBtn = el(
+      "button",
+      {
+        type: "button",
+        className: "btn btn-primary btn-continue",
+        title: resumeTip,
+        onclick: () => navigateToChapter(resumeInfo.chapter.id),
+      },
+      [
+        el("span", { className: "btn-continue-main" }, [
+          svgIcon(ICON.book),
+          el("span", {}, localizedExtra("continueReading")),
+        ]),
+        chShort ? el("span", { className: "btn-continue-ch" }, chShort) : null,
+      ],
+    );
+  } else if (firstChapter) {
+    primaryCtaBtn = el(
+      "button",
+      {
+        type: "button",
+        className: "btn btn-primary",
+        onclick: () => navigateToChapter(firstChapter.id),
+      },
+      [
+        svgIcon(ICON.book),
+        el(
+          "span",
+          {},
+          firstChapter.chapterLabel
+            ? `${t("offlineRead")} · ${firstChapter.chapterLabel}`
+            : t("offlineRead"),
+        ),
+      ],
+    );
+  }
+
+  const ctaRow = primaryCtaBtn
+    ? el("div", { className: "series-hero-cta" }, [primaryCtaBtn])
+    : null;
 
   const hero = el("section", { className: "series-hero" }, [
     createSeriesCover(series, "series-hero-cover"),
     el("div", { className: "series-hero-info" }, [
+      badgesRow,
       titleArea,
+      creditsRow,
+      altTitlesRow,
+      ratingRow,
+      ctaRow,
       el("p", { className: "series-hero-meta" }, heroMeta),
-      firstChapter
-        ? el("div", { className: "series-hero-cta" }, [
-            el(
-              "button",
-              {
-                type: "button",
-                className: "btn btn-primary",
-                onclick: () => navigateToChapter(firstChapter.id),
-              },
-              [
-                svgIcon(ICON.book),
-                el(
-                  "span",
-                  {},
-                  firstChapter.chapterLabel
-                    ? `${t("offlineRead")} · ${firstChapter.chapterLabel}`
-                    : t("offlineRead"),
-                ),
-              ],
-            ),
-            refreshCoverBtn,
-          ])
-        : null,
     ]),
   ]);
 
+  // 5. Full-width synopsis block below the hero.
+  let synopsisSection = null;
+  const synopsisText = String(meta?.synopsis || "").trim();
+  if (synopsisText) {
+    const canClamp = synopsisText.length > 360;
+    const isClamped = canClamp && !state.synopsisExpanded;
+    synopsisSection = el("section", { className: "series-synopsis-wrap" }, [
+      el(
+        "p",
+        { className: `series-synopsis${isClamped ? " is-clamped" : ""}` },
+        synopsisText,
+      ),
+      canClamp
+        ? el(
+            "button",
+            {
+              type: "button",
+              className: "series-synopsis-toggle",
+              onclick: () => {
+                state.synopsisExpanded = !state.synopsisExpanded;
+                mountSeriesDetailShell();
+              },
+            },
+            state.synopsisExpanded ? localizedExtra("showLess") : localizedExtra("showMore"),
+          )
+        : null,
+    ]);
+  }
+
   const orderedChapters =
     state.chapterSort === "desc" ? [...series.chapters].reverse() : series.chapters;
+  const chQuery = state.chapterSearch.trim().toLowerCase();
+  const visibleChapters = chQuery
+    ? orderedChapters.filter((ch) =>
+        String(ch.chapterLabel || "").toLowerCase().includes(chQuery),
+      )
+    : orderedChapters;
+
+  const listHeaderControls = [];
+  if (series.chapterCount > 3) {
+    listHeaderControls.push(
+      el("div", { className: "chapter-search-wrap" }, [
+        svgIcon(ICON.search, "search-ico"),
+        el("input", {
+          type: "search",
+          className: "lib-search-input chapter-search-input",
+          value: state.chapterSearch,
+          placeholder: localizedExtra("chapterSearchPlaceholder"),
+          "aria-label": localizedExtra("chapterSearchPlaceholder"),
+          oninput: (event) => {
+            state.chapterSearch = event.target.value;
+            mountSeriesDetailShell();
+          },
+        }),
+      ]),
+    );
+  }
+  if (series.chapterCount > 1) {
+    listHeaderControls.push(
+      el(
+        "button",
+        {
+          type: "button",
+          className: "btn btn-compact",
+          onclick: () => {
+            state.chapterSort = state.chapterSort === "asc" ? "desc" : "asc";
+            writeStoredChoice(CHAPTER_SORT_STORAGE_KEY, state.chapterSort);
+            mountSeriesDetailShell();
+          },
+        },
+        [
+          svgIcon(ICON.sort),
+          el(
+            "span",
+            {},
+            state.chapterSort === "asc" ? localizedExtra("sortAsc") : localizedExtra("sortDesc"),
+          ),
+        ],
+      ),
+    );
+  }
 
   const listHeader = el("div", { className: "chapter-list-header" }, [
     el(
@@ -1063,38 +1223,210 @@ function mountSeriesDetailShell() {
       { className: "chapter-list-heading" },
       `${localizedExtra("chaptersHeading")} (${series.chapterCount})`,
     ),
-    series.chapterCount > 1
-      ? el(
-          "button",
-          {
-            type: "button",
-            className: "btn btn-compact",
-            onclick: () => {
-              state.chapterSort = state.chapterSort === "asc" ? "desc" : "asc";
-              writeStoredChoice(CHAPTER_SORT_STORAGE_KEY, state.chapterSort);
-              mountSeriesDetailShell();
-            },
-          },
-          [
-            svgIcon(ICON.sort),
-            el(
-              "span",
-              {},
-              state.chapterSort === "asc" ? localizedExtra("sortAsc") : localizedExtra("sortDesc"),
-            ),
-          ],
-        )
+    listHeaderControls.length
+      ? el("div", { className: "chapter-list-controls" }, listHeaderControls)
       : null,
   ]);
 
   const listEl = el("div", { className: "chapter-list" });
   const fragment = document.createDocumentFragment();
-  for (const ch of orderedChapters) {
+  for (const ch of visibleChapters) {
     fragment.append(buildChapterListRow(ch, series));
   }
   listEl.append(fragment);
 
-  const main = el("main", { className: "lib-main series-main" }, [hero, listHeader, listEl]);
+  // Right sidebar: Genres, Themes, Tags, Trackers, and other downloaded series in Library.
+  const asideSections = [];
+  const genres = Array.isArray(meta?.genres) ? meta.genres.filter(Boolean) : [];
+  const themes = Array.isArray(meta?.themes) ? meta.themes.filter(Boolean) : [];
+  const tags = Array.isArray(meta?.tags) ? meta.tags.filter(Boolean) : [];
+
+  if (state.metaLoadingKey === series.key && !genres.length && !themes.length && !tags.length) {
+    asideSections.push(
+      el("section", { className: "aside-section", "aria-hidden": "true" }, [
+        el("span", { className: "series-skeleton-pill" }),
+        el("div", { className: "aside-pill-list" }, [
+          el("span", { className: "series-skeleton-pill" }),
+          el("span", { className: "series-skeleton-pill is-short" }),
+          el("span", { className: "series-skeleton-pill" }),
+          el("span", { className: "series-skeleton-pill is-short" }),
+        ]),
+      ]),
+    );
+  } else {
+    if (genres.length) {
+      asideSections.push(
+        el("section", { className: "aside-section" }, [
+          el("h3", { className: "aside-heading" }, localizedExtra("genresHeading")),
+          el(
+            "div",
+            { className: "aside-pill-list" },
+            genres.map((g) => el("span", { className: "aside-pill" }, g)),
+          ),
+        ]),
+      );
+    }
+    if (themes.length) {
+      asideSections.push(
+        el("section", { className: "aside-section" }, [
+          el("h3", { className: "aside-heading" }, localizedExtra("themesHeading")),
+          el(
+            "div",
+            { className: "aside-pill-list" },
+            themes.map((th) => el("span", { className: "aside-pill" }, th)),
+          ),
+        ]),
+      );
+    }
+    if (tags.length) {
+      asideSections.push(
+        el("section", { className: "aside-section" }, [
+          el("h3", { className: "aside-heading" }, localizedExtra("tagsHeading")),
+          el(
+            "div",
+            { className: "aside-pill-list" },
+            tags.map((tg) => el("span", { className: "aside-pill" }, tg)),
+          ),
+        ]),
+      );
+    }
+  }
+
+  const trackerLinks = [];
+  if (meta?.malUrl) {
+    trackerLinks.push(
+      el(
+        "a",
+        {
+          className: "tracker-link tracker-mal",
+          href: meta.malUrl,
+          target: "_blank",
+          rel: "noopener noreferrer",
+          title: "MyAnimeList",
+          "aria-label": "Open on MyAnimeList",
+        },
+        "MAL",
+      ),
+    );
+  }
+  if (meta?.anilistUrl) {
+    trackerLinks.push(
+      el(
+        "a",
+        {
+          className: "tracker-link tracker-al",
+          href: meta.anilistUrl,
+          target: "_blank",
+          rel: "noopener noreferrer",
+          title: "AniList",
+          "aria-label": "Open on AniList",
+        },
+        [el("span", { className: "tracker-al-a" }, "A"), el("span", { className: "tracker-al-l" }, "L")],
+      ),
+    );
+  }
+  if (meta?.mangaUpdatesUrl) {
+    trackerLinks.push(
+      el(
+        "a",
+        {
+          className: "tracker-link tracker-mu",
+          href: meta.mangaUpdatesUrl,
+          target: "_blank",
+          rel: "noopener noreferrer",
+          title: "MangaUpdates",
+          "aria-label": "Open on MangaUpdates",
+        },
+        "MU",
+      ),
+    );
+  }
+  if (meta?.mangadexUrl) {
+    trackerLinks.push(
+      el(
+        "a",
+        {
+          className: "tracker-link tracker-md",
+          href: meta.mangadexUrl,
+          target: "_blank",
+          rel: "noopener noreferrer",
+          title: "MangaDex",
+          "aria-label": "Open on MangaDex",
+        },
+        "MD",
+      ),
+    );
+  }
+  if (meta?.mangabakaUrl) {
+    trackerLinks.push(
+      el(
+        "a",
+        {
+          className: "tracker-link tracker-mb",
+          href: meta.mangabakaUrl,
+          target: "_blank",
+          rel: "noopener noreferrer",
+          title: "MangaBaka",
+          "aria-label": "Open on MangaBaka",
+        },
+        "MB",
+      ),
+    );
+  }
+  if (trackerLinks.length) {
+    asideSections.push(
+      el("section", { className: "aside-section" }, [
+        el("h3", { className: "aside-heading" }, localizedExtra("trackersHeading")),
+        el("div", { className: "aside-trackers" }, trackerLinks),
+      ]),
+    );
+  }
+
+  const otherSeries = seriesList.filter((s) => s.key !== series.key).slice(0, 6);
+  if (otherSeries.length) {
+    asideSections.push(
+      el("section", { className: "aside-section aside-library-section" }, [
+        el("h3", { className: "aside-heading aside-heading-lg" }, localizedExtra("moreInLibrary")),
+        el(
+          "div",
+          { className: "aside-library-list" },
+          otherSeries.map((other) => {
+            const sub = `${localizedExtra("chShort", other.chapterCount)} · ${formatBytesMb(other.totalBytes)}`;
+            return el(
+              "button",
+              {
+                type: "button",
+                className: "aside-library-item",
+                onclick: () => navigateToSeries(other.key),
+              },
+              [
+                createSeriesCover(other, "aside-library-thumb"),
+                el("div", { className: "aside-library-info" }, [
+                  el("span", { className: "aside-library-title", title: other.title }, other.title),
+                  el("span", { className: "aside-library-sub" }, sub),
+                ]),
+              ],
+            );
+          }),
+        ),
+      ]),
+    );
+  }
+
+  const primaryCol = el("div", { className: "series-primary" }, [
+    hero,
+    synopsisSection,
+    listHeader,
+    listEl,
+  ]);
+
+  const layoutChildren = asideSections.length
+    ? [primaryCol, el("aside", { className: "series-aside" }, asideSections)]
+    : [primaryCol];
+
+  const main = el("main", { className: "lib-main series-main" }, [
+    el("div", { className: `series-layout${asideSections.length ? " has-aside" : ""}` }, layoutChildren),
+  ]);
 
   dom.root.textContent = "";
   dom.root.append(el("div", { className: "lib-shell" }, [header, main]));
@@ -1116,11 +1448,39 @@ function updateReaderCounter() {
   if (dom.readerSingleIndicator) dom.readerSingleIndicator.textContent = text;
 }
 
+function persistCurrentReaderProgress() {
+  if (state.routeView !== "reader" || !state.activeChapter || state.activePages.length === 0) return;
+  const seriesKey =
+    state.adjacent.series?.key ||
+    normalizeSeriesKey({
+      title: state.activeChapter.title,
+      siteHost: state.activeChapter.siteHost,
+    });
+  saveReadingProgress({
+    seriesKey,
+    chapterId: state.activeChapter.id,
+    pageIndex: state.currentPageIndex,
+    totalPages: state.activePages.length,
+  });
+}
+
+function scrollToReaderPage(pageIndex) {
+  if (!dom.readerStage) return;
+  const target = dom.readerStage.querySelector(`[data-page-index="${pageIndex}"]`);
+  if (!target) return;
+  const topbarH = dom.readerTopbar?.offsetHeight || 52;
+  const rect = target.getBoundingClientRect();
+  const top = Math.max(0, window.scrollY + rect.top - topbarH - 8);
+  window.scrollTo({ top, behavior: "auto" });
+  state.lastScrollY = top;
+}
+
 function goToSinglePage(nextIndex) {
   const total = state.activePages.length;
   if (total === 0) return;
   const clamped = Math.max(0, Math.min(total - 1, nextIndex));
   state.currentPageIndex = clamped;
+  persistCurrentReaderProgress();
   renderReaderStage();
   updateReaderCounter();
   state.suppressAutoHideUntil = Date.now() + 250;
@@ -1128,6 +1488,7 @@ function goToSinglePage(nextIndex) {
 }
 
 function navigateBackFromReader() {
+  persistCurrentReaderProgress();
   if (state.adjacent.series) {
     navigateToSeries(state.adjacent.series.key);
   } else {
@@ -1190,7 +1551,7 @@ function renderReaderStage() {
         alt: `Page ${i + 1}`,
         width: page.width || undefined,
         height: page.height || undefined,
-        loading: i < 4 ? "eager" : "lazy",
+        loading: Math.abs(i - state.currentPageIndex) <= 3 ? "eager" : "lazy",
         decoding: "async",
       });
       fragment.append(
@@ -1452,7 +1813,25 @@ function mountReaderShell({ preserveScroll = false } = {}) {
   }
   renderReaderStage();
   if (!preserveScroll) {
-    window.scrollTo({ top: 0, behavior: "auto" });
+    if (state.readingMode === "vertical" && state.currentPageIndex > 0) {
+      const targetIndex = state.currentPageIndex;
+      state.suppressAutoHideUntil = Date.now() + 500;
+      state.suppressProgressUntil = Date.now() + 500;
+      const align = () => {
+        if (state.routeView !== "reader" || state.readingMode !== "vertical") return;
+        scrollToReaderPage(targetIndex);
+      };
+      align();
+      requestAnimationFrame(align);
+      const targetImg = dom.readerStage?.querySelector(
+        `[data-page-index="${targetIndex}"] img`,
+      );
+      if (targetImg && !targetImg.complete) {
+        targetImg.addEventListener("load", align, { once: true });
+      }
+    } else {
+      window.scrollTo({ top: 0, behavior: "auto" });
+    }
   }
 }
 
@@ -1478,9 +1857,11 @@ function updateActivePageFromScroll() {
     }
   }
 
+  if (Date.now() < state.suppressProgressUntil) return;
   if (bestIndex !== state.currentPageIndex) {
     state.currentPageIndex = bestIndex;
     updateReaderCounter();
+    persistCurrentReaderProgress();
   }
 }
 
@@ -1575,6 +1956,14 @@ async function renderRoute() {
       state.activePages = Array.isArray(data.pages) ? data.pages : [];
       state.activePageUrls = state.activePages.map((page) => trackObjectUrl(page.blob));
       state.adjacent = findAdjacentChapters(allChapters, data.chapter.id);
+      const savedProgress = getChapterReadingProgress(data.chapter.id);
+      if (savedProgress && state.activePages.length > 0) {
+        state.currentPageIndex = Math.max(
+          0,
+          Math.min(state.activePages.length - 1, savedProgress.pageIndex),
+        );
+      }
+      persistCurrentReaderProgress();
     }
     mountReaderShell();
     return;
@@ -1587,7 +1976,41 @@ async function renderRoute() {
   state.stats = stats;
 
   if (route.view === "series" && route.seriesKey) {
+    state.altTitlesExpanded = false;
+    state.synopsisExpanded = false;
+    state.chapterSearch = "";
+    state.activeSeriesMeta = await getSeriesMeta(route.seriesKey).catch(() => null);
+    if (loadSeq !== state.routeSeq) return;
     mountSeriesDetailShell();
+
+    const needsMetaFetch =
+      !state.activeSeriesMeta ||
+      !Array.isArray(state.activeSeriesMeta.genres) ||
+      !state.activeSeriesMeta.trackersV2;
+    if (needsMetaFetch && !state.metaFetchedKeys.has(route.seriesKey)) {
+      state.metaFetchedKeys.add(route.seriesKey);
+      const series = groupChaptersBySeries(state.chapters).find((s) => s.key === route.seriesKey);
+      if (series) {
+        state.metaLoadingKey = series.key;
+        mountSeriesDetailShell();
+        const hintUrl = series.chapters[0]?.sourceUrl || "";
+        void fetchBestSeriesMetadata(series.title, { sourceUrl: hintUrl })
+          .then(async (fetched) => {
+            if (!fetched) return;
+            const saved = await saveSeriesMeta(series.key, fetched).catch(() => null);
+            if (loadSeq !== state.routeSeq || state.routeSeriesKey !== series.key) return;
+            state.activeSeriesMeta = saved || { ...fetched, key: series.key };
+          })
+          .catch(() => {})
+          .finally(() => {
+            if (state.metaLoadingKey === series.key) state.metaLoadingKey = "";
+            if (loadSeq === state.routeSeq && state.routeSeriesKey === series.key) {
+              mountSeriesDetailShell();
+            }
+          });
+        return;
+      }
+    }
     return;
   }
 
@@ -1648,8 +2071,19 @@ async function init() {
   window.addEventListener("mousemove", handleMouseMove, { passive: true });
   window.addEventListener("focusin", handleFocusIn);
   window.addEventListener("keydown", handleKeyDown);
-  window.addEventListener("pagehide", revokeTrackedUrls);
-  window.addEventListener("beforeunload", revokeTrackedUrls);
+  window.addEventListener("pagehide", () => {
+    persistCurrentReaderProgress();
+    revokeTrackedUrls();
+  });
+  window.addEventListener("beforeunload", () => {
+    persistCurrentReaderProgress();
+    revokeTrackedUrls();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") {
+      persistCurrentReaderProgress();
+    }
+  });
 
   if (chrome?.storage?.onChanged) {
     chrome.storage.onChanged.addListener(handleStorageChanged);

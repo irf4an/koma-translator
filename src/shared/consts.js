@@ -229,8 +229,15 @@ export const MESSAGE = {
   CHAPTER_DB_GET_PAGE: "chapter_db_get_page",
   CHAPTER_DB_DELETE: "chapter_db_delete",
   CHAPTER_DB_STATS: "chapter_db_stats",
+  CHAPTER_DB_CHECK_SAVED: "chapter_db_check_saved",
   OPEN_READER: "open_reader",
   FETCH_MANGA_COVER: "fetch_manga_cover",
+  BATCH_START: "batch_start",
+  BATCH_CANCEL: "batch_cancel",
+  BATCH_GET_STATE: "batch_get_state",
+  BATCH_STATE_UPDATE: "batch_state_update",
+  BATCH_RUN_CHAPTER: "batch_run_chapter",
+  BATCH_CHAPTER_PROGRESS: "batch_chapter_progress",
 };
 
 export const STATUS = {

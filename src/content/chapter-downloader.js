@@ -8,6 +8,7 @@ import {
 import { normalizeChapterId, blobToBase64, base64ToBlob } from "../shared/chapter-db.js";
 import { buildCbzBlob, sanitizeCbzFilename } from "../shared/cbz.js";
 import { extractPageCoverUrl } from "../shared/cover-fetcher.js";
+import { normalizeSeriesKey } from "../reader/series.js";
 import { t } from "../shared/i18n.js";
 import {
   isDecorativeHref,
@@ -765,7 +766,7 @@ function snapshotTargetsWithOrder(targets, scrollContainer) {
   });
 }
 
-async function discoverAllChapterTargets(signal, { onScanProgress } = {}) {
+async function discoverAllChapterTargets(signal, { onScanProgress, backgroundMode = false } = {}) {
   const initialTargets = collectChapterTargets();
   const scrollContainer = findReaderScrollContainer(initialTargets);
   const origWinX = window.scrollX;
@@ -813,12 +814,14 @@ async function discoverAllChapterTargets(signal, { onScanProgress } = {}) {
       const snapshot = snapshotTargetsWithOrder(collectChapterTargets(), scrollContainer);
       const prevLen = discovered.length;
       discovered = mergeDiscoveredTargets(discovered, snapshot);
-      if (discovered.length !== prevLen) {
+      if (discovered.length !== prevLen || (backgroundMode && stepIdx % 5 === 0)) {
         onScanProgress?.(discovered.length);
       }
 
       const nextSh = getScrollHeight();
-      const step = Math.max(360, Math.round(ch * 0.85));
+      const step = backgroundMode
+        ? Math.max(1000, Math.round(ch * 1.5))
+        : Math.max(360, Math.round(ch * 0.85));
       if (y + ch >= nextSh - 24) {
         if (bottomRetries < 2) {
           bottomRetries += 1;
@@ -943,22 +946,28 @@ async function fetchTargetBaseSource(target, { fetchCleanBaseImage, loadImageEle
     return fetchCleanBaseImage(target);
   };
 
-  try {
-    return await tryOnce();
-  } catch (firstErr) {
-    if (firstErr?.name === "AbortError" || signal?.aborted) throw firstErr;
-    const origX = window.scrollX;
-    const origY = window.scrollY;
+  const backoffDelays = [350, 900];
+  let lastErr = null;
+  for (let attempt = 0; attempt <= backoffDelays.length; attempt += 1) {
     try {
-      if (target.el?.isConnected && target.kind === "img" && !target.el.complete) {
-        target.el.scrollIntoView?.({ behavior: "instant", block: "center" });
-      }
-      await sleepWithAbort(280, signal);
       return await tryOnce();
-    } finally {
-      window.scrollTo(origX, origY);
+    } catch (err) {
+      if (err?.name === "AbortError" || signal?.aborted) throw err;
+      lastErr = err;
+      if (attempt >= backoffDelays.length) break;
+      const origX = window.scrollX;
+      const origY = window.scrollY;
+      try {
+        if (target.el?.isConnected) {
+          target.el.scrollIntoView?.({ behavior: "instant", block: "center" });
+        }
+        await sleepWithAbort(backoffDelays[attempt], signal);
+      } finally {
+        window.scrollTo(origX, origY);
+      }
     }
   }
+  throw lastErr;
 }
 
 async function createCoverThumbnailFromSource(baseSource) {
@@ -1335,7 +1344,14 @@ export function createChapterDownloader({
     };
   }
 
-  async function startDownload({ resume = false } = {}) {
+  async function startDownload({
+    resume = false,
+    silentUnload = false,
+    overrideMeta = null,
+    overrideChapterId = "",
+    onProgress = null,
+    retryEmptyDiscovery = false,
+  } = {}) {
     if (activeRunPromise) return activeRunPromise;
 
     const controller = new AbortController();
@@ -1343,22 +1359,38 @@ export function createChapterDownloader({
     const { signal } = controller;
     lastError = "";
 
+    const emitProgress = (payload) => {
+      onStateChange(payload);
+      onProgress?.(payload);
+    };
+
     const onBeforeUnload = (event) => {
       event.preventDefault();
       event.returnValue = t("offlineLeaveWarning");
     };
-    window.addEventListener("beforeunload", onBeforeUnload);
+    if (!silentUnload) {
+      window.addEventListener("beforeunload", onBeforeUnload);
+    }
 
     const run = async () => {
-      const chapterId = currentChapterId();
+      const chapterId = overrideChapterId
+        ? normalizeChapterId(overrideChapterId)
+        : currentChapterId();
       const settings = await getSettings();
       const fromLang = settings?.[PREFERENCE_KEY.FROM_LANG] || "auto";
       const toLang = settings?.[PREFERENCE_KEY.TO_LANG] || "en";
       const useLlm = (settings?.[PREFERENCE_KEY.ENGINE_MODE] || "local") === "byok";
-      const meta = readPageMetadataFromDom();
+      const domMeta = readPageMetadataFromDom();
+      const meta = {
+        title: String(overrideMeta?.title || domMeta.title || "Untitled").trim(),
+        chapterLabel: String(overrideMeta?.chapterLabel || domMeta.chapterLabel || "").trim(),
+      };
 
       let savedCount = 0;
       let totalPages = 0;
+      let totalBytes = 0;
+      let finalStatus = "idle";
+      let aborted = false;
       let libraryStats = { chapterCount: 0, totalBytes: 0 };
 
       try {
@@ -1373,7 +1405,7 @@ export function createChapterDownloader({
           };
         }
 
-        onStateChange({
+        emitProgress({
           status: "downloading",
           phase: "scanning",
           completedPages: 0,
@@ -1384,9 +1416,10 @@ export function createChapterDownloader({
           libraryBytes: libraryStats.totalBytes,
         });
 
-        const targets = await discoverAllChapterTargets(signal, {
+        let targets = await discoverAllChapterTargets(signal, {
+          backgroundMode: silentUnload,
           onScanProgress: (foundCount) => {
-            onStateChange({
+            emitProgress({
               status: "downloading",
               phase: "scanning",
               completedPages: 0,
@@ -1399,6 +1432,25 @@ export function createChapterDownloader({
           },
         });
         if (signal.aborted) throw abortError();
+        if (!targets.length && retryEmptyDiscovery) {
+          await sleepWithAbort(1500, signal);
+          targets = await discoverAllChapterTargets(signal, {
+            backgroundMode: silentUnload,
+            onScanProgress: (foundCount) => {
+              emitProgress({
+                status: "downloading",
+                phase: "scanning",
+                completedPages: 0,
+                pageCount: foundCount,
+                totalBytes: 0,
+                error: "",
+                libraryCount: libraryStats.chapterCount,
+                libraryBytes: libraryStats.totalBytes,
+              });
+            },
+          });
+          if (signal.aborted) throw abortError();
+        }
         totalPages = targets.length;
         if (!totalPages) {
           throw new Error(t("offlineNoPages"));
@@ -1421,14 +1473,15 @@ export function createChapterDownloader({
         });
         if (startRes?.chapter) {
           savedCount = Number(startRes.chapter.completedPages) || savedCount;
+          totalBytes = Number(startRes.chapter.totalBytes) || 0;
         }
 
-        onStateChange({
+        emitProgress({
           status: "downloading",
           phase: "downloading",
           completedPages: savedCount,
           pageCount: totalPages,
-          totalBytes: Number(startRes?.chapter?.totalBytes) || 0,
+          totalBytes,
           error: "",
           libraryCount: libraryStats.chapterCount,
           libraryBytes: libraryStats.totalBytes,
@@ -1438,33 +1491,67 @@ export function createChapterDownloader({
           ? computeMissingPageIndices(totalPages, savedIndices)
           : Array.from({ length: totalPages }, (_, idx) => idx);
 
-        const pageCoverUrl = extractPageCoverUrl(document, location.href);
+        const pageCoverUrl = overrideMeta?.pageCoverUrl || extractPageCoverUrl(document, location.href);
+        const seriesSourceUrl = overrideMeta?.seriesSourceUrl || location.href;
+        const seriesKey = normalizeSeriesKey({
+          title: meta.title,
+          siteHost: location.hostname || "",
+        });
         const officialCoverPromise = missingIndices.includes(0)
           ? sendBackgroundMessage(MESSAGE.FETCH_MANGA_COVER, {
               title: meta.title,
               pageCoverUrl,
+              seriesKey,
+              sourceUrl: seriesSourceUrl,
             }).catch(() => null)
           : null;
 
+        const PAGE_MAX_RETRIES = 2;
         for (let pos = 0; pos < missingIndices.length; pos += 1) {
           if (signal.aborted) throw abortError();
           const pageIndex = missingIndices[pos];
           const target = targets[pageIndex];
 
-          const { usedNetworkOcr, pagePayload } = await processSinglePage({
-            target,
-            pageIndex,
-            settings,
-            signal,
-            officialCoverPromise: pageIndex === 0 ? officialCoverPromise : null,
-          });
-          if (signal.aborted) throw abortError();
+          let usedNetworkOcr = false;
+          let saveRes = null;
+          let pageErr = null;
+          for (let attempt = 0; attempt <= PAGE_MAX_RETRIES; attempt += 1) {
+            if (signal.aborted) throw abortError();
+            try {
+              const processed = await processSinglePage({
+                target,
+                pageIndex,
+                settings,
+                signal,
+                officialCoverPromise: pageIndex === 0 ? officialCoverPromise : null,
+              });
+              if (signal.aborted) throw abortError();
+              usedNetworkOcr = processed.usedNetworkOcr;
 
-          const saveRes = await sendBackgroundMessage(MESSAGE.CHAPTER_DB_SAVE_PAGE, {
-            chapterId,
-            ...pagePayload,
-          });
+              saveRes = await sendBackgroundMessage(MESSAGE.CHAPTER_DB_SAVE_PAGE, {
+                chapterId,
+                ...processed.pagePayload,
+              });
+              pageErr = null;
+              break;
+            } catch (err) {
+              if (err?.name === "AbortError" || signal.aborted) throw err;
+              pageErr = err;
+              if (attempt >= PAGE_MAX_RETRIES) break;
+              const waitMs = isRateLimitError(err)
+                ? 3000 * (attempt + 1)
+                : 1000 * (attempt + 1);
+              await sleepWithAbort(waitMs, signal);
+            }
+          }
+          if (pageErr) {
+            throw new Error(
+              `Page ${pageIndex + 1}/${totalPages}: ${String(pageErr?.message || pageErr || "Failed")}`,
+            );
+          }
+
           savedCount = Number(saveRes?.chapter?.completedPages) || savedCount + 1;
+          totalBytes = Number(saveRes?.chapter?.totalBytes) || totalBytes;
           if (saveRes?.stats) {
             libraryStats = {
               chapterCount: Number(saveRes.stats.chapterCount) || libraryStats.chapterCount,
@@ -1472,12 +1559,12 @@ export function createChapterDownloader({
             };
           }
 
-          onStateChange({
+          emitProgress({
             status: "downloading",
             phase: "downloading",
             completedPages: savedCount,
             pageCount: totalPages,
-            totalBytes: Number(saveRes?.chapter?.totalBytes) || 0,
+            totalBytes,
             error: "",
             libraryCount: libraryStats.chapterCount,
             libraryBytes: libraryStats.totalBytes,
@@ -1494,8 +1581,10 @@ export function createChapterDownloader({
           status: "complete",
           pageCount: totalPages,
         });
+        finalStatus = "complete";
       } catch (err) {
         const isAbort = err?.name === "AbortError";
+        aborted = isAbort;
         const errorText = isAbort ? "" : String(err?.message || t("offlineDownloadFailed"));
         try {
           if (savedCount >= 1) {
@@ -1504,8 +1593,10 @@ export function createChapterDownloader({
               status: "partial",
               pageCount: totalPages || savedCount,
             });
+            finalStatus = "partial";
           } else {
             await sendBackgroundMessage(MESSAGE.CHAPTER_DB_DELETE, { chapterId });
+            finalStatus = "idle";
           }
         } catch {
           // Ignore cleanup errors during abort/failure recovery.
@@ -1514,11 +1605,23 @@ export function createChapterDownloader({
           lastError = errorText;
         }
       } finally {
-        window.removeEventListener("beforeunload", onBeforeUnload);
+        if (!silentUnload) {
+          window.removeEventListener("beforeunload", onBeforeUnload);
+        }
         if (activeAbort === controller) activeAbort = null;
         activeRunPromise = null;
         await refreshStatus({ error: lastError });
       }
+
+      return {
+        ok: finalStatus === "complete" && !lastError,
+        status: finalStatus,
+        completedPages: savedCount,
+        pageCount: totalPages,
+        totalBytes,
+        error: lastError,
+        aborted,
+      };
     };
 
     activeRunPromise = run();

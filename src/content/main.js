@@ -19,6 +19,7 @@ import {
   shouldTranslatePage,
 } from "./detect.js";
 import { classifyPageUrl } from "./chapter-gate.js";
+import { normalizeChapterId } from "../shared/chapter-db.js";
 import { elementToCanvas, downscale, toDataUrl } from "./image.js";
 import {
   injectStyles,
@@ -42,6 +43,8 @@ import {
 import { translateTexts, translateTextsWithByok, isRtl } from "./translate.js";
 import { createSitesDrawer } from "./sites-drawer.js";
 import { createChapterDownloader } from "./chapter-downloader.js";
+import { createBatchDrawer } from "./batch-drawer.js";
+import { hasScrapableSeriesChapters } from "./series-scanner.js";
 
 const OWNER_ID = `mt-${Math.random().toString(36).slice(2, 10)}`;
 const CACHE_PREFIX = "mt-cache-v38:";
@@ -57,6 +60,9 @@ const state = {
   root: null,
   badge: null,
   drawer: null,
+  batchDrawer: null,
+  batchWorkerActive: false,
+  batchCheckTimer: null,
   sitesDrawer: null,
   sitesDrawerManuallyShown: false,
   viewMode: "translated",
@@ -182,7 +188,63 @@ function ensureDownloader() {
   return state.downloader;
 }
 
+async function ensureBatchDrawer() {
+  if (state.batchWorkerActive) return;
+  if (!state.settings) state.settings = await getSettings();
+  setUiLang(state.settings[PREFERENCE_KEY.SYSTEM_LANGUAGE]);
+  injectStyles();
+  state.root = ensureRoot();
+  setTheme(state.root);
+  const downloader = ensureDownloader();
+  if (!state.batchDrawer) {
+    state.batchDrawer = createBatchDrawer(state.root, state.settings, {
+      onOpenLibrary: () => downloader.openLibrary(),
+    });
+  } else {
+    state.batchDrawer.setTheme(state.settings[PREFERENCE_KEY.UI_THEME]);
+    state.batchDrawer.refreshSavedBadges();
+  }
+  state.batchDrawer.show();
+  try {
+    chrome.runtime.sendMessage(
+      { target: "background", type: MESSAGE.BATCH_GET_STATE },
+      (res) => {
+        if (!chrome.runtime.lastError && res?.state) {
+          state.batchDrawer?.syncBatchState(res.state);
+        }
+      },
+    );
+  } catch {}
+}
+
+function maybeShowBatchDrawerForCurrentPage() {
+  if (!state.active || state.batchWorkerActive) {
+    state.batchDrawer?.hide();
+    return;
+  }
+  clearTimeout(state.batchCheckTimer);
+  state.batchCheckTimer = null;
+
+  if (hasScrapableSeriesChapters(document, location.href)) {
+    void ensureBatchDrawer();
+    return;
+  }
+
+  state.batchDrawer?.hide();
+  // Re-check once after SPA hydration in case chapter links mount asynchronously.
+  const checkHref = location.href;
+  state.batchCheckTimer = setTimeout(() => {
+    state.batchCheckTimer = null;
+    if (!state.active || state.batchWorkerActive || location.href !== checkHref) return;
+    if (classifyPageUrl(location.href) !== "reader" && hasScrapableSeriesChapters(document, location.href)) {
+      void ensureBatchDrawer();
+    }
+  }, 850);
+}
+
 async function ensureReady() {
+  if (state.batchWorkerActive) return;
+  state.batchDrawer?.hide();
   if (state.settings && state.root && state.badge && state.drawer) {
     state.drawer?.show();
     state.drawer?.sync(state.settings, state.viewMode);
@@ -338,11 +400,20 @@ function enterStandby() {
   state.chapterContext = [];
   state.badge?.hide();
   state.drawer?.hide();
+  if (state.active && !state.batchWorkerActive) {
+    maybeShowBatchDrawerForCurrentPage();
+  } else {
+    state.batchDrawer?.hide();
+  }
 }
 
 function handleRouteChangeIfNeeded() {
-  if (location.href === state.lastHref) return false;
+  if (state.batchWorkerActive) return false;
+  if (normalizeChapterId(location.href) === normalizeChapterId(state.lastHref)) return false;
   state.lastHref = location.href;
+  clearTimeout(state.batchCheckTimer);
+  state.batchCheckTimer = null;
+  state.batchDrawer?.resetForNewPage();
   abortActiveChapterDownload();
   state.abort?.abort();
   state.abort = new AbortController();
@@ -361,7 +432,9 @@ function handleRouteChangeIfNeeded() {
   if (classifyPageUrl(location.href) === "non_reader") {
     state.badge?.hide();
     state.drawer?.hide();
+    maybeShowBatchDrawerForCurrentPage();
   } else {
+    state.batchDrawer?.hide();
     state.downloader?.refreshStatus();
   }
   return true;
@@ -924,7 +997,7 @@ function scheduleRetryIfUnready() {
 }
 
 async function pumpWindow() {
-  if (!state.active) return;
+  if (!state.active || state.batchWorkerActive) return;
   handleRouteChangeIfNeeded();
   pruneDetachedOverlays();
 
@@ -1040,6 +1113,9 @@ async function runAll() {
 
 async function stopAll() {
   state.active = false;
+  state.batchWorkerActive = false;
+  clearTimeout(state.batchCheckTimer);
+  state.batchCheckTimer = null;
   abortActiveChapterDownload();
   state.abort?.abort();
   state.abort = null;
@@ -1057,12 +1133,13 @@ async function stopAll() {
   state.chapterContext = [];
   state.badge?.hide();
   state.drawer?.hide();
+  state.batchDrawer?.hide();
 }
 
 async function startObserving() {
   if (state.stopObserver) return;
   const onNavOrViewport = () => {
-    if (!state.active) return;
+    if (!state.active || state.batchWorkerActive) return;
     handleRouteChangeIfNeeded();
     pruneDetachedOverlays();
     pumpWindow();
@@ -1070,7 +1147,13 @@ async function startObserving() {
   const stopViewport = observeViewportChanges(onNavOrViewport);
   // Catch SPA history.pushState / replaceState navigations even if DOM settled before URL changed.
   const hrefPoll = setInterval(() => {
-    if (state.active && location.href !== state.lastHref) onNavOrViewport();
+    if (
+      state.active &&
+      !state.batchWorkerActive &&
+      normalizeChapterId(location.href) !== normalizeChapterId(state.lastHref)
+    ) {
+      onNavOrViewport();
+    }
   }, 500);
   window.addEventListener("popstate", onNavOrViewport);
   window.addEventListener("hashchange", onNavOrViewport);
@@ -1119,6 +1202,74 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
     return true;
   }
+  if (message.type === MESSAGE.BATCH_STATE_UPDATE) {
+    state.batchDrawer?.syncBatchState(message.payload);
+    sendResponse({ ok: true });
+    return false;
+  }
+  if (message.type === MESSAGE.BATCH_RUN_CHAPTER) {
+    const payload = message.payload || {};
+    const jobId = String(payload.jobId || "");
+    const chapterId = String(payload.chapterId || "");
+    const overrideMeta = payload.overrideMeta || null;
+    sendResponse({ ok: true, accepted: true });
+
+    state.batchWorkerActive = true;
+    state.abort?.abort();
+    clearTimeout(state.retryTimer);
+    state.retryTimer = null;
+    state.badge?.hide();
+    state.drawer?.hide();
+    state.batchDrawer?.hide();
+
+    const sendBatchProgress = (progressPayload) => {
+      try {
+        chrome.runtime.sendMessage({
+          target: "background",
+          type: MESSAGE.BATCH_CHAPTER_PROGRESS,
+          payload: { jobId, chapterId, ...progressPayload },
+        });
+      } catch {}
+    };
+
+    (async () => {
+      try {
+        state.settings = await getSettings();
+        setUiLang(state.settings[PREFERENCE_KEY.SYSTEM_LANGUAGE]);
+        injectStyles();
+        state.root = ensureRoot();
+        setTheme(state.root);
+        applyFontSettings(state.root, state.settings);
+        const downloader = ensureDownloader();
+        const result = await downloader.startDownload({
+          resume: true,
+          silentUnload: true,
+          retryEmptyDiscovery: true,
+          overrideChapterId: chapterId,
+          overrideMeta,
+          onProgress: (p) => {
+            sendBatchProgress({
+              phase: p?.phase || "",
+              completedPages: Number(p?.completedPages) || 0,
+              pageCount: Number(p?.pageCount) || 0,
+              error: p?.error || "",
+            });
+          },
+        });
+        sendBatchProgress({ final: true, ...result });
+      } catch (err) {
+        sendBatchProgress({
+          final: true,
+          ok: false,
+          status: "failed",
+          error: String(err?.message || err || "Worker download failed"),
+        });
+      } finally {
+        state.batchWorkerActive = false;
+      }
+    })();
+    return false;
+  }
   return false;
 });
 
@@ -1156,6 +1307,7 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
     const theme = changes[PREFERENCE_KEY.UI_THEME].newValue;
     if (state.settings) state.settings[PREFERENCE_KEY.UI_THEME] = theme;
     state.drawer?.setTheme(theme);
+    state.batchDrawer?.setTheme(theme);
     state.sitesDrawer?.setTheme(theme);
   }
   if (changes[PREFERENCE_KEY.ALLOW_LIST] || changes[PREFERENCE_KEY.PINNED_SITES] || changes[PREFERENCE_KEY.HIDDEN_SITES]) {
@@ -1215,6 +1367,7 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
     setUiLang(state.settings[PREFERENCE_KEY.SYSTEM_LANGUAGE]);
     for (const entry of state.overlays.values()) entry.actions?.refreshLabels();
     state.drawer?.refreshLabels();
+    state.batchDrawer?.refreshLabels();
     state.sitesDrawer?.refreshLabels();
     pruneDetachedOverlays();
     const translatedCount = liveTranslatedCount();
