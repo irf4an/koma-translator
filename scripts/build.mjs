@@ -7,6 +7,7 @@ const outdir = path.join(root, "dist");
 
 const entries = [
   ["content", "src/content/main.js"],
+  ["sites-rail", "src/content/sites-rail.js"],
   ["background", "src/background/main.js"],
   ["popup", "src/popup/main.js"],
   ["offscreen", "src/offscreen/ocr.js"],

@@ -368,15 +368,57 @@ export function normalizeHostKey(host) {
   return String(host || "").trim().toLowerCase().replace(/^www\./, "");
 }
 
+function hostMatchesKey(hostKey, registeredKey) {
+  if (!hostKey || !registeredKey) return false;
+  return hostKey === registeredKey || hostKey.endsWith(`.${registeredKey}`);
+}
+
+export function hostToMatchPattern(host) {
+  const key = normalizeHostKey(host);
+  if (!key || /\s/.test(key) || /[*\/]/.test(key)) return null;
+  if (key === "localhost" || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(key)) {
+    return `*://${key}/*`;
+  }
+  return `*://*.${key}/*`;
+}
+
+export function buildBuiltinMatchPatterns() {
+  const patterns = new Set();
+  for (const site of BUILTIN_SITES) {
+    const pattern = hostToMatchPattern(site.host || hostOf(site.url || ""));
+    if (pattern) patterns.add(pattern);
+  }
+  return [...patterns];
+}
+
+export function buildCustomSiteMatchPatterns(customSites = []) {
+  const safeCustom = Array.isArray(customSites) ? customSites : [];
+  const patterns = new Set();
+  for (const item of safeCustom) {
+    if (!item || typeof item !== "object") continue;
+    const itemHost = item.host || hostOf(item.url || "");
+    const key = normalizeHostKey(itemHost);
+    if (!key) continue;
+    if (isKnownComicHost(key, [])) continue;
+    const pattern = hostToMatchPattern(key);
+    if (pattern) patterns.add(pattern);
+  }
+  return [...patterns];
+}
+
+export function buildAllRegisteredMatchPatterns(customSites = []) {
+  return [...new Set([...buildBuiltinMatchPatterns(), ...buildCustomSiteMatchPatterns(customSites)])];
+}
+
 export function isKnownComicHost(host, customSites = []) {
   const key = normalizeHostKey(host);
   if (!key) return false;
-  if (BUILTIN_SITES.some((site) => normalizeHostKey(site.host) === key)) return true;
+  if (BUILTIN_SITES.some((site) => hostMatchesKey(key, normalizeHostKey(site.host)))) return true;
   const safeCustom = Array.isArray(customSites) ? customSites : [];
   for (const item of safeCustom) {
     if (!item || typeof item !== "object") continue;
     const itemHost = item.host || hostOf(item.url || "");
-    if (normalizeHostKey(itemHost) === key) return true;
+    if (hostMatchesKey(key, normalizeHostKey(itemHost))) return true;
   }
   return false;
 }

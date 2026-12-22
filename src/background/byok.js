@@ -28,6 +28,24 @@ const LANG_NAME = {
   nl: "Dutch",
 };
 
+const GEMINI_TRANSLATE_SCHEMA = {
+  type: "OBJECT",
+  properties: {
+    items: {
+      type: "ARRAY",
+      items: {
+        type: "OBJECT",
+        properties: {
+          i: { type: "INTEGER" },
+          t: { type: "STRING" },
+        },
+        required: ["i", "t"],
+      },
+    },
+  },
+  required: ["items"],
+};
+
 const GEMINI_SAFETY_SETTINGS = [
   { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" },
   { category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_NONE" },
@@ -166,6 +184,29 @@ export function parseByokTextResponse(rawText, expectedCount) {
           : null;
 
   if (!list || !list.length) {
+    // Support plain index-keyed object maps like {"0":"Halo","1":"Dunia"} or {"items":{"0":"..."}}.
+    const mapSource =
+      parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? parsed.items && typeof parsed.items === "object" && !Array.isArray(parsed.items)
+          ? parsed.items
+          : parsed.translations && typeof parsed.translations === "object" && !Array.isArray(parsed.translations)
+            ? parsed.translations
+            : parsed
+        : null;
+    if (mapSource) {
+      const mapped = new Array(expectedCount).fill("");
+      let mapFilled = 0;
+      for (const [k, v] of Object.entries(mapSource)) {
+        const idx = Number(k);
+        if (!Number.isInteger(idx) || idx < 0 || idx >= expectedCount) continue;
+        const val = typeof v === "string" ? v.trim() : String(v?.t ?? v?.translated ?? v?.translation ?? v?.text ?? "").trim();
+        if (val) {
+          if (!mapped[idx]) mapFilled += 1;
+          mapped[idx] = val;
+        }
+      }
+      if (mapFilled > 0) return mapped;
+    }
     throw new Error("LLM JSON missing translated items");
   }
 
@@ -182,7 +223,7 @@ export function parseByokTextResponse(rawText, expectedCount) {
       }
       continue;
     }
-    const text = String(entry?.t ?? entry?.translated ?? entry?.text ?? "").trim();
+    const text = String(entry?.t ?? entry?.translated ?? entry?.translation ?? entry?.text ?? "").trim();
     const rawIdx = entry?.i ?? entry?.index ?? entry?.id;
     const idx = Number.isInteger(rawIdx) ? rawIdx : Number.isInteger(Number(rawIdx)) && rawIdx !== "" && rawIdx != null ? Number(rawIdx) : pos;
     if (idx >= 0 && idx < expectedCount && text) {
@@ -197,7 +238,7 @@ export function parseByokTextResponse(rawText, expectedCount) {
     let oneFilled = 0;
     for (const entry of list) {
       const idx = Number(entry.i) - 1;
-      const text = String(entry?.t ?? entry?.translated ?? "").trim();
+      const text = String(entry?.t ?? entry?.translated ?? entry?.translation ?? entry?.text ?? "").trim();
       if (idx >= 0 && idx < expectedCount && text) {
         if (!oneBased[idx]) oneFilled += 1;
         oneBased[idx] = text;
@@ -240,18 +281,34 @@ async function fetchWithRetry(url, options, { retries = 1 } = {}) {
   return response;
 }
 
+export function resolveGeminiThinkingConfig(model) {
+  const m = String(model || "");
+  if (/gemini-3(?:\.\d+)?/i.test(m)) {
+    return { thinkingLevel: "MINIMAL" };
+  }
+  if (/gemini-2\.5/i.test(m)) {
+    return { thinkingBudget: 0 };
+  }
+  return null;
+}
+
 async function callGemini({ apiKey, model, prompt, isPing = false }) {
   const safeModel = encodeURIComponent(model || "gemini-3.5-flash-lite");
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${safeModel}:generateContent?key=${encodeURIComponent(apiKey)}`;
-  const supportsThinkingBudget = /gemini-2\.5/i.test(model || "");
-  const makeBody = (withThinking) => {
+  const thinkingConfig = resolveGeminiThinkingConfig(model || "gemini-3.5-flash-lite");
+  const makeBody = ({ withThinking = true, withSchema = true } = {}) => {
     const generationConfig = {
       temperature: isPing ? 0 : 0.2,
-      maxOutputTokens: isPing ? 16 : 2048,
+      maxOutputTokens: isPing ? 64 : 8192,
     };
-    if (!isPing) generationConfig.responseMimeType = "application/json";
-    if (withThinking && supportsThinkingBudget) {
-      generationConfig.thinkingConfig = { thinkingBudget: 0 };
+    if (!isPing) {
+      generationConfig.responseMimeType = "application/json";
+      if (withSchema) {
+        generationConfig.responseSchema = GEMINI_TRANSLATE_SCHEMA;
+      }
+    }
+    if (withThinking && thinkingConfig) {
+      generationConfig.thinkingConfig = thinkingConfig;
     }
     return JSON.stringify({
       contents: [{ parts: [{ text: prompt }] }],
@@ -265,19 +322,30 @@ async function callGemini({ apiKey, model, prompt, isPing = false }) {
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: makeBody(true),
+      body: makeBody({ withThinking: true, withSchema: true }),
     },
     { retries: isPing ? 0 : 1 },
   );
-  if (!response.ok && response.status === 400 && supportsThinkingBudget) {
+  if (!response.ok && response.status === 400 && thinkingConfig) {
     response = await fetchWithRetry(
       url,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: makeBody(false),
+        body: makeBody({ withThinking: false, withSchema: true }),
       },
       { retries: isPing ? 0 : 1 },
+    );
+  }
+  if (!response.ok && response.status === 400 && !isPing) {
+    response = await fetchWithRetry(
+      url,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: makeBody({ withThinking: false, withSchema: false }),
+      },
+      { retries: 0 },
     );
   }
   if (!response.ok) {
@@ -323,7 +391,7 @@ async function callOpenAiCompatible({
     const body = {
       model: model || "gpt-4o-mini",
       temperature: isPing ? 0 : 0.2,
-      max_tokens: isPing ? 16 : 2048,
+      max_tokens: isPing ? 64 : 4096,
       messages: [{ role: "user", content: prompt }],
     };
     if (withJsonMode && !isPing) body.response_format = { type: "json_object" };
@@ -464,20 +532,19 @@ export async function runByokTextTranslate({
     throw new Error(`${cfg.label} API key is not configured (Settings -> Local OCR + LLM Translate)`);
   }
 
-  const prompt = buildTextTranslatePrompt({
-    texts,
-    sourceLang,
-    targetLang,
-    tone,
-    previousContext,
-    glossary,
-  });
-
-  let rawText = "";
-  if (cfg.code === "gemini") {
-    rawText = await callGemini({ apiKey: key, model: cfg.model, prompt });
-  } else {
-    rawText = await callOpenAiCompatible({
+  const callProvider = (batchTexts) => {
+    const prompt = buildTextTranslatePrompt({
+      texts: batchTexts,
+      sourceLang,
+      targetLang,
+      tone,
+      previousContext,
+      glossary,
+    });
+    if (cfg.code === "gemini") {
+      return callGemini({ apiKey: key, model: cfg.model, prompt });
+    }
+    return callOpenAiCompatible({
       providerLabel: cfg.label,
       providerCode: cfg.code,
       apiKey: key,
@@ -486,8 +553,40 @@ export async function runByokTextTranslate({
       prompt,
       isOpenRouter: cfg.code === "openrouter",
     });
+  };
+
+  const rawText = await callProvider(texts);
+  const translations = parseByokTextResponse(rawText, texts.length);
+
+  // If the LLM dropped some bubble indices (e.g. partial JSON or skipped items),
+  // retry once strictly for the missing indices instead of silently leaving original text.
+  const nonEmptyIndices = [];
+  const missingIndices = [];
+  for (let i = 0; i < texts.length; i += 1) {
+    if (!String(texts[i] || "").trim()) continue;
+    nonEmptyIndices.push(i);
+    if (!String(translations[i] || "").trim()) missingIndices.push(i);
   }
 
-  const translations = parseByokTextResponse(rawText, texts.length);
+  if (missingIndices.length > 0) {
+    try {
+      const retryRaw = await callProvider(missingIndices.map((idx) => texts[idx]));
+      const retryParsed = parseByokTextResponse(retryRaw, missingIndices.length);
+      for (let k = 0; k < missingIndices.length; k += 1) {
+        if (retryParsed[k]) translations[missingIndices[k]] = retryParsed[k];
+      }
+    } catch {
+      // Keep partial results to evaluate completeness threshold below.
+    }
+  }
+
+  const stillMissing = nonEmptyIndices.filter((i) => !String(translations[i] || "").trim());
+  const filledCount = nonEmptyIndices.length - stillMissing.length;
+  if (nonEmptyIndices.length >= 2 && stillMissing.length > Math.floor(nonEmptyIndices.length * 0.25)) {
+    throw new Error(
+      `LLM returned incomplete translations (${filledCount}/${nonEmptyIndices.length} bubbles); try Retranslate or check model limits`,
+    );
+  }
+
   return { translations };
 }

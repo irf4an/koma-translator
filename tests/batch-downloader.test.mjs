@@ -4,6 +4,7 @@ import {
   extractChapterNumber,
   formatScannedChapterLabel,
   parseChapterRangeSelection,
+  scanAllSeriesChapters,
   scanSeriesChaptersFromDocument,
 } from "../src/content/series-scanner.js";
 import { createBatchManager } from "../src/background/batch-downloader.js";
@@ -31,12 +32,24 @@ import { MESSAGE } from "../src/shared/consts.js";
   assert.equal(extractChapterNumber("Ch. 0", "https://ex.com/manga/foo/ch-0"), 0);
   assert.equal(extractChapterNumber("Read", "https://ex.com/manga/foo/chapter-42"), 42);
   assert.equal(extractChapterNumber("Bab 7"), 7);
+  assert.equal(extractChapterNumber("Hunt 106 Last Read", "https://weebcentral.com/chapters/01J8XYZ"), 106);
+  assert.equal(extractChapterNumber("Hunt 111 Last Read 16h", "https://weebcentral.com/chapters/01J8ABC"), 111);
   assert.equal(extractChapterNumber("Extra Story", "https://ex.com/manga/foo/chapter/xyz"), null);
 
   assert.equal(formatScannedChapterLabel("Chapter 3 — 2 days ago", 3, 0), "Chapter 3");
+  assert.equal(formatScannedChapterLabel("Hunt 1 Last Read", 1, 0), "Hunt 1");
+  assert.equal(formatScannedChapterLabel("Hunt 111 Last Read 16h", 111, 0), "Hunt 111");
   assert.equal(
     formatScannedChapterLabel("Ch. 12.5 - The Wind Returns Dec 21, 2026", 12.5, 0),
     "Chapter 12.5 — The Wind Returns",
+  );
+  assert.equal(
+    formatScannedChapterLabel("Ch. 9 - Vol 2 - New Jersey 3 years ago", 9, 0),
+    "Chapter 9 — New Jersey",
+  );
+  assert.equal(
+    formatScannedChapterLabel("Ch. 8 - Vol 2-Coney Island", 8, 0),
+    "Chapter 8 — Coney Island",
   );
   assert.equal(formatScannedChapterLabel("Special", null, 4), "Special");
 }
@@ -308,6 +321,286 @@ import { MESSAGE } from "../src/shared/consts.js";
   assert.ok(cancelledState.items.every((it) => it.status === "cancelled"));
 }
 
+// 6. scanAllSeriesChapters: MangaFire-style SPA pagination collects all pages & restores page 1
+{
+  let activePage = 1;
+  const pageData = {
+    1: [
+      { href: "/read/qky25-katabami-to-ougon/en/chapter-10", text: "Ch. 10 - Vol 3 - Baltimore 1" },
+      { href: "/read/qky25-katabami-to-ougon/en/chapter-9", text: "Ch. 9 - Vol 2 - New Jersey" },
+      { href: "/read/qky25-katabami-to-ougon/en/chapter-8.5", text: "Ch. 8.5 - Vol 2 - Extras" },
+      { href: "/read/qky25-katabami-to-ougon/en/chapter-8", text: "Ch. 8 - Vol 2 - Coney Island" },
+    ],
+    2: [
+      { href: "/read/qky25-katabami-to-ougon/en/chapter-3", text: "Ch. 3 - Vol 1 - New York, Part 1" },
+      { href: "/read/qky25-katabami-to-ougon/en/chapter-2", text: "Ch. 2 - Vol 1 - The Atlantic Ocean" },
+      { href: "/read/qky25-katabami-to-ougon/en/chapter-1", text: "Ch. 1 - Vol 1 - Ireland" },
+    ],
+  };
+
+  const makeBtn = (num) => {
+    const attrs = activePage === num ? { "aria-current": "page" } : {};
+    return {
+      nodeType: 1,
+      tagName: "BUTTON",
+      textContent: String(num),
+      disabled: false,
+      className: activePage === num ? "pagination__page control--primary" : "pagination__page control--surface",
+      attributes: attrs,
+      getAttribute: (n) => attrs[n] ?? "",
+      hasAttribute: (n) => n in attrs,
+      click() {
+        activePage = num;
+      },
+    };
+  };
+
+  const makePagNav = () => ({
+    nodeType: 1,
+    tagName: "NAV",
+    className: "pagination",
+    hidden: false,
+    attributes: { "aria-label": "Pagination" },
+    parentElement: null,
+    getAttribute: (n) => (n === "aria-label" ? "Pagination" : ""),
+    hasAttribute: (n) => n === "aria-label",
+    querySelectorAll(sel) {
+      if (sel.includes("button")) return [makeBtn(1), makeBtn(2)];
+      return [];
+    },
+  });
+
+  const makeAnchorsForPage = () =>
+    pageData[activePage].map((it) => ({
+      nodeType: 1,
+      tagName: "A",
+      textContent: it.text,
+      title: "",
+      hidden: false,
+      className: "",
+      id: "",
+      attributes: { href: it.href },
+      parentElement: null,
+      getAttribute: (n) => (n === "href" ? it.href : ""),
+      hasAttribute: (n) => n === "href",
+    }));
+
+  const mockSpaDoc = {
+    title: "Katabami to Ougon - MangaFire",
+    querySelectorAll(sel) {
+      if (sel === "a[href]") return makeAnchorsForPage();
+      if (sel === "h1") {
+        return [{
+          nodeType: 1,
+          tagName: "H1",
+          textContent: "Katabami to Ougon",
+          hidden: false,
+          className: "",
+          id: "",
+          attributes: {},
+          parentElement: null,
+          getAttribute: () => "",
+          hasAttribute: () => false,
+        }];
+      }
+      if (sel.includes("pagination") || sel.includes("pagin")) return [makePagNav()];
+      return [];
+    },
+    querySelector() {
+      return null;
+    },
+  };
+
+  const progressTicks = [];
+  const full = await scanAllSeriesChapters(
+    mockSpaDoc,
+    "https://mangafire.to/title/qky25-katabami-to-ougon",
+    {
+      onProgress: (p) => progressTicks.push(p),
+      waitForDomChange: async () => true,
+    },
+  );
+
+  assert.equal(full.chapters.length, 7, "Must merge chapters across page 1 and page 2");
+  assert.deepEqual(
+    full.chapters.map((c) => c.number),
+    [1, 2, 3, 8, 8.5, 9, 10],
+  );
+  assert.equal(full.chapters[0].label, "Chapter 1 — Ireland");
+  assert.equal(full.chapters[5].label, "Chapter 9 — New Jersey");
+  assert.equal(activePage, 1, "Must restore user back to page 1 after scanning");
+  assert.ok(progressTicks.length >= 2);
+}
+
+// 7. MANGA Plus SPA DOM scanner: extracts free web chapters & skips app-locked separator rows
+{
+  const makeMpRow = ({
+    name,
+    title,
+    commentHref = "",
+    thumbDataSrc = "",
+    parent = null,
+  }) => {
+    const nameEl = { textContent: name };
+    const titleEl = { textContent: title };
+    const commentEl = commentHref
+      ? {
+          nodeType: 1,
+          tagName: "A",
+          attributes: { href: commentHref },
+          getAttribute: (n) => (n === "href" ? commentHref : ""),
+          hasAttribute: (n) => n === "href",
+        }
+      : null;
+    const thumbEl = thumbDataSrc
+      ? {
+          nodeType: 1,
+          tagName: "IMG",
+          attributes: { "data-src": thumbDataSrc, src: "data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==" },
+          getAttribute: (n) => (n === "data-src" ? thumbDataSrc : n === "src" ? "data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==" : ""),
+          hasAttribute: (n) => n === "data-src" || n === "src",
+        }
+      : null;
+
+    return {
+      nodeType: 1,
+      tagName: "DIV",
+      className: "ChapterListItem-module_chapterListItem_ykICp",
+      hidden: false,
+      attributes: {},
+      parentElement: parent,
+      getAttribute: () => "",
+      hasAttribute: () => false,
+      querySelector(sel) {
+        if (sel.includes("/comments/")) return commentEl;
+        if (sel.includes("ChapterListItem-module_name")) return nameEl;
+        if (sel.includes("ChapterListItem-module_title")) return titleEl;
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === "img") return thumbEl ? [thumbEl] : [];
+        return [];
+      },
+    };
+  };
+
+  const appLockedAnchor = {
+    nodeType: 1,
+    tagName: "A",
+    className: "ChapterList-module_separator_1Oam1",
+    hidden: false,
+    attributes: { href: "https://app.adjust.com/aln3b5x" },
+    parentElement: null,
+    getAttribute: (n) => (n === "href" ? "https://app.adjust.com/aln3b5x" : ""),
+    hasAttribute: (n) => n === "href",
+  };
+
+  const mpRows = [
+    // Descending/mixed order + thumbnail fallback on #016 without comment link
+    makeMpRow({
+      name: "#016",
+      title: "Report 16: Ura's Friend's Dream",
+      thumbDataSrc: "https://jumpg-assets.tokyo-cdn.com/secure/title/100816/chapter/1031484/chapter_thumbnail/634857.avif",
+    }),
+    makeMpRow({
+      name: "#015",
+      title: "Report 15: Ura's Horns",
+      commentHref: "/comments/1031483",
+    }),
+    makeMpRow({
+      name: "#014",
+      title: "Report 14: Dealing with Ura Is a Breeze",
+      commentHref: "/comments/1031482",
+    }),
+    makeMpRow({
+      name: "#013",
+      title: "Report 13: Ura's Notebook",
+      commentHref: "/comments/1030855",
+      parent: appLockedAnchor,
+    }),
+    makeMpRow({
+      name: "#004",
+      title: "Report 4: Ura's Groupies",
+      commentHref: "/comments/1030347",
+      parent: appLockedAnchor,
+    }),
+    makeMpRow({
+      name: "#003",
+      title: "Report 3: Ura at Karaoke",
+      commentHref: "/comments/1030346",
+    }),
+    makeMpRow({
+      name: "#002",
+      title: "Report 2: Ura's Lunchtime",
+      commentHref: "/comments/1030345",
+    }),
+    makeMpRow({
+      name: "#001",
+      title: "Report 1: Ura's School Commute",
+      commentHref: "/comments/1030344",
+    }),
+  ];
+
+  const mpCoverImg = {
+    nodeType: 1,
+    tagName: "IMG",
+    className: "TitleDetailHeader-module_coverImage_abc",
+    attributes: { src: "https://jumpg-assets.tokyo-cdn.com/secure/title/100816/title_thumbnail_portrait_list/448123.jpg" },
+    getAttribute: (n) =>
+      n === "src"
+        ? "https://jumpg-assets.tokyo-cdn.com/secure/title/100816/title_thumbnail_portrait_list/448123.jpg"
+        : "",
+    hasAttribute: (n) => n === "src",
+  };
+
+  const mockMpDoc = {
+    title: "The Ura Files | MANGA Plus by SHUEISHA",
+    querySelectorAll(sel) {
+      if (sel.includes("ChapterListItem-module_chapterListItem")) return mpRows;
+      if (sel === "h1") {
+        return [{
+          nodeType: 1,
+          tagName: "H1",
+          textContent: "The Ura Files",
+          hidden: false,
+          className: "TitleDetailHeader-module_title_123",
+          id: "",
+          attributes: {},
+          parentElement: null,
+          getAttribute: () => "",
+          hasAttribute: () => false,
+        }];
+      }
+      return [];
+    },
+    querySelector(sel) {
+      if (sel.includes("TitleDetailHeader-module_coverImage")) return mpCoverImg;
+      return null;
+    },
+  };
+
+  const mpScan = await scanAllSeriesChapters(
+    mockMpDoc,
+    "https://mangaplus.shueisha.co.jp/titles/100816",
+  );
+  assert.equal(mpScan.seriesTitle, "The Ura Files");
+  assert.equal(mpScan.siteHost, "mangaplus.shueisha.co.jp");
+  assert.equal(mpScan.lockedCount, 2, "Must count app-locked separator rows");
+  assert.equal(mpScan.chapters.length, 6, "Must return all 6 free web-readable chapters");
+  assert.deepEqual(
+    mpScan.chapters.map((c) => c.number),
+    [1, 2, 3, 14, 15, 16],
+  );
+  assert.equal(mpScan.chapters[0].url, "https://mangaplus.shueisha.co.jp/viewer/1030344");
+  assert.equal(mpScan.chapters[0].label, "Chapter 1 — Report 1: Ura's School Commute");
+  assert.equal(mpScan.chapters[5].url, "https://mangaplus.shueisha.co.jp/viewer/1031484");
+  assert.equal(mpScan.chapters[5].label, "Chapter 16 — Report 16: Ura's Friend's Dream");
+  assert.equal(
+    mpScan.pageCoverUrl,
+    "https://jumpg-assets.tokyo-cdn.com/secure/title/100816/title_thumbnail_portrait_list/448123.jpg",
+  );
+}
+
 console.log(
-  "PASS batch-downloader unit tests (series URL gate, range parser, DOM scanner, sequential queue)",
+  "PASS batch-downloader unit tests (series URL gate, range parser, DOM scanner, pagination, MANGA Plus, sequential queue)",
 );

@@ -17,7 +17,48 @@
   "side_panel": {
     "default_path": "src/sidepanel/sidepanel.html"
   },
-  "host_permissions": ["<all_urls>"],
+  "host_permissions": [
+    "*://*.mangaplus.shueisha.co.jp/*",
+    "*://*.mangadex.org/*",
+    "*://*.mangafire.to/*",
+    "*://*.weebcentral.com/*",
+    "*://*.bato.to/*",
+    "*://*.webtoons.com/*",
+    "*://*.tapas.io/*",
+    "*://*.asuracomic.net/*",
+    "*://*.comic.naver.com/*",
+    "*://*.page.kakao.com/*",
+    "*://*.kuaikanmanhua.com/*",
+    "*://*.manhuaplus.com/*",
+    "*://*.colamanga.com/*",
+    "*://*.comic.pixiv.net/*",
+    "*://*.rawkuma.com/*",
+    "*://*.comic-walker.com/*",
+    "*://*.tokyo-cdn.com/*",
+    "*://*.lastation.us/*",
+    "*://*.planeptune.us/*",
+    "*://*.mangadex.network/*",
+    "*://*.pstatic.net/*",
+    "*://*.kakaocdn.net/*",
+    "*://*.daumcdn.net/*",
+    "*://*.kkmh.com/*",
+    "*://*.pximg.net/*",
+    "https://translate.googleapis.com/*",
+    "https://translate.google.com/*",
+    "https://api.mymemory.translated.net/*",
+    "https://api.jikan.moe/*",
+    "https://graphql.anilist.co/*",
+    "https://api.mangabaka.org/*",
+    "https://api.mangadex.org/*",
+    "https://uploads.mangadex.org/*",
+    "https://cdn.myanimelist.net/*",
+    "https://s4.anilist.co/*",
+    "https://api.groq.com/*",
+    "https://generativelanguage.googleapis.com/*",
+    "https://openrouter.ai/*",
+    "https://api.openai.com/*"
+  ],
+  "optional_host_permissions": ["<all_urls>"],
   "background": {
     "service_worker": "dist/background.bundle.js"
   },
@@ -48,8 +89,31 @@
   },
   "content_scripts": [
     {
-      "matches": ["http://*/*", "https://*/*"],
+      "matches": [
+        "*://*.mangaplus.shueisha.co.jp/*",
+        "*://*.mangadex.org/*",
+        "*://*.mangafire.to/*",
+        "*://*.weebcentral.com/*",
+        "*://*.bato.to/*",
+        "*://*.webtoons.com/*",
+        "*://*.tapas.io/*",
+        "*://*.asuracomic.net/*",
+        "*://*.comic.naver.com/*",
+        "*://*.page.kakao.com/*",
+        "*://*.kuaikanmanhua.com/*",
+        "*://*.manhuaplus.com/*",
+        "*://*.colamanga.com/*",
+        "*://*.comic.pixiv.net/*",
+        "*://*.rawkuma.com/*",
+        "*://*.comic-walker.com/*"
+      ],
       "js": ["dist/content.bundle.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["dist/sites-rail.bundle.js"],
       "run_at": "document_idle",
       "all_frames": false
     }

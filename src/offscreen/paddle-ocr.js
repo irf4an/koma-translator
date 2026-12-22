@@ -1259,7 +1259,12 @@ export async function recognizeClusterWithPaddle(
         }).catch(() => null);
         if (multiRes?.text) {
           const multiHasCjk = /[\u3000-\u9fff\uac00-\ud7af]/.test(multiRes.text);
-          if (multiHasCjk && sourceLang !== "en") {
+          const multiCjkCount = (multiRes.text.match(/[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]/g) || []).length;
+          const allowCjkFlip =
+            multiHasCjk &&
+            sourceLang !== "en" &&
+            (pageState?.lockedRecKind !== "en" || (multiCjkCount >= 2 && multiRes.confidence >= 82));
+          if (allowCjkFlip) {
             sessionLatinStreak = 0;
             if (pageState) pageState.lockedRecKind = null;
             res = multiRes;

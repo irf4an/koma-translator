@@ -13,7 +13,9 @@ const CHAPTER_URL_NUM_RE =
 const CHAPTER_PATH_HINT_RE =
   /(?:^|\/)(?:read|reader|viewer|chapter|chapters|ch|episode|episodes|ep|bab)(?:\/|[-_.]\d|$)/i;
 const DATE_NOISE_RE =
-  /\b(?:\d+\s*(?:sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours|day|days|wk|wks|week|weeks|mo|mos|month|months|yr|yrs|year|years)\s+ago|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2}(?:,?\s+\d{2,4})?|\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|yesterday|today|new)\b/gi;
+  /\b(?:\d+\s*(?:sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours|day|days|wk|wks|week|weeks|mo|mos|month|months|yr|yrs|year|years)\s+ago|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2}(?:,?\s+\d{2,4})?|\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|yesterday|today|last\s+read|unread)\b|\b\d+\s*(?:s|m|h|d|w|mo|y)\b(?=\s*$)/gi;
+const CUSTOM_PREFIX_NUM_RE =
+  /^(?!vol(?:ume)?\b|season\b|book\b|part\b)([A-Za-z][A-Za-z'-]{1,15})\s+#?0*(\d+(?:\.\d+)?)(?:\s|$|[:—–\-|])/i;
 const SITE_SUFFIX_RE =
   /\s+[|—–-]\s+(?:mangafire|mangadex|mangaplus|webtoon|webtoons|komiku|kiryuu|bato|mangapark|asura|flame\s*scans|reaper\s*scans|comick|mangakakalot|manganato|mangabat|read\s+manga\s+online|manga\s+reader|free\s+manga).*$/i;
 const DECORATIVE_CONTAINER_RE =
@@ -66,12 +68,21 @@ export function extractChapterNumber(text = "", url = "") {
     if (Number.isFinite(val)) return val;
   }
 
+  // Series-specific chapter labels such as "Hunt 1", "Tale 12", "Lesson 5", "Log 3".
+  const cleanedForCustom = cleanText.replace(DATE_NOISE_RE, " ").replace(/\s+/g, " ").trim();
+  const customMatch = cleanedForCustom.match(CUSTOM_PREFIX_NUM_RE);
+  if (customMatch) {
+    const val = Number(customMatch[2]);
+    if (Number.isFinite(val)) return val;
+  }
+
   return null;
 }
 
 export function formatScannedChapterLabel(rawText = "", chapterNumber = null, index = 0) {
   let text = String(rawText || "")
     .replace(/[\r\n\t]+/g, " ")
+    .replace(DATE_NOISE_RE, " ")
     .replace(DATE_NOISE_RE, " ")
     .replace(/\b(?:en|id|jp|ja|kr|ko|fr|es|pt-br|pt|de|ru|vi|th)\b(?=\s*$)/i, " ")
     .replace(/\s*[•·|]+\s*/g, " — ")
@@ -83,10 +94,17 @@ export function formatScannedChapterLabel(rawText = "", chapterNumber = null, in
     const prefix = `Chapter ${chapterNumber}`;
     if (!text) return prefix;
 
-    // Strip redundant leading "Ch. X" / "Chapter X" / "Vol. Y Ch. X" / bare "X".
+    // Preserve concise custom chapter names like "Hunt 1" or "Hunt 106" without redundant "Chapter 1 —".
+    const exactCustom = text.match(/^(?!chapter\b|chap\b|ch\b|episode\b|ep\b|bab\b|vol(?:ume)?\b)([A-Za-z][A-Za-z'-]{1,15})\s+#?0*(\d+(?:\.\d+)?)$/i);
+    if (exactCustom && Number(exactCustom[2]) === chapterNumber) {
+      return `${exactCustom[1]} ${chapterNumber}`;
+    }
+
+    // Strip redundant leading "Ch. X" / "Chapter X" / "Vol. Y Ch. X" / "Vol Y -" / bare "X".
     let rest = text
       .replace(/^(?:vol\.?\s*\d+(?:\.\d+)?\s*)?(?:chapter|chap\.?|ch\.?|episode|ep\.?|bab)\s*#?\s*\d+(?:\.\d+)?\s*(?:[:—–-]\s*)?/i, "")
       .replace(/^#?\d+(?:\.\d+)?\s*(?:[:—–-]\s*)?/, "")
+      .replace(/^(?:vol(?:ume)?\.?\s*\d+(?:\.\d+)?)\s*(?:[:—–-]\s*)?/i, "")
       .replace(/^[\s—–:|\-]+|[\s—–:|\-]+$/g, "")
       .trim();
 
@@ -259,6 +277,164 @@ function isBetterLabelCandidate(nextRaw, prevRaw) {
   return false;
 }
 
+const MANGAPLUS_HOST_RE = /(?:^|\.)mangaplus\.shueisha\.co\.jp$/i;
+const MANGAPLUS_APP_LINK_RE = /(?:app\.adjust\.com|play\.google\.com|apps\.apple\.com)/i;
+
+function isMangaPlusHost(siteHost = "") {
+  return MANGAPLUS_HOST_RE.test(String(siteHost || "").trim());
+}
+
+function isMangaPlusLockedItem(item) {
+  let cur = item;
+  let depth = 0;
+  while (cur && depth < 6) {
+    const tag = String(cur.tagName || "").toUpperCase();
+    const cls = typeof cur.className === "string" ? cur.className : getAttr(cur, "class");
+    if (cur !== item && /ChapterList-module_separator/i.test(cls)) return true;
+    if (tag === "A") {
+      const href = getAttr(cur, "href");
+      if (MANGAPLUS_APP_LINK_RE.test(href)) return true;
+    }
+    cur = cur.parentElement || cur.parentNode || null;
+    if (cur && cur.nodeType && cur.nodeType !== 1) break;
+    depth += 1;
+  }
+  return false;
+}
+
+function extractMangaPlusChapterId(item) {
+  if (!item) return "";
+  if (typeof item.querySelector === "function") {
+    const commentLink = item.querySelector('a[href*="/comments/"]');
+    const commentHref = getAttr(commentLink, "href");
+    const commentMatch = commentHref.match(/\/comments\/(\d+)/i);
+    if (commentMatch) return commentMatch[1];
+
+    const viewerLink = item.querySelector('a[href*="/viewer/"]');
+    const viewerHref = getAttr(viewerLink, "href");
+    const viewerMatch = viewerHref.match(/\/viewer\/(\d+)/i);
+    if (viewerMatch) return viewerMatch[1];
+  }
+
+  const imgs = typeof item.querySelectorAll === "function" ? [...item.querySelectorAll("img")] : [];
+  for (const img of imgs) {
+    for (const raw of [getAttr(img, "data-src"), getAttr(img, "src")]) {
+      const m = raw.match(/\/chapter\/(\d+)\//i);
+      if (m) return m[1];
+    }
+  }
+  return "";
+}
+
+function extractMangaPlusChapterNumber(nameText = "", titleText = "") {
+  const cleanName = String(nameText || "").replace(/\s+/g, " ").trim();
+  const hashNum = cleanName.match(/^#?\s*0*(\d+(?:\.\d+)?)$/);
+  if (hashNum) {
+    const val = Number(hashNum[1]);
+    if (Number.isFinite(val)) return val;
+  }
+  const fromName = extractChapterNumber(cleanName, "");
+  if (fromName !== null) return fromName;
+  return extractChapterNumber(titleText, "");
+}
+
+function extractMangaPlusCoverUrl(doc, pageUrl = "") {
+  if (!doc || typeof doc.querySelector !== "function") return "";
+  const coverImg = doc.querySelector('img[class*="TitleDetailHeader-module_coverImage"]');
+  if (!coverImg) return "";
+  for (const raw of [getAttr(coverImg, "data-src"), getAttr(coverImg, "src")]) {
+    const trimmed = String(raw || "").trim();
+    if (!trimmed || /^(?:data|blob|javascript):/i.test(trimmed)) continue;
+    try {
+      const parsed = new URL(trimmed, pageUrl);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") return parsed.href;
+    } catch {}
+  }
+  return "";
+}
+
+function scanMangaPlusChapters(doc, pageUrl, { pageOrigin, siteHost, seriesUrl, seriesTitle, pageCoverUrl }) {
+  if (!doc || typeof doc.querySelectorAll !== "function") return null;
+  let rows = [...doc.querySelectorAll('[class*="ChapterListItem-module_chapterListItem"]')];
+  if (!rows.length) {
+    rows = [...doc.querySelectorAll('[class*="chapterListItem"]')];
+  }
+  if (!rows.length) return null;
+
+  const byId = new Map();
+  let domOrder = 0;
+  let lockedCount = 0;
+
+  for (const row of rows) {
+    if (isElementHidden(row, doc)) continue;
+    if (isMangaPlusLockedItem(row)) {
+      lockedCount += 1;
+      continue;
+    }
+    const chapterId = extractMangaPlusChapterId(row);
+    if (!chapterId) continue;
+
+    const absUrl = `${pageOrigin}/viewer/${chapterId}`;
+    const id = normalizeChapterId(absUrl);
+    if (!id || id === seriesUrl) continue;
+
+    const nameEl = typeof row.querySelector === "function"
+      ? row.querySelector('[class*="ChapterListItem-module_name"]')
+      : null;
+    const titleEl = typeof row.querySelector === "function"
+      ? row.querySelector('[class*="ChapterListItem-module_title"]')
+      : null;
+    const nameText = String(nameEl?.textContent || "").replace(/\s+/g, " ").trim();
+    const titleText = String(titleEl?.textContent || "").replace(/\s+/g, " ").trim();
+    const chNum = extractMangaPlusChapterNumber(nameText, titleText);
+    const rawText = titleText || nameText;
+
+    if (!byId.has(id)) {
+      byId.set(id, {
+        id,
+        url: absUrl,
+        number: chNum,
+        rawText,
+        domOrder: domOrder++,
+      });
+    }
+  }
+
+  const items = [...byId.values()];
+  const hasAnyNumbers = items.some((it) => typeof it.number === "number" && Number.isFinite(it.number));
+  if (hasAnyNumbers) {
+    items.sort((a, b) => {
+      const aNum = typeof a.number === "number" && Number.isFinite(a.number);
+      const bNum = typeof b.number === "number" && Number.isFinite(b.number);
+      if (aNum && bNum) {
+        if (a.number !== b.number) return a.number - b.number;
+        return a.domOrder - b.domOrder;
+      }
+      if (aNum) return -1;
+      if (bNum) return 1;
+      return a.domOrder - b.domOrder;
+    });
+  }
+
+  const chapters = items.map((it, idx) => ({
+    id: it.id,
+    url: it.url,
+    number: it.number,
+    label: formatScannedChapterLabel(it.rawText, it.number, idx),
+  }));
+
+  const cover = extractMangaPlusCoverUrl(doc, pageUrl) || pageCoverUrl;
+
+  return {
+    seriesTitle,
+    siteHost,
+    seriesUrl,
+    pageCoverUrl: cover,
+    chapters,
+    lockedCount,
+  };
+}
+
 export function scanSeriesChaptersFromDocument(doc, pageUrl = "") {
   const seriesUrl = normalizeChapterId(pageUrl);
   let pageOrigin = "";
@@ -268,11 +444,24 @@ export function scanSeriesChaptersFromDocument(doc, pageUrl = "") {
     pageOrigin = parsed.origin;
     siteHost = parsed.hostname.toLowerCase();
   } catch {
-    return { seriesTitle: "", siteHost: "", seriesUrl, pageCoverUrl: "", chapters: [] };
+    return { seriesTitle: "", siteHost: "", seriesUrl, pageCoverUrl: "", chapters: [], lockedCount: 0 };
   }
 
   const seriesTitle = extractSeriesTitleFromDocument(doc, pageUrl);
   const pageCoverUrl = extractPageCoverUrl(doc, pageUrl);
+
+  if (isMangaPlusHost(siteHost)) {
+    const mpResult = scanMangaPlusChapters(doc, pageUrl, {
+      pageOrigin,
+      siteHost,
+      seriesUrl,
+      seriesTitle,
+      pageCoverUrl,
+    });
+    if (mpResult && (mpResult.chapters.length > 0 || mpResult.lockedCount > 0)) {
+      return mpResult;
+    }
+  }
 
   const anchors = typeof doc?.querySelectorAll === "function" ? [...doc.querySelectorAll("a[href]")] : [];
   const byId = new Map();
@@ -378,6 +567,7 @@ export function scanSeriesChaptersFromDocument(doc, pageUrl = "") {
     seriesUrl,
     pageCoverUrl,
     chapters,
+    lockedCount: 0,
   };
 }
 
@@ -385,4 +575,430 @@ export function hasScrapableSeriesChapters(doc, pageUrl = "") {
   if (isLikelySeriesPageUrl(pageUrl)) return true;
   if (!doc || !pageUrl) return false;
   return scanSeriesChaptersFromDocument(doc, pageUrl).chapters.length >= 2;
+}
+
+const MAX_DEFAULT_SCAN_PAGES = 30;
+const PAGE_CHANGE_TIMEOUT_MS = 4000;
+const LOAD_MORE_RE = /^(?:load\s+more|show\s+more|show\s+all|view\s+all|more\s+chapters)\b/i;
+
+export function mergeScannedChapterLists(lists = []) {
+  const byId = new Map();
+  let order = 0;
+
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const ch of list) {
+      if (!ch?.id || !ch?.url) continue;
+      const existing = byId.get(ch.id);
+      if (!existing) {
+        byId.set(ch.id, {
+          id: ch.id,
+          url: ch.url,
+          number: typeof ch.number === "number" && Number.isFinite(ch.number) ? ch.number : null,
+          label: String(ch.label || ""),
+          order: order++,
+        });
+      } else {
+        if (existing.number === null && typeof ch.number === "number" && Number.isFinite(ch.number)) {
+          existing.number = ch.number;
+        }
+        if (isBetterLabelCandidate(ch.label, existing.label)) {
+          existing.label = String(ch.label || existing.label);
+        }
+      }
+    }
+  }
+
+  const items = [...byId.values()];
+  const hasAnyNumbers = items.some((it) => typeof it.number === "number" && Number.isFinite(it.number));
+  if (hasAnyNumbers) {
+    items.sort((a, b) => {
+      const aNum = typeof a.number === "number" && Number.isFinite(a.number);
+      const bNum = typeof b.number === "number" && Number.isFinite(b.number);
+      if (aNum && bNum) {
+        if (a.number !== b.number) return a.number - b.number;
+        return a.order - b.order;
+      }
+      if (aNum) return -1;
+      if (bNum) return 1;
+      return a.order - b.order;
+    });
+  }
+
+  return items.map(({ id, url, number, label }) => ({ id, url, number, label }));
+}
+
+function isControlDisabled(el) {
+  if (!el) return true;
+  if (el.disabled === true) return true;
+  if (getAttr(el, "disabled") !== "" || el.hasAttribute?.("disabled")) return true;
+  if (getAttr(el, "aria-disabled").toLowerCase() === "true") return true;
+  const cls = typeof el.className === "string" ? el.className : getAttr(el, "class");
+  return /(?:^|\s)(?:disabled|is-disabled)(?:\s|$)/i.test(cls);
+}
+
+function isPaginationActiveControl(el) {
+  if (!el) return false;
+  if (getAttr(el, "aria-current").toLowerCase() === "page") return true;
+  if (getAttr(el, "aria-pressed").toLowerCase() === "true") return true;
+  const cls = typeof el.className === "string" ? el.className : getAttr(el, "class");
+  return /(?:^|\s)(?:active|is-active|current|control--primary)(?:\s|$)/i.test(cls);
+}
+
+export function findPaginationContainer(doc) {
+  if (!doc || typeof doc.querySelectorAll !== "function") return null;
+  const selectors = [
+    'nav.pagination',
+    'nav[aria-label*="pagin" i]',
+    '.pagination',
+    '[class*="paginat"]',
+    '[role="navigation"][aria-label*="pagin" i]',
+  ];
+  const seen = new Set();
+  for (const sel of selectors) {
+    let nodes = [];
+    try {
+      nodes = [...doc.querySelectorAll(sel)];
+    } catch {
+      continue;
+    }
+    for (const node of nodes) {
+      if (!node || seen.has(node)) continue;
+      seen.add(node);
+      if (isElementHidden(node, doc)) continue;
+      const controls = typeof node.querySelectorAll === "function"
+        ? [...node.querySelectorAll("button, a")]
+        : [];
+      const hasNumeric = controls.some((c) => /^\d+$/.test(String(c.textContent || "").trim()));
+      const hasNext = controls.some((c) => /next/i.test(getAttr(c, "aria-label") || c.textContent || ""));
+      if (hasNumeric || hasNext) return node;
+    }
+  }
+  return null;
+}
+
+export function getActivePaginationPageNumber(container) {
+  if (!container || typeof container.querySelectorAll !== "function") return 1;
+  const controls = [...container.querySelectorAll("button, a, span")];
+  for (const el of controls) {
+    const txt = String(el.textContent || "").trim();
+    if (!/^\d+$/.test(txt)) continue;
+    if (isPaginationActiveControl(el)) {
+      const n = Number(txt);
+      if (Number.isFinite(n) && n >= 1) return n;
+    }
+  }
+  return 1;
+}
+
+export function findPageNumberButton(container, targetPageNum) {
+  if (!container || typeof container.querySelectorAll !== "function") return null;
+  const targetStr = String(targetPageNum);
+  const controls = [...container.querySelectorAll("button, a")];
+  for (const el of controls) {
+    if (isControlDisabled(el)) continue;
+    const txt = String(el.textContent || "").trim();
+    if (txt === targetStr) return el;
+  }
+  if (targetPageNum === 1) {
+    for (const el of controls) {
+      if (isControlDisabled(el)) continue;
+      const aria = getAttr(el, "aria-label");
+      if (/first\s*page/i.test(aria)) return el;
+    }
+  }
+  return null;
+}
+
+export function findNextPageButton(container, currentPageNum) {
+  if (!container || typeof container.querySelectorAll !== "function") return null;
+  const controls = [...container.querySelectorAll("button, a")];
+  const nextNumStr = String(currentPageNum + 1);
+
+  for (const el of controls) {
+    if (isControlDisabled(el)) continue;
+    const txt = String(el.textContent || "").trim();
+    if (txt === nextNumStr) return el;
+  }
+
+  for (const el of controls) {
+    if (isControlDisabled(el)) continue;
+    const aria = getAttr(el, "aria-label").trim();
+    const rel = getAttr(el, "rel").trim().toLowerCase();
+    const txt = String(el.textContent || "").trim();
+    if (rel === "next" || /\bnext\b/i.test(aria) || /^(?:next|›|»|>)$/i.test(txt)) {
+      return el;
+    }
+  }
+  return null;
+}
+
+export function collectPaginationUrls(doc, pageUrl = "", maxPages = MAX_DEFAULT_SCAN_PAGES) {
+  const container = findPaginationContainer(doc);
+  if (!container || typeof container.querySelectorAll !== "function") return [];
+
+  let baseParsed;
+  try {
+    baseParsed = new URL(pageUrl);
+  } catch {
+    return [];
+  }
+  const currentNorm = normalizeChapterId(baseParsed.href);
+  const basePathNoPage = baseParsed.pathname.replace(/\/page\/\d+\/?$/i, "").replace(/\/+$/, "");
+
+  const anchors = [...container.querySelectorAll("a[href]")];
+  const byPage = new Map();
+
+  for (const a of anchors) {
+    if (isControlDisabled(a)) continue;
+    const rawHref = getAttr(a, "href").trim();
+    if (!rawHref || rawHref.startsWith("#") || /^javascript:/i.test(rawHref)) continue;
+
+    let parsed;
+    try {
+      parsed = new URL(rawHref, baseParsed.href);
+    } catch {
+      continue;
+    }
+    if (parsed.origin !== baseParsed.origin) continue;
+    const norm = normalizeChapterId(parsed.href);
+    if (!norm || norm === currentNorm) continue;
+
+    const candidatePathNoPage = parsed.pathname.replace(/\/page\/\d+\/?$/i, "").replace(/\/+$/, "");
+    if (candidatePathNoPage !== basePathNoPage) continue;
+
+    let pageNum = null;
+    const qPage = parsed.searchParams.get("page") || parsed.searchParams.get("p");
+    if (qPage && /^\d+$/.test(qPage)) {
+      pageNum = Number(qPage);
+    } else {
+      const m = parsed.pathname.match(/\/page\/(\d+)\/?$/i);
+      if (m) pageNum = Number(m[1]);
+    }
+    if (pageNum === null) {
+      const txt = String(a.textContent || "").trim();
+      if (/^\d+$/.test(txt)) pageNum = Number(txt);
+    }
+    if (pageNum !== null && Number.isFinite(pageNum) && pageNum >= 1 && !byPage.has(pageNum)) {
+      byPage.set(pageNum, parsed.href);
+    }
+  }
+
+  return [...byPage.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .slice(0, Math.max(0, maxPages - 1))
+    .map(([, url]) => url);
+}
+
+export function findLoadMoreChaptersButton(doc) {
+  if (!doc || typeof doc.querySelectorAll !== "function") return null;
+  const buttons = [...doc.querySelectorAll("button, a")];
+  for (const btn of buttons) {
+    if (isControlDisabled(btn)) continue;
+    if (isElementHidden(btn, doc)) continue;
+    if (isInDecorativeOrNavContainer(btn)) continue;
+    const txt = String(btn.textContent || "").replace(/\s+/g, " ").trim();
+    if (txt && txt.length <= 36 && LOAD_MORE_RE.test(txt)) {
+      return btn;
+    }
+  }
+  return null;
+}
+
+function chapterFingerprint(chapters = []) {
+  return chapters.map((c) => c.id).join("|");
+}
+
+function defaultWaitForDomChange(doc, pageUrl, prevFingerprint, { timeoutMs = PAGE_CHANGE_TIMEOUT_MS, signal } = {}) {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve(false);
+      return;
+    }
+    let settled = false;
+    let settleTimer = null;
+    let pollTimer = null;
+    let observer = null;
+
+    const finish = (changed) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(maxTimer);
+      clearTimeout(settleTimer);
+      clearInterval(pollTimer);
+      signal?.removeEventListener("abort", onAbort);
+      try {
+        observer?.disconnect();
+      } catch {}
+      resolve(changed);
+    };
+
+    const checkNow = () => {
+      const next = scanSeriesChaptersFromDocument(doc, pageUrl).chapters;
+      const fp = chapterFingerprint(next);
+      if (next.length > 0 && fp !== prevFingerprint) {
+        clearTimeout(settleTimer);
+        settleTimer = setTimeout(() => finish(true), 140);
+      }
+    };
+
+    const onAbort = () => finish(false);
+    const maxTimer = setTimeout(() => finish(false), timeoutMs);
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    if (typeof MutationObserver === "function" && doc?.body) {
+      try {
+        observer = new MutationObserver(checkNow);
+        observer.observe(doc.body, { childList: true, subtree: true });
+      } catch {}
+    }
+    pollTimer = setInterval(checkNow, 150);
+    checkNow();
+  });
+}
+
+async function defaultFetchHtml(url, signal) {
+  const res = await fetch(url, { credentials: "include", signal });
+  if (!res.ok) return "";
+  return res.text();
+}
+
+export async function scanAllSeriesChapters(
+  doc,
+  pageUrl = "",
+  {
+    onProgress = null,
+    fetchHtml = defaultFetchHtml,
+    waitForDomChange = defaultWaitForDomChange,
+    maxPages = MAX_DEFAULT_SCAN_PAGES,
+    signal = null,
+  } = {},
+) {
+  const firstPass = scanSeriesChaptersFromDocument(doc, pageUrl);
+  const collectedLists = [firstPass.chapters];
+  const seenIds = new Set(firstPass.chapters.map((c) => c.id));
+  onProgress?.({ page: 1, totalFound: seenIds.size });
+
+  if (!doc || !pageUrl || signal?.aborted) {
+    return { ...firstPass, chapters: mergeScannedChapterLists(collectedLists) };
+  }
+
+  // Strategy 1: Href-based pagination links (fetch extra pages in background without mutating DOM).
+  const pageUrls = collectPaginationUrls(doc, pageUrl, maxPages);
+  if (pageUrls.length > 0 && typeof DOMParser === "function") {
+    let pageIdx = 1;
+    for (const nextUrl of pageUrls) {
+      if (signal?.aborted) break;
+      pageIdx += 1;
+      try {
+        const html = await fetchHtml(nextUrl, signal);
+        if (!html || signal?.aborted) continue;
+        const parsedDoc = new DOMParser().parseFromString(html, "text/html");
+        const pageResult = scanSeriesChaptersFromDocument(parsedDoc, nextUrl);
+        if (pageResult.chapters.length) {
+          collectedLists.push(pageResult.chapters);
+          for (const ch of pageResult.chapters) seenIds.add(ch.id);
+          onProgress?.({ page: pageIdx, totalFound: seenIds.size });
+        }
+      } catch {
+        // Continue scanning remaining pages if one page fetch fails.
+      }
+    }
+    return { ...firstPass, chapters: mergeScannedChapterLists(collectedLists) };
+  }
+
+  // Strategy 2: SPA / AJAX button pagination (e.g. MangaFire <nav class="pagination">).
+  const initialContainer = findPaginationContainer(doc);
+  if (initialContainer) {
+    const origPage = getActivePaginationPageNumber(initialContainer);
+    const origScrollX = typeof window !== "undefined" ? window.scrollX : 0;
+    const origScrollY = typeof window !== "undefined" ? window.scrollY : 0;
+    let currentPage = origPage;
+    let currentChapters = firstPass.chapters;
+    let navigated = false;
+
+    try {
+      for (let step = 1; step < maxPages; step += 1) {
+        if (signal?.aborted) break;
+        const container = findPaginationContainer(doc);
+        if (!container) break;
+        const nextBtn = findNextPageButton(container, currentPage);
+        if (!nextBtn || typeof nextBtn.click !== "function") break;
+
+        const prevFp = chapterFingerprint(currentChapters);
+        nextBtn.click();
+        navigated = true;
+
+        const changed = await waitForDomChange(doc, pageUrl, prevFp, {
+          timeoutMs: PAGE_CHANGE_TIMEOUT_MS,
+          signal,
+        });
+        if (!changed || signal?.aborted) break;
+
+        const nextPass = scanSeriesChaptersFromDocument(doc, pageUrl);
+        let added = 0;
+        for (const ch of nextPass.chapters) {
+          if (!seenIds.has(ch.id)) {
+            seenIds.add(ch.id);
+            added += 1;
+          }
+        }
+        if (added === 0) break;
+
+        collectedLists.push(nextPass.chapters);
+        currentChapters = nextPass.chapters;
+        const freshContainer = findPaginationContainer(doc);
+        const detectedPage = freshContainer ? getActivePaginationPageNumber(freshContainer) : currentPage + 1;
+        currentPage = detectedPage > currentPage ? detectedPage : currentPage + 1;
+        onProgress?.({ page: step + 1, totalFound: seenIds.size });
+      }
+    } finally {
+      if (navigated && !signal?.aborted) {
+        const container = findPaginationContainer(doc);
+        const restoreBtn = container ? findPageNumberButton(container, origPage) : null;
+        if (restoreBtn && typeof restoreBtn.click === "function") {
+          const fpBeforeRestore = chapterFingerprint(currentChapters);
+          restoreBtn.click();
+          await waitForDomChange(doc, pageUrl, fpBeforeRestore, {
+            timeoutMs: 2000,
+            signal,
+          }).catch(() => {});
+        }
+      }
+      if (typeof window !== "undefined" && typeof window.scrollTo === "function") {
+        window.scrollTo(origScrollX, origScrollY);
+      }
+    }
+
+    return { ...firstPass, chapters: mergeScannedChapterLists(collectedLists) };
+  }
+
+  // Strategy 3: "Load More" / "Show All" button expansion.
+  let currentChapters = firstPass.chapters;
+  for (let clickIdx = 0; clickIdx < 10; clickIdx += 1) {
+    if (signal?.aborted) break;
+    const loadMoreBtn = findLoadMoreChaptersButton(doc);
+    if (!loadMoreBtn || typeof loadMoreBtn.click !== "function") break;
+    const prevFp = chapterFingerprint(currentChapters);
+    loadMoreBtn.click();
+    const changed = await waitForDomChange(doc, pageUrl, prevFp, {
+      timeoutMs: PAGE_CHANGE_TIMEOUT_MS,
+      signal,
+    });
+    if (!changed || signal?.aborted) break;
+    const nextPass = scanSeriesChaptersFromDocument(doc, pageUrl);
+    let added = 0;
+    for (const ch of nextPass.chapters) {
+      if (!seenIds.has(ch.id)) {
+        seenIds.add(ch.id);
+        added += 1;
+      }
+    }
+    if (added === 0) break;
+    collectedLists.push(nextPass.chapters);
+    currentChapters = nextPass.chapters;
+    onProgress?.({ page: clickIdx + 2, totalFound: seenIds.size });
+  }
+
+  return { ...firstPass, chapters: mergeScannedChapterLists(collectedLists) };
 }

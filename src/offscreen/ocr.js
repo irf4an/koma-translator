@@ -1,6 +1,10 @@
 // Offscreen document: local OCR (ONNX RT-DETR bubble detector + PaddleOCR PP-OCRv5 primary,
 // heuristic polarity clustering & Tesseract WASM fallback).
-import { computeScaledDimensions, MESSAGE, OCR_LANG_BY_SOURCE } from "../shared/consts.js";
+import { computeScaledDimensions, MESSAGE, OCR_LANG_BY_SOURCE, PREFERENCE_KEY } from "../shared/consts.js";
+import { blobToBase64 } from "../shared/chapter-db.js";
+import { extractChapterImagesFromDocument } from "../shared/headless-chapter-parser.js";
+import { ensureFontsLoaded, renderTranslatedImageBlob, resolveFontFamily } from "../content/overlay.js";
+import { translateTexts, translateTextsWithByok } from "../content/translate.js";
 import { detectPageLines, ensurePaddleReady, recognizeClusterWithPaddle } from "./paddle-ocr.js";
 import { detectComicBubbles, ensureBubbleDetectorReady } from "./bubble-detector.js";
 import { effectivePageArea, shouldTileVertically } from "./vertical-tiling.js";
@@ -1449,10 +1453,12 @@ function enqueuePendingAiInpaint(job) {
 
 export async function ocrImage({
   dataUrl,
+  preloadedImg = null,
   sourceLang,
   bubblesOnly = false,
   aiInpainting = true,
   progressiveAiInpaint = false,
+  returnInpaintCanvas = false,
   engineMode = "local",
 }) {
   const langs = OCR_LANG_BY_SOURCE[sourceLang] || "eng";
@@ -1468,7 +1474,7 @@ export async function ocrImage({
     return worker;
   };
 
-  const img = await loadDataUrl(dataUrl);
+  const img = preloadedImg || (await loadDataUrl(dataUrl));
   const { canvas, ctx, width, height, scale } = drawScaledCanvas(img);
   if (!width || !height) return { bubbles: [], rawText: "", inpaintDataUrl: null, sourceWidth: 0, sourceHeight: 0 };
 
@@ -2204,7 +2210,12 @@ export async function ocrImage({
       delete b.rightLean;
     }
     bubbles.sort((a, b) => a.y - b.y || a.x - b.x);
-    const { inpaintDataUrl: fastInpaintDataUrl, pendingAiJob, inpaintRgba } = buildFastInpaintPass(
+    const {
+      inpaintDataUrl: fastInpaintDataUrl,
+      inpaintCanvas: fastInpaintCanvas,
+      pendingAiJob,
+      inpaintRgba,
+    } = buildFastInpaintPass(
       data,
       lums,
       width,
@@ -2213,7 +2224,7 @@ export async function ocrImage({
       darkPass.bgArea,
       lightPass?.bgId || null,
       accepted,
-      { aiInpainting },
+      { aiInpainting, skipDataUrl: returnInpaintCanvas },
     );
 
     // Post-inpaint contrast guard: inspect actual composited background luminance under every
@@ -2265,9 +2276,13 @@ export async function ocrImage({
     }
 
     let inpaintDataUrl = fastInpaintDataUrl;
+    let inpaintCanvas = returnInpaintCanvas ? fastInpaintCanvas : null;
     let inpaintJobId = null;
+    let inpaintRefinePromise = null;
     if (pendingAiJob) {
-      if (progressiveAiInpaint) {
+      if (returnInpaintCanvas) {
+        inpaintRefinePromise = runPendingAiInpaintJob(pendingAiJob, { returnCanvas: true }).catch(() => null);
+      } else if (progressiveAiInpaint) {
         inpaintJobId = enqueuePendingAiInpaint(pendingAiJob);
       } else {
         const refined = await runPendingAiInpaintJob(pendingAiJob);
@@ -2279,7 +2294,7 @@ export async function ocrImage({
       scheduleLamaPrewarm();
     }
 
-    return {
+    const result = {
       bubbles,
       rawText: rawParts.join("\n"),
       inpaintDataUrl,
@@ -2287,6 +2302,11 @@ export async function ocrImage({
       sourceWidth: width,
       sourceHeight: height,
     };
+    if (returnInpaintCanvas) {
+      result.inpaintCanvas = inpaintCanvas;
+      result.inpaintRefinePromise = inpaintRefinePromise;
+    }
+    return result;
   }
 
   // Silent/textless artwork spreads (e.g. full-bleed scenery) produce 0 clusters in both polarities:
@@ -2300,14 +2320,199 @@ export async function ocrImage({
   };
 }
 
+const HEADLESS_MAX_WEBP_DIM = 16383;
+const HEADLESS_MAX_TRANSLATE_RETRIES = 3;
+
+function loadImageElementOffscreen(src) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("Failed to decode image in offscreen"));
+    img.src = src;
+  });
+}
+
+function isOffscreenRateLimitError(error) {
+  const msg = String(error?.message || error || "");
+  return /\b429\b|rate[\s-]*limit|quota/i.test(msg);
+}
+
+async function translateOffscreenWithRetries(entries, { useLlm, from, to, previousContext = [] }) {
+  let attempt = 0;
+  while (true) {
+    try {
+      if (useLlm) {
+        return await translateTextsWithByok(entries, { from, to, previousContext });
+      }
+      return await translateTexts(entries, { from, to });
+    } catch (err) {
+      if (!isOffscreenRateLimitError(err) || attempt >= HEADLESS_MAX_TRANSLATE_RETRIES) throw err;
+      const delayMs = Math.min(20000, Math.round(1500 * Math.pow(2, attempt) * 2));
+      attempt += 1;
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+  }
+}
+
+async function createOffscreenCoverThumbnail(baseImg) {
+  try {
+    const srcW = Math.max(1, baseImg?.naturalWidth || baseImg?.width || 0);
+    const srcH = Math.max(1, baseImg?.naturalHeight || baseImg?.height || 0);
+    if (srcW <= 1 || srcH <= 1) return null;
+    const outW = Math.min(360, srcW);
+    const cropH = srcH > srcW * 2.2 ? Math.round(srcW * 1.5) : srcH;
+    const outH = Math.max(1, Math.round(cropH * (outW / srcW)));
+    const canvas = document.createElement("canvas");
+    canvas.width = outW;
+    canvas.height = outH;
+    const ctx = canvas.getContext("2d");
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(baseImg, 0, 0, srcW, cropH, 0, 0, outW, outH);
+    return await new Promise((resolve) => {
+      canvas.toBlob((thumb) => resolve(thumb || null), "image/webp", 0.85);
+    });
+  } catch {
+    return null;
+  }
+}
+
+let ocrQueueTail = Promise.resolve();
+function runOcrExclusive(fn) {
+  const next = ocrQueueTail.then(async () => {
+    beginOcrActivity();
+    try {
+      return await fn();
+    } finally {
+      endOcrActivity();
+    }
+  });
+  ocrQueueTail = next.catch(() => {});
+  return next;
+}
+
+async function processHeadlessPage({
+  dataUrl,
+  needFallbackCover = false,
+  settings = {},
+  previousContext = [],
+} = {}) {
+  if (!dataUrl) throw new Error("Missing image dataUrl");
+  const baseImg = await loadImageElementOffscreen(dataUrl);
+  const from = settings?.[PREFERENCE_KEY.FROM_LANG] || "auto";
+  const to = settings?.[PREFERENCE_KEY.TO_LANG] || "en";
+  const useLlm = (settings?.[PREFERENCE_KEY.ENGINE_MODE] || "local") === "byok";
+  const bubblesOnly = Boolean(settings?.[PREFERENCE_KEY.BUBBLES_ONLY]);
+  const aiInpainting = settings?.[PREFERENCE_KEY.AI_INPAINTING] !== false;
+  const fontKey = settings?.[PREFERENCE_KEY.FONT_FAMILY] || "wild-words";
+  const fontSizeOverride = settings?.[PREFERENCE_KEY.FONT_SIZE] || "auto";
+
+  const ocr = await runOcrExclusive(() =>
+    ocrImage({
+      dataUrl,
+      preloadedImg: baseImg,
+      sourceLang: from,
+      bubblesOnly,
+      aiInpainting,
+      progressiveAiInpaint: true,
+      returnInpaintCanvas: true,
+    }),
+  );
+
+  const sourceWidth = ocr?.sourceWidth || baseImg.naturalWidth || 1;
+  const sourceHeight = ocr?.sourceHeight || baseImg.naturalHeight || 1;
+  let activeEntries = [];
+  let inpaintSource = null;
+  let nextContext = [];
+  let usedTranslate = false;
+
+  if (ocr?.bubbles?.length) {
+    usedTranslate = true;
+    const [translated, refinedCanvas] = await Promise.all([
+      translateOffscreenWithRetries(ocr.bubbles, {
+        useLlm,
+        from,
+        to,
+        previousContext: Array.isArray(previousContext) ? previousContext : [],
+      }),
+      ocr.inpaintRefinePromise ? ocr.inpaintRefinePromise.catch(() => null) : Promise.resolve(null),
+    ]);
+    activeEntries = translated;
+
+    if (useLlm && translated.length) {
+      nextContext = translated
+        .filter((b) => b.style !== "sfx" && b.text && b.translated)
+        .map((b) => ({ s: b.text, t: b.translated }))
+        .slice(-6);
+    }
+
+    inpaintSource = refinedCanvas || ocr.inpaintCanvas || null;
+    await ensureFontsLoaded(fontKey).catch(() => {});
+    await document.fonts?.ready?.catch(() => {});
+  }
+
+  const maxDim = Math.max(sourceWidth, sourceHeight);
+  const clampScale = maxDim > HEADLESS_MAX_WEBP_DIM ? HEADLESS_MAX_WEBP_DIM / maxDim : 1;
+  const outWidth = Math.max(1, Math.round(sourceWidth * clampScale));
+  const outHeight = Math.max(1, Math.round(sourceHeight * clampScale));
+
+  const blob = await renderTranslatedImageBlob(baseImg, inpaintSource, activeEntries, {
+    sourceWidth,
+    sourceHeight,
+    fontFamily: resolveFontFamily(fontKey),
+    fontSizeOverride,
+    mimeType: "image/webp",
+    quality: 0.9,
+  });
+
+  const { base64: blobBase64, mimeType } = await blobToBase64(blob);
+  let coverBase64 = null;
+  let coverMimeType = null;
+  if (needFallbackCover) {
+    const coverBlob = await createOffscreenCoverThumbnail(baseImg);
+    if (coverBlob) {
+      const enc = await blobToBase64(coverBlob);
+      coverBase64 = enc.base64;
+      coverMimeType = enc.mimeType;
+    }
+  }
+
+  return {
+    blobBase64,
+    mimeType,
+    width: outWidth,
+    height: outHeight,
+    coverBase64,
+    coverMimeType,
+    nextContext,
+    usedTranslate,
+  };
+}
+
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.target !== "offscreen") return false;
   if (message.type === MESSAGE.OFFSCREEN_OCR) {
-    beginOcrActivity();
-    ocrImage(message.payload)
+    runOcrExclusive(() => ocrImage(message.payload))
       .then((result) => sendResponse({ ok: true, result }))
-      .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }))
-      .finally(() => endOcrActivity());
+      .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
+    return true;
+  }
+  if (message.type === MESSAGE.OFFSCREEN_PARSE_CHAPTER_HTML) {
+    try {
+      const html = String(message.payload?.html || "");
+      const pageUrl = String(message.payload?.pageUrl || "");
+      const doc = new DOMParser().parseFromString(html, "text/html");
+      const parsed = extractChapterImagesFromDocument(doc, pageUrl);
+      sendResponse({ ok: true, ...parsed });
+    } catch (error) {
+      sendResponse({ ok: false, pageUrls: [], htmxUrls: [], error: String(error?.message || error) });
+    }
+    return false;
+  }
+  if (message.type === MESSAGE.OFFSCREEN_PROCESS_PAGE) {
+    processHeadlessPage(message.payload)
+      .then((result) => sendResponse({ ok: true, ...result }))
+      .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
     return true;
   }
   if (message.type === MESSAGE.OFFSCREEN_INPAINT_REFINE) {

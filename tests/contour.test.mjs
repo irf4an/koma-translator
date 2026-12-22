@@ -388,6 +388,9 @@ for (const cfg of [
   assert.equal(cleanBubbleText(makeWords(["I'M", "INA", "COMPLETELY", "DIFFERENT", "LEAGUE"])), "I'M IN A COMPLETELY DIFFERENT LEAGUE");
   assert.equal(cleanBubbleText(makeWords(["I'MINA", "HURRY!"])), "I'M IN A HURRY!");
   assert.equal(cleanBubbleText(makeWords(["LET", "ITGO", "HANA-", "MICHI!"])), "LET IT GO HANAMICHI!");
+  assert.equal(cleanBubbleText(makeWords(["5o THAT'S", "THE GUARDIAN"])), "SO THAT'S THE GUARDIAN");
+  assert.equal(cleanBubbleText(makeWords(["I'M GLAD I", "GOT THE KILL!)"])), "I'M GLAD I GOT THE KILL!");
+  assert.equal(cleanBubbleText(makeWords(["I'M GLAD", "(REALLY!)"])), "I'M GLAD (REALLY!)");
   assert.equal(isLikelySfx("PSST", false), true);
   assert.equal(isLikelySfx("LET IT GO HANA MICHI!", true), false);
 }

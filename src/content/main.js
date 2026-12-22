@@ -6,8 +6,8 @@ import {
   MIN_LENGTH_OF_IMAGE,
   MIN_LENGTH_OF_IMAGE_MOBILE,
 } from "../shared/consts.js";
-import { hostOf, isAllowed, getAllowList, getSettings, setSettings } from "../shared/storage.js";
-import { isComicReaderHost } from "../shared/sites.js";
+import { hostOf, getSettings, setSettings } from "../shared/storage.js";
+import { isKnownComicHost } from "../shared/sites.js";
 import { glossaryFingerprint } from "../shared/glossary.js";
 import { setUiLang, t } from "../shared/i18n.js";
 import {
@@ -41,13 +41,12 @@ import {
   statusText,
 } from "./overlay.js";
 import { translateTexts, translateTextsWithByok, isRtl } from "./translate.js";
-import { createSitesDrawer } from "./sites-drawer.js";
 import { createChapterDownloader } from "./chapter-downloader.js";
 import { createBatchDrawer } from "./batch-drawer.js";
 import { hasScrapableSeriesChapters } from "./series-scanner.js";
 
 const OWNER_ID = `mt-${Math.random().toString(36).slice(2, 10)}`;
-const CACHE_PREFIX = "mt-cache-v38:";
+const CACHE_PREFIX = "mt-cache-v40:";
 const ANY_CACHE_PREFIX = /^mt-cache-v\d+:/;
 const MAX_CACHE_ENTRIES = 30;
 const LOOKAHEAD_PAGES = 2;
@@ -63,8 +62,6 @@ const state = {
   batchDrawer: null,
   batchWorkerActive: false,
   batchCheckTimer: null,
-  sitesDrawer: null,
-  sitesDrawerManuallyShown: false,
   viewMode: "translated",
   overlays: new Map(),
   inFlight: new Set(),
@@ -147,20 +144,6 @@ async function writeCache(key, value) {
       }
     }
   }
-}
-
-async function ensureSitesDrawer({ autoShow = true } = {}) {
-  const [settings, allowList] = await Promise.all([
-    state.settings ? Promise.resolve(state.settings) : getSettings(),
-    getAllowList(),
-  ]);
-  setUiLang(settings[PREFERENCE_KEY.SYSTEM_LANGUAGE]);
-  if (!state.sitesDrawer) {
-    state.sitesDrawer = createSitesDrawer(settings, allowList);
-  } else {
-    state.sitesDrawer.sync({ settings, allowList });
-  }
-  if (autoShow) state.sitesDrawer.show();
 }
 
 function abortActiveChapterDownload() {
@@ -249,10 +232,6 @@ async function ensureReady() {
     state.drawer?.show();
     state.drawer?.sync(state.settings, state.viewMode);
     state.downloader?.refreshStatus();
-    if (state.sitesDrawer) {
-      state.sitesDrawer.show();
-      state.sitesDrawer.sync({ settings: state.settings });
-    }
     return;
   }
   state.settings = await getSettings();
@@ -408,7 +387,7 @@ function enterStandby() {
 }
 
 function handleRouteChangeIfNeeded() {
-  if (state.batchWorkerActive) return false;
+  if (state.batchWorkerActive || state.batchDrawer?.isScanning?.()) return false;
   if (normalizeChapterId(location.href) === normalizeChapterId(state.lastHref)) return false;
   state.lastHref = location.href;
   clearTimeout(state.batchCheckTimer);
@@ -752,6 +731,8 @@ export function buildPunchedInpaintCanvas(inpaintImg, sourceWidth, sourceHeight,
   canvas.width = sourceWidth;
   canvas.height = sourceHeight;
   const ctx = canvas.getContext("2d");
+  ctx.globalCompositeOperation = "source-over";
+  ctx.globalAlpha = 1;
   ctx.drawImage(inpaintImg, 0, 0, sourceWidth, sourceHeight);
   for (const idx of restoredIndices) {
     const e = entries[idx];
@@ -1076,8 +1057,7 @@ async function pumpWindow() {
 async function isSiteTranslationEnabled(host, settings) {
   if (!host) return false;
   const activeSettings = settings || state.settings || (await getSettings());
-  if (isComicReaderHost(host, activeSettings?.[PREFERENCE_KEY.CUSTOM_SITES])) return true;
-  return isAllowed(host);
+  return isKnownComicHost(host, activeSettings?.[PREFERENCE_KEY.CUSTOM_SITES]);
 }
 
 async function runAll() {
@@ -1139,7 +1119,7 @@ async function stopAll() {
 async function startObserving() {
   if (state.stopObserver) return;
   const onNavOrViewport = () => {
-    if (!state.active || state.batchWorkerActive) return;
+    if (!state.active || state.batchWorkerActive || state.batchDrawer?.isScanning?.()) return;
     handleRouteChangeIfNeeded();
     pruneDetachedOverlays();
     pumpWindow();
@@ -1150,6 +1130,7 @@ async function startObserving() {
     if (
       state.active &&
       !state.batchWorkerActive &&
+      !state.batchDrawer?.isScanning?.() &&
       normalizeChapterId(location.href) !== normalizeChapterId(state.lastHref)
     ) {
       onNavOrViewport();
@@ -1169,9 +1150,6 @@ async function boot() {
   const host = hostOf(location.href);
   if (!host) return;
   const settings = await getSettings();
-  if (settings[PREFERENCE_KEY.SHOW_SITES_SIDEBAR] !== false) {
-    await ensureSitesDrawer({ autoShow: true });
-  }
   if (!(await isSiteTranslationEnabled(host, settings))) return;
   state.active = true;
   await startObserving();
@@ -1190,16 +1168,6 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
   if (message.type === MESSAGE.CANCEL_ALL) {
     stopAll().then(() => sendResponse({ ok: true }));
-    return true;
-  }
-  if (message.type === MESSAGE.TOGGLE_SITES_DRAWER) {
-    ensureSitesDrawer({ autoShow: true })
-      .then(() => {
-        state.sitesDrawerManuallyShown = true;
-        state.sitesDrawer.toggle();
-        sendResponse({ ok: true, open: state.sitesDrawer.isOpen() });
-      })
-      .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
     return true;
   }
   if (message.type === MESSAGE.BATCH_STATE_UPDATE) {
@@ -1279,43 +1247,27 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
       const fresh = await getSettings();
       if (state.settings || changes[PREFERENCE_KEY.BYOK_GLOSSARY]) state.settings = fresh;
       if (changes[PREFERENCE_KEY.CUSTOM_SITES]) {
-        state.sitesDrawer?.sync({ settings: fresh });
+        const host = hostOf(location.href);
+        const registered = host ? await isSiteTranslationEnabled(host, fresh) : false;
+        if (!registered) {
+          await stopAll();
+          return;
+        }
         if (!state.active) {
-          const host = hostOf(location.href);
-          if (host && (await isSiteTranslationEnabled(host, fresh))) {
-            state.active = true;
-            await startObserving();
-            await pumpWindow();
-          }
+          state.active = true;
+          await startObserving();
+          await pumpWindow();
         }
       }
     }
     return;
   }
   if (area !== "sync") return;
-  if (changes[PREFERENCE_KEY.SHOW_SITES_SIDEBAR]) {
-    const showSidebar = changes[PREFERENCE_KEY.SHOW_SITES_SIDEBAR].newValue !== false;
-    if (state.settings) state.settings[PREFERENCE_KEY.SHOW_SITES_SIDEBAR] = showSidebar;
-    if (showSidebar) {
-      await ensureSitesDrawer({ autoShow: true });
-    } else {
-      state.sitesDrawerManuallyShown = false;
-      state.sitesDrawer?.hide();
-    }
-  }
   if (changes[PREFERENCE_KEY.UI_THEME]) {
     const theme = changes[PREFERENCE_KEY.UI_THEME].newValue;
     if (state.settings) state.settings[PREFERENCE_KEY.UI_THEME] = theme;
     state.drawer?.setTheme(theme);
     state.batchDrawer?.setTheme(theme);
-    state.sitesDrawer?.setTheme(theme);
-  }
-  if (changes[PREFERENCE_KEY.ALLOW_LIST] || changes[PREFERENCE_KEY.PINNED_SITES] || changes[PREFERENCE_KEY.HIDDEN_SITES]) {
-    if (state.sitesDrawer) {
-      const [fresh, allowList] = await Promise.all([getSettings(), getAllowList()]);
-      if (state.settings) state.settings = fresh;
-      state.sitesDrawer.sync({ settings: fresh, allowList });
-    }
   }
   if (changes[PREFERENCE_KEY.ALLOW_LIST]) {
     const host = hostOf(location.href);
@@ -1368,7 +1320,6 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
     for (const entry of state.overlays.values()) entry.actions?.refreshLabels();
     state.drawer?.refreshLabels();
     state.batchDrawer?.refreshLabels();
-    state.sitesDrawer?.refreshLabels();
     pruneDetachedOverlays();
     const translatedCount = liveTranslatedCount();
     if (state.pendingCount > 0) setStatus(STATUS.LOADING);

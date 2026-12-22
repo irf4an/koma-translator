@@ -1,6 +1,12 @@
 // Service worker: owns the offscreen OCR document, BYOK LLM text translation, context menu, per-site toggles, and offline chapter DB bridge.
-import { MESSAGE } from "../shared/consts.js";
+import { MESSAGE, PREFERENCE_KEY } from "../shared/consts.js";
 import { hostOf, toggleAllowed, isAllowed, getSettings } from "../shared/storage.js";
+import {
+  buildAllRegisteredMatchPatterns,
+  buildCustomSiteMatchPatterns,
+  hostToMatchPattern,
+  isKnownComicHost,
+} from "../shared/sites.js";
 import {
   base64ToBlob,
   blobToBase64,
@@ -18,6 +24,7 @@ import {
 } from "../shared/chapter-db.js";
 import { runByokTextTranslate, testByokConnection } from "./byok.js";
 import { createBatchManager } from "./batch-downloader.js";
+import { createHeadlessChapterRunner } from "./headless-downloader.js";
 import { fetchBestSeriesMetadata, fetchOfficialMangaCoverBlob } from "../shared/cover-fetcher.js";
 
 const OFFSCREEN_PATH = "src/offscreen/offscreen.html";
@@ -25,12 +32,259 @@ const SIDEPANEL_PATH = "src/sidepanel/sidepanel.html";
 const READER_PATH = "src/reader/reader.html";
 const MENU_ID = "mt-toggle-site";
 const SITES_MENU_ID = "mt-open-sites-sidebar";
+const CUSTOM_SITES_SCRIPT_ID = "mt-custom-sites-content";
+const ACTIVE_ICON = {
+  16: "img/icon16.png",
+  32: "img/icon32.png",
+  48: "img/icon48.png",
+  128: "img/icon128.png",
+};
+const INACTIVE_ICON = {
+  16: "img/icon16-gray.png",
+  32: "img/icon32-gray.png",
+  48: "img/icon48-gray.png",
+  128: "img/icon128-gray.png",
+};
+
+let customSitesScriptQueue = Promise.resolve();
+const missingPermissionOrigins = new Set();
+
+function isExtensionOwnUrl(url) {
+  return Boolean(url && chrome?.runtime?.id && url.startsWith(`chrome-extension://${chrome.runtime.id}/`));
+}
+
+async function syncActionStateForTab(tab, customSitesOverride) {
+  if (tab?.id == null || typeof chrome.action?.setIcon !== "function") return;
+  const url = tab.url || "";
+  const customSites = Array.isArray(customSitesOverride)
+    ? customSitesOverride
+    : (await getSettings())[PREFERENCE_KEY.CUSTOM_SITES];
+  const host = hostOf(url);
+  const active = isExtensionOwnUrl(url) || Boolean(host && isKnownComicHost(host, customSites));
+  await chrome.action.setIcon({ tabId: tab.id, path: active ? ACTIVE_ICON : INACTIVE_ICON }).catch(() => {});
+  if (typeof chrome.action?.setTitle === "function") {
+    await chrome.action
+      .setTitle({
+        tabId: tab.id,
+        title: active ? "Koma Translator" : "Koma Translator (inactive on this site)",
+      })
+      .catch(() => {});
+  }
+}
+
+async function syncAllTabsActionState(customSitesOverride) {
+  if (typeof chrome.tabs?.query !== "function") return;
+  const customSites = Array.isArray(customSitesOverride)
+    ? customSitesOverride
+    : (await getSettings())[PREFERENCE_KEY.CUSTOM_SITES];
+  const tabs = await chrome.tabs.query({}).catch(() => []);
+  await Promise.all(tabs.map((tab) => syncActionStateForTab(tab, customSites)));
+}
+
+async function recordMissingPermissionIfNeeded(url) {
+  const host = hostOf(url);
+  if (!host || typeof chrome.permissions?.contains !== "function") return null;
+  const pattern = hostToMatchPattern(host);
+  if (!pattern) return null;
+  const allowed = await chrome.permissions.contains({ origins: [pattern] }).catch(() => true);
+  if (!allowed) {
+    missingPermissionOrigins.add(pattern);
+    return pattern;
+  }
+  return null;
+}
+
+function syncContextMenus(customSitesOverride) {
+  return new Promise((resolve) => {
+    const run = async () => {
+      if (typeof chrome.contextMenus?.removeAll !== "function") {
+        resolve();
+        return;
+      }
+      const customSites = Array.isArray(customSitesOverride)
+        ? customSitesOverride
+        : (await getSettings())[PREFERENCE_KEY.CUSTOM_SITES];
+      const documentUrlPatterns = buildAllRegisteredMatchPatterns(customSites);
+      chrome.contextMenus.removeAll(() => {
+        if (documentUrlPatterns.length) {
+          chrome.contextMenus.create(
+            {
+              id: MENU_ID,
+              title: "Toggle manga translation",
+              contexts: ["all"],
+              documentUrlPatterns,
+            },
+            () => void chrome.runtime.lastError,
+          );
+        }
+        chrome.contextMenus.create(
+          { id: SITES_MENU_ID, title: "Open Comic Sites Sidebar", contexts: ["action"] },
+          () => {
+            void chrome.runtime.lastError;
+            resolve();
+          },
+        );
+      });
+    };
+    void run();
+  });
+}
+
+async function revokeRemovedCustomSitePermissions(prevCustomSites, nextCustomSites) {
+  if (typeof chrome.permissions?.remove !== "function") return;
+  const prevPatterns = new Set(buildCustomSiteMatchPatterns(prevCustomSites));
+  const nextPatterns = new Set(buildCustomSiteMatchPatterns(nextCustomSites));
+  const removed = [...prevPatterns].filter((p) => !nextPatterns.has(p));
+  if (!removed.length) return;
+  for (const p of removed) missingPermissionOrigins.delete(p);
+  await chrome.permissions.remove({ origins: removed }).catch(() => {});
+}
+
+function syncCustomSiteContentScripts(customSitesOverride) {
+  const task = async () => {
+    const customSites = Array.isArray(customSitesOverride)
+      ? customSitesOverride
+      : (await getSettings())[PREFERENCE_KEY.CUSTOM_SITES];
+    await syncContextMenus(customSites);
+    if (typeof chrome.scripting?.registerContentScripts === "function") {
+      const matches = buildCustomSiteMatchPatterns(customSites);
+      const existing = await chrome.scripting
+        .getRegisteredContentScripts({ ids: [CUSTOM_SITES_SCRIPT_ID] })
+        .catch(() => []);
+      const isRegistered = Array.isArray(existing) && existing.length > 0;
+      if (!matches.length) {
+        if (isRegistered) {
+          await chrome.scripting.unregisterContentScripts({ ids: [CUSTOM_SITES_SCRIPT_ID] }).catch(() => {});
+        }
+      } else {
+        const scriptSpec = {
+          id: CUSTOM_SITES_SCRIPT_ID,
+          matches,
+          js: ["dist/content.bundle.js"],
+          runAt: "document_idle",
+          allFrames: false,
+          persistAcrossSessions: true,
+        };
+        if (isRegistered) {
+          await chrome.scripting.updateContentScripts([scriptSpec]).catch(async () => {
+            await chrome.scripting.unregisterContentScripts({ ids: [CUSTOM_SITES_SCRIPT_ID] }).catch(() => {});
+            await chrome.scripting.registerContentScripts([scriptSpec]).catch(() => {});
+          });
+        } else {
+          await chrome.scripting.registerContentScripts([scriptSpec]).catch(() => {});
+        }
+      }
+    }
+    await syncAllTabsActionState(customSites);
+  };
+  customSitesScriptQueue = customSitesScriptQueue.then(task, task);
+  return customSitesScriptQueue;
+}
+
+if (typeof chrome.permissions?.onAdded?.addListener === "function") {
+  chrome.permissions.onAdded.addListener((perms) => {
+    for (const origin of perms?.origins || []) {
+      missingPermissionOrigins.delete(origin);
+    }
+  });
+}
 
 let creatingOffscreen = null;
+
+async function fetchHtmlForHeadless(url, { referer = "", htmx = false, signal } = {}) {
+  const headers = htmx
+    ? { "HX-Request": "true", Accept: "text/html,application/xhtml+xml,*/*" }
+    : { Accept: "text/html,application/xhtml+xml,*/*" };
+  let res;
+  try {
+    res = await fetch(url, { credentials: "include", cache: "no-store", headers, signal });
+  } catch (err) {
+    const missing = await recordMissingPermissionIfNeeded(url);
+    if (missing) throw new Error(`Permission required for ${missing}`);
+    throw err;
+  }
+  if (!res.ok && referer && chrome.declarativeNetRequest) {
+    let host = "";
+    try {
+      host = new URL(url).hostname;
+    } catch {}
+    if (host) {
+      const ruleId = nextRuleId++;
+      if (nextRuleId > 9999) nextRuleId = 1000;
+      await chrome.declarativeNetRequest.updateSessionRules({
+        removeRuleIds: [ruleId],
+        addRules: [
+          {
+            id: ruleId,
+            priority: 1,
+            action: {
+              type: "modifyHeaders",
+              requestHeaders: [{ header: "Referer", operation: "set", value: referer }],
+            },
+            condition: {
+              requestDomains: [host],
+              initiatorDomains: [chrome.runtime.id],
+              resourceTypes: ["xmlhttprequest", "other"],
+            },
+          },
+        ],
+      });
+      try {
+        res = await fetch(url, { credentials: "include", cache: "no-store", headers, signal });
+      } finally {
+        await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [ruleId] }).catch(() => {});
+      }
+    }
+  }
+  if (!res.ok) return "";
+  return res.text();
+}
+
+async function fetchJsonForHeadless(url, signal) {
+  const res = await fetch(url, {
+    credentials: "omit",
+    cache: "no-store",
+    headers: { Accept: "application/json" },
+    signal,
+  });
+  if (!res.ok) return null;
+  return res.json();
+}
+
+const headlessRunner = createHeadlessChapterRunner({
+  fetchHtml: fetchHtmlForHeadless,
+  fetchJson: fetchJsonForHeadless,
+  fetchImageAsDataUrl: (imageUrl, referer) => fetchImageAsDataUrl(imageUrl, referer),
+  parseChapterHtml: async (html, pageUrl) => {
+    await ensureOffscreen();
+    return chrome.runtime.sendMessage({
+      target: "offscreen",
+      type: MESSAGE.OFFSCREEN_PARSE_CHAPTER_HTML,
+      payload: { html, pageUrl },
+    });
+  },
+  processOffscreenPage: async (payload) => {
+    await ensureOffscreen();
+    return chrome.runtime.sendMessage({
+      target: "offscreen",
+      type: MESSAGE.OFFSCREEN_PROCESS_PAGE,
+      payload,
+    });
+  },
+  getSettings,
+  getSavedPageIndices,
+  saveChapterStart,
+  saveChapterPage,
+  finalizeChapter,
+  deleteChapter,
+  saveSeriesMeta,
+  fetchOfficialMangaCoverBlob,
+});
 
 const batchManager = createBatchManager({
   getChapter,
   getStorageStats,
+  runHeadlessChapter: headlessRunner.runChapter,
 });
 
 if (chrome.tabs?.onRemoved) {
@@ -69,11 +323,11 @@ async function ensureOffscreen() {
 }
 
 async function updateMenu(tab) {
+  const settings = await getSettings();
+  const customSites = settings[PREFERENCE_KEY.CUSTOM_SITES];
+  await syncActionStateForTab(tab, customSites);
   const host = hostOf(tab?.url || "");
-  if (!host) {
-    chrome.contextMenus.update(MENU_ID, { title: chrome.i18n.getMessage("turnOn") || "Translate this site" }).catch(() => {});
-    return;
-  }
+  if (!host || !isKnownComicHost(host, customSites)) return;
   const enabled = await isAllowed(host);
   chrome.contextMenus
     .update(MENU_ID, {
@@ -160,16 +414,18 @@ function toggleSitesDrawerOrFallback(tab) {
 }
 
 chrome.runtime.onInstalled.addListener(() => {
-  chrome.contextMenus.removeAll(() => {
-    chrome.contextMenus.create({ id: MENU_ID, title: "Toggle manga translation", contexts: ["all"] }, () => void chrome.runtime.lastError);
-    chrome.contextMenus.create(
-      { id: SITES_MENU_ID, title: "Open Comic Sites Sidebar", contexts: ["action"] },
-      () => void chrome.runtime.lastError
-    );
-  });
+  void syncCustomSiteContentScripts();
 });
 
-chrome.contextMenus.onClicked.addListener((info, tab) => {
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName === "local" && PREFERENCE_KEY.CUSTOM_SITES in changes) {
+    const change = changes[PREFERENCE_KEY.CUSTOM_SITES];
+    void revokeRemovedCustomSitePermissions(change.oldValue, change.newValue);
+    void syncCustomSiteContentScripts(change.newValue);
+  }
+});
+
+chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId === SITES_MENU_ID) {
     toggleSitesDrawerOrFallback(tab);
     return;
@@ -177,10 +433,11 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
   if (info.menuItemId !== MENU_ID || !tab?.id) return;
   const host = hostOf(info.pageUrl || tab.url || "");
   if (!host) return;
-  toggleAllowed(host).then(async (nowEnabled) => {
-    await notifyTab(tab.id, nowEnabled);
-    chrome.tabs.reload(tab.id);
-  });
+  const settings = await getSettings();
+  if (!isKnownComicHost(host, settings[PREFERENCE_KEY.CUSTOM_SITES])) return;
+  const nowEnabled = await toggleAllowed(host);
+  await notifyTab(tab.id, nowEnabled);
+  chrome.tabs.reload(tab.id);
 });
 
 async function handleToggleTranslationCommand(tab) {
@@ -188,6 +445,8 @@ async function handleToggleTranslationCommand(tab) {
   if (!targetTab?.id) return;
   const host = hostOf(targetTab.url || "");
   if (!host) return;
+  const settings = await getSettings();
+  if (!isKnownComicHost(host, settings[PREFERENCE_KEY.CUSTOM_SITES])) return;
   const enabled = await toggleAllowed(host);
   await notifyTab(targetTab.id, enabled);
   chrome.tabs.reload(targetTab.id);
@@ -213,7 +472,10 @@ chrome.tabs.onActivated.addListener(async ({ tabId }) => {
 });
 
 chrome.tabs.onUpdated.addListener((_tabId, info, tab) => {
-  if (info.status === "complete" && tab.active) updateMenu(tab);
+  if (info.url || info.status === "complete") {
+    if (tab?.active) void updateMenu(tab);
+    else void syncActionStateForTab(tab);
+  }
 });
 
 let nextRuleId = 1000;
@@ -331,29 +593,23 @@ async function blobToDataUrl(blob, fallbackMime = "image/jpeg") {
   return `data:${mime || fallbackMime};base64,${btoa(binary)}`;
 }
 
-async function fetchImageAsDataUrl(url, referer, { compactJpeg = false } = {}) {
-  const response = await fetchWithReferer(url, referer);
-  if (!response.ok) throw new Error(`Image fetch HTTP ${response.status}`);
+async function fetchImageAsDataUrl(url, referer) {
+  let response;
+  try {
+    response = await fetchWithReferer(url, referer);
+  } catch (err) {
+    const missing = await recordMissingPermissionIfNeeded(url);
+    if (missing) throw new Error(`Permission required for ${missing}`);
+    throw err;
+  }
+  if (!response.ok) {
+    if (response.status === 0 || response.status === 403) {
+      await recordMissingPermissionIfNeeded(url);
+    }
+    throw new Error(`Image fetch HTTP ${response.status}`);
+  }
   if (isHtmlResponse(response)) throw new Error("Image blocked by site/CDN (HTML response)");
   const blob = await response.blob();
-  if (compactJpeg && typeof createImageBitmap === "function" && typeof OffscreenCanvas === "function") {
-    try {
-      const bitmap = await createImageBitmap(blob);
-      const scale = Math.min(1, 1024 / Math.max(1, bitmap.width), 1440 / Math.max(1, bitmap.height));
-      const w = Math.max(1, Math.round(bitmap.width * scale));
-      const h = Math.max(1, Math.round(bitmap.height * scale));
-      const canvas = new OffscreenCanvas(w, h);
-      const ctx = canvas.getContext("2d");
-      ctx.fillStyle = "#ffffff";
-      ctx.fillRect(0, 0, w, h);
-      ctx.drawImage(bitmap, 0, 0, w, h);
-      bitmap.close?.();
-      const jpegBlob = await canvas.convertToBlob({ type: "image/jpeg", quality: 0.78 });
-      return blobToDataUrl(jpegBlob, "image/jpeg");
-    } catch {
-      // Fallback to raw blob if decode fails.
-    }
-  }
   return blobToDataUrl(blob, "image/png");
 }
 
@@ -582,10 +838,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
     return true;
   }
-  if (message?.target === "background" && message.type === MESSAGE.OFFSCREEN_READY) {
-    sendResponse({ ok: true });
-    return false;
-  }
   if (message?.target === "background" && message.type === MESSAGE.CHAPTER_DB_SAVE_START) {
     handleChapterDbSaveStart(message.payload)
       .then((response) => sendResponse(response))
@@ -657,6 +909,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
     return true;
   }
+  if (message?.target === "background" && message.type === MESSAGE.GET_MISSING_PERMISSIONS) {
+    sendResponse({ ok: true, origins: [...missingPermissionOrigins] });
+    return false;
+  }
+  if (message?.target === "background" && message.type === MESSAGE.CLEAR_MISSING_PERMISSION) {
+    const origins = Array.isArray(message.payload?.origins) ? message.payload.origins : [];
+    for (const origin of origins) missingPermissionOrigins.delete(origin);
+    sendResponse({ ok: true });
+    return false;
+  }
   if (message?.target === "background" && message.type === MESSAGE.BATCH_GET_STATE) {
     sendResponse({ ok: true, state: batchManager.getState() });
     return false;
@@ -698,5 +960,5 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 });
 
 chrome.runtime.onStartup.addListener(() => {
-  chrome.tabs.query({ active: true, lastFocusedWindow: true }).then(([tab]) => tab && updateMenu(tab));
+  void syncCustomSiteContentScripts();
 });

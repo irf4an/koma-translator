@@ -16,8 +16,9 @@ const CSS = `${UI_THEME_CSS}
   --mt-text: #111;
   --mt-tooltip: #ffffff;
   --mt-border: #00000033;
+  background: transparent !important;
 }
-.mt-layer[data-theme="dark"], .mt-root[data-theme="dark"] {
+.mt-layer[data-mt-scheme="dark"], .mt-root[data-mt-scheme="dark"] {
   --mt-text: #f5f5f5;
   --mt-tooltip: #1b1b1d;
   --mt-border: #ffffff40;
@@ -687,6 +688,15 @@ const CSS = `${UI_THEME_CSS}
   border-color: color-mix(in srgb, #b91c1c 42%, transparent);
   background: #fef2f2;
 }
+.mt-batch-note {
+  margin: 0;
+  padding: 6px 9px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--mt-ui-ink) 14%, transparent);
+  background: var(--mt-ui-paper);
+  color: var(--mt-ui-muted);
+  font: 500 10.5px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
 .mt-batch-footer {
   display: flex;
   flex-direction: column;
@@ -864,7 +874,7 @@ export function ensureRoot() {
 
 export function setTheme(root) {
   const dark = window.matchMedia?.("(prefers-color-scheme: dark)").matches;
-  root.dataset.theme = dark ? "dark" : "light";
+  root.dataset.mtScheme = dark ? "dark" : "light";
 }
 
 export function resolveFontFamily(key) {
@@ -980,9 +990,9 @@ export function createImageLayer(el, settings) {
   const layer = document.createElement("div");
   layer.className = "mt-layer";
   const dark = window.matchMedia?.("(prefers-color-scheme: dark)").matches;
-  layer.dataset.theme = dark ? "dark" : "light";
+  layer.dataset.mtScheme = dark ? "dark" : "light";
   layer.style.cssText =
-    "position:absolute;left:0;top:0;pointer-events:none;z-index:2147483000;overflow:visible;";
+    "position:absolute;left:0;top:0;pointer-events:none;z-index:2147483000;overflow:visible;background:transparent;";
   layer.style.setProperty("--mt-family", resolveFontFamily(settings?.[PREFERENCE_KEY.FONT_FAMILY]));
   (document.body || document.documentElement).appendChild(layer);
 
@@ -1483,10 +1493,18 @@ export async function renderTranslatedImageBlob(
   const outWidth = needsClamp ? Math.max(1, Math.round(srcW * clampScale)) : srcW;
   const outHeight = needsClamp ? Math.max(1, Math.round(srcH * clampScale)) : srcH;
 
+  const baseW = Number(baseSource?.naturalWidth || baseSource?.videoWidth || baseSource?.width || 0);
+  const baseH = Number(baseSource?.naturalHeight || baseSource?.videoHeight || baseSource?.height || 0);
+  if (!baseSource || baseW <= 0 || baseH <= 0) {
+    throw new Error("Base manga image is empty or not yet decoded");
+  }
+
   const canvas = document.createElement("canvas");
   canvas.width = outWidth;
   canvas.height = outHeight;
   const ctx = canvas.getContext("2d");
+  ctx.globalCompositeOperation = "source-over";
+  ctx.globalAlpha = 1;
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = "high";
   ctx.save();
@@ -1495,6 +1513,8 @@ export async function renderTranslatedImageBlob(
   }
   ctx.drawImage(baseSource, 0, 0, srcW, srcH);
   if (inpaintImg) {
+    ctx.globalCompositeOperation = "source-over";
+    ctx.globalAlpha = 1;
     ctx.drawImage(inpaintImg, 0, 0, srcW, srcH);
   }
 
@@ -1551,6 +1571,8 @@ export async function renderTranslatedImageBlob(
       ctx.font = `${layout.fontStyle} ${layout.fontWeight} ${bestSize}px ${fontFamily}`;
 
       ctx.save();
+      ctx.globalCompositeOperation = "source-over";
+      ctx.globalAlpha = 1;
       if (Math.abs(angleDeg) >= 2.5) {
         ctx.translate(x + w / 2, centerY);
         ctx.rotate((angleDeg * Math.PI) / 180);

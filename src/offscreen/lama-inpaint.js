@@ -198,11 +198,22 @@ export function inspectNormalBackground(data, lums, width, height, cluster) {
   const sampledLums = [];
   let nonWhite = 0;
   let colored = 0;
+  const cx = (x0 + x1) * 0.5;
+  const cy = (y0 + y1) * 0.5;
+  const rx = Math.max(1, (x1 - x0) * 0.5);
+  const ry = Math.max(1, (y1 - y0) * 0.5);
+  const clipOvalCorners = lw >= 28 && lh >= 28;
   const step = Math.max(1, Math.floor(Math.max(lw, lh) / 100));
   for (let y = y0; y <= y1; y += step) {
     const row = y * width;
     const lrow = (y - y0) * lw;
+    const dyNorm = (y - cy) / ry;
+    const dySq = dyNorm * dyNorm;
     for (let x = x0; x <= x1; x += step) {
+      if (clipOvalCorners) {
+        const dxNorm = (x - cx) / rx;
+        if (dxNorm * dxNorm + dySq > 1.05) continue;
+      }
       if (nearGlyph[lrow + (x - x0)]) continue;
       const p = row + x;
       const lum = lums[p];
@@ -249,6 +260,7 @@ export function needsAiInpaint(data, lums, width, height, item) {
     return true;
   }
   if (style === "normal") {
+    if (item._interiorMask?.enclosed && item._interiorMask.cleanWhiteInterior) return false;
     const bg = item._bgInfo || (item._bgInfo = inspectNormalBackground(data, lums, width, height, cluster));
     if (bg.isBusyOrColored) return true;
     if (item.isOpenPanel && bg.nonWhiteRatio >= 0.08) return true;
@@ -295,8 +307,18 @@ export function buildTightAiMask(data, lums, width, height, item) {
   let head = 0;
   let tail = 0;
 
+  const interior = item?._interiorMask?.enclosed ? item._interiorMask : null;
+  const inSafe = (gx, gy) =>
+    !interior ||
+    (gx >= interior.rx0 &&
+      gx <= interior.rx1 &&
+      gy >= interior.ry0 &&
+      gy <= interior.ry1 &&
+      interior.safe[(gy - interior.ry0) * interior.rw + (gx - interior.rx0)] === 1);
+
   const seedPixel = (gx, gy, d) => {
     if (gx < x0 || gx > x1 || gy < y0 || gy > y1) return;
+    if (!inSafe(gx, gy)) return;
     const li = (gy - y0) * lw + (gx - x0);
     if (dist[li] !== -1) return;
     dist[li] = d;
@@ -362,6 +384,7 @@ export function buildTightAiMask(data, lums, width, height, item) {
     ];
     for (const [nx, ny] of neighbors) {
       if (nx < x0 || nx > x1 || ny < y0 || ny > y1) continue;
+      if (!inSafe(nx, ny)) continue;
       const li = (ny - y0) * lw + (nx - x0);
       if (dist[li] !== -1) continue;
       const lum = lums[ny * width + nx];
@@ -394,7 +417,7 @@ export function buildTightAiMask(data, lums, width, height, item) {
         const row = ny * lw;
         for (let nx = nx0; nx <= nx1; nx++) {
           const dx = nx - lx;
-          if (dx * dx + dy * dy <= dilate * dilate + 1) {
+          if (dx * dx + dy * dy <= dilate * dilate + 1 && inSafe(x0 + nx, y0 + ny)) {
             dilated[row + nx] = 1;
           }
         }

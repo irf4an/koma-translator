@@ -11,8 +11,11 @@ import {
   SITE_CATEGORIES,
   SITE_FILTERS,
   SITE_LANG_OPTIONS,
+  buildBuiltinMatchPatterns,
   buildCustomSite,
+  buildCustomSiteMatchPatterns,
   filterAndSortSites,
+  hostToMatchPattern,
   isComicReaderHost,
   isKnownComicHost,
   mergeSites,
@@ -646,10 +649,17 @@ function createChromeMock(initialSync = {}, initialLocal = {}) {
 {
   assert.equal(isKnownComicHost("mangafire.to"), true);
   assert.equal(isKnownComicHost("www.mangafire.to"), true);
+  assert.equal(isKnownComicHost("m.webtoons.com"), true);
+  assert.equal(isKnownComicHost("en.mangadex.org"), true);
   assert.equal(isKnownComicHost("webtoons.com"), true);
   assert.equal(isKnownComicHost("WWW.WEBTOONS.COM"), true);
+  assert.equal(isKnownComicHost("comic.naver.com"), true);
+  assert.equal(isKnownComicHost("naver.com"), false);
+  assert.equal(isKnownComicHost("notmangadex.org"), false);
+  assert.equal(isKnownComicHost("mangakakalot.com"), false);
   assert.equal(isKnownComicHost("google.com"), false);
   assert.equal(isKnownComicHost("myreader.example", [{ url: "https://www.myreader.example/chapters" }]), true);
+  assert.equal(isKnownComicHost("sub.myreader.example", [{ url: "https://www.myreader.example/chapters" }]), true);
   assert.equal(isKnownComicHost("", []), false);
 
   assert.equal(isComicReaderHost("mangakakalot.com"), true);
@@ -659,6 +669,89 @@ function createChromeMock(initialSync = {}, initialLocal = {}) {
   assert.equal(isComicReaderHost("google.com"), false);
   assert.equal(isComicReaderHost("github.com"), false);
   assert.equal(isComicReaderHost("youtube.com"), false);
+}
+
+// 11. Registered-site-only manifest matches, custom script patterns, and strict runtime gating.
+{
+  const manifest = JSON.parse(readText("manifest.json"));
+  const builtinPatterns = buildBuiltinMatchPatterns();
+  assert.deepEqual(
+    manifest.content_scripts[0].matches,
+    builtinPatterns,
+    "manifest content_scripts.matches must match BUILTIN_SITES exactly",
+  );
+  assert.equal(manifest.content_scripts[0].matches.includes("http://*/*"), false);
+  assert.equal(manifest.content_scripts[0].matches.includes("https://*/*"), false);
+
+  assert.equal(hostToMatchPattern("www.example.com"), "*://*.example.com/*");
+  assert.equal(hostToMatchPattern("localhost"), "*://localhost/*");
+  assert.equal(hostToMatchPattern("127.0.0.1"), "*://127.0.0.1/*");
+  assert.equal(hostToMatchPattern("bad host"), null);
+  assert.equal(hostToMatchPattern(""), null);
+
+  assert.deepEqual(
+    buildCustomSiteMatchPatterns([
+      { url: "https://mangadex.org/" },
+      { url: "https://www.myreader.example/manga" },
+      { url: "https://myreader.example/other" },
+      { url: "http://localhost:3000/comics" },
+    ]),
+    ["*://*.myreader.example/*", "*://localhost/*"],
+  );
+
+  const contentMain = readText("src/content/main.js");
+  assert.ok(contentMain.includes("isKnownComicHost("), "content script must gate strictly with isKnownComicHost");
+  assert.equal(contentMain.includes("isComicReaderHost"), false, "content script must not use regex host fallback");
+  assert.equal(contentMain.includes("isAllowed("), false, "content script must not bypass registration via allowList");
+  assert.equal(contentMain.includes("createSitesDrawer"), false, "sites-rail bundle must own the floating SITES drawer");
+
+  assert.deepEqual(
+    manifest.content_scripts[1],
+    {
+      matches: ["http://*/*", "https://*/*"],
+      js: ["dist/sites-rail.bundle.js"],
+      run_at: "document_idle",
+      all_frames: false,
+    },
+    "lightweight sites-rail launcher must run on all http(s) pages",
+  );
+  const sitesRail = readText("src/content/sites-rail.js");
+  assert.ok(sitesRail.includes("createSitesDrawer"), "sites-rail must mount the SITES drawer");
+  assert.ok(sitesRail.includes("SHOW_SITES_SIDEBAR"), "sites-rail must obey the Sites Sidebar toggle");
+  assert.ok(sitesRail.includes("TOGGLE_SITES_DRAWER"), "sites-rail must handle Alt+B toggle");
+  assert.equal(/translateTexts|ocrImage|createBatchDrawer|createSideDrawer/.test(sitesRail), false, "sites-rail must stay launcher-only");
+
+  const bgMain = readText("src/background/main.js");
+  assert.ok(bgMain.includes("registerContentScripts"), "background must dynamically register custom sites");
+  assert.ok(bgMain.includes("isKnownComicHost("), "background must gate context menu & command to registered sites");
+  assert.ok(bgMain.includes("documentUrlPatterns"), "context menu must be hidden on unregistered sites");
+  assert.ok(bgMain.includes("icon16-gray.png"), "background must switch to gray icon on unregistered sites");
+  assert.ok(bgMain.includes("chrome.permissions.remove"), "background must revoke permissions for deleted custom sites");
+  assert.ok(bgMain.includes("GET_MISSING_PERMISSIONS"), "background must expose missing optional permissions");
+
+  assert.equal(manifest.host_permissions.includes("<all_urls>"), false, "host_permissions must not grant <all_urls>");
+  assert.deepEqual(manifest.optional_host_permissions, ["<all_urls>"], "optional_host_permissions must allow per-site requests");
+  for (const pattern of builtinPatterns) {
+    assert.ok(manifest.host_permissions.includes(pattern), `host_permissions must include ${pattern}`);
+  }
+  for (const size of [16, 32, 48, 128]) {
+    assert.ok(
+      fs.existsSync(path.join(ROOT, "img", `icon${size}-gray.png`)),
+      `grayscale icon img/icon${size}-gray.png must exist`,
+    );
+  }
+
+  const sidepanelMain = readText("src/sidepanel/main.js");
+  assert.ok(sidepanelMain.includes("chrome.permissions.request"), "sidepanel must request permission on custom site add");
+
+  const popupMain = readText("src/popup/main.js");
+  assert.ok(popupMain.includes("siteInactive"), "popup must indicate inactive state on unregistered sites");
+  assert.ok(popupMain.includes("chrome.permissions"), "popup must check and grant missing permissions");
+
+  const overlaySrc = readText("src/content/overlay.js");
+  assert.equal(overlaySrc.includes("dataset.theme"), false, "overlay must not set data-theme (collides with DaisyUI [data-theme=dark])");
+  assert.equal(overlaySrc.includes('[data-theme="dark"]'), false, "overlay CSS must use namespaced data-mt-scheme");
+  assert.ok(overlaySrc.includes("background: transparent !important;"), "overlay layer must stay transparent");
 }
 
 console.log("PASS sites catalog, storage, and sidepanel contract unit tests");

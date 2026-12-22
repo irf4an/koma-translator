@@ -102,6 +102,14 @@ const readText = (relPath) => fs.readFileSync(path.join(ROOT, relPath), "utf8");
       expected: { title: "Omniscient Reader", chapterLabel: "Episode 4.2" },
     },
     {
+      name: "MANGA Plus viewer bracketed hash chapter prefix",
+      input: {
+        titleTag: "[#001] The Ura Files | MANGA Plus",
+        url: "https://mangaplus.shueisha.co.jp/viewer/1030344",
+      },
+      expected: { title: "The Ura Files", chapterLabel: "Chapter 1" },
+    },
+    {
       name: "empty headings and empty URL fall back to Untitled",
       input: {},
       expected: { title: "Untitled", chapterLabel: "" },

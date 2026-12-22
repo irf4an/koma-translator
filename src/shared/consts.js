@@ -77,7 +77,6 @@ export const PREFERENCE_KEY = {
   FONT_SIZE: "fontSize",
   FONT_FAMILY: "fontFamily",
   ALLOW_LIST: "allowList",
-  VISIT_ID: "visitId",
   SHOULD_SHOW_TOOLTIPS: "shouldShowTooltips",
   SHOW_DOWNLOAD_BUTTON: "showDownloadButton",
   SHOW_RETRANSLATE_BUTTON: "showRetranslateButton",
@@ -85,7 +84,6 @@ export const PREFERENCE_KEY = {
   AI_INPAINTING: "aiInpainting",
   SYSTEM_LANGUAGE: "systemLanguage",
   UI_THEME: "uiTheme",
-  TRANSLATION_CACHE: "translationCache",
   ENGINE_MODE: "engineMode",
   BYOK_PROVIDER: "byokProvider",
   BYOK_API_KEY: "byokApiKey",
@@ -212,16 +210,15 @@ export const MESSAGE = {
   TOGGLE_SITE: "toggle_site",
   TOGGLE_SITES_DRAWER: "toggle_sites_drawer",
   GET_STATE: "get_state",
-  TRANSLATE_IMAGE: "translate_image",
   TRANSLATE_FETCH: "translate_fetch",
   FETCH_IMAGE: "fetch_image",
   CANCEL_ALL: "cancel_all",
   OFFSCREEN_OCR: "offscreen_ocr",
   OFFSCREEN_INPAINT_REFINE: "offscreen_inpaint_refine",
-  OFFSCREEN_READY: "offscreen_ready",
+  OFFSCREEN_PARSE_CHAPTER_HTML: "offscreen_parse_chapter_html",
+  OFFSCREEN_PROCESS_PAGE: "offscreen_process_page",
   BYOK_TRANSLATE: "byok_translate",
   BYOK_TEST: "byok_test",
-  STATE_CHANGED: "state_changed",
   CHAPTER_DB_SAVE_START: "chapter_db_save_start",
   CHAPTER_DB_SAVE_PAGE: "chapter_db_save_page",
   CHAPTER_DB_FINALIZE: "chapter_db_finalize",
@@ -238,6 +235,8 @@ export const MESSAGE = {
   BATCH_STATE_UPDATE: "batch_state_update",
   BATCH_RUN_CHAPTER: "batch_run_chapter",
   BATCH_CHAPTER_PROGRESS: "batch_chapter_progress",
+  GET_MISSING_PERMISSIONS: "get_missing_permissions",
+  CLEAR_MISSING_PERMISSION: "clear_missing_permission",
 };
 
 export const STATUS = {
@@ -245,12 +244,4 @@ export const STATUS = {
   LOADING: "loading",
   DONE: "done",
   FAILED: "failed",
-};
-
-export const ERROR_CODE = {
-  NON_MANGA_VALID_IMAGE: 3,
-  IMAGE_TOO_SMALL: 10,
-  OCR_FAILED: 30,
-  TRANSLATE_FAILED: 31,
-  IMAGE_LOAD_FAILED: 32,
 };

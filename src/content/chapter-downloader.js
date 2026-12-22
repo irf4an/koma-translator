@@ -22,12 +22,12 @@ import { renderTranslatedImageBlob, resolveFontFamily } from "./overlay.js";
 import { translateTexts, translateTextsWithByok } from "./translate.js";
 
 const MAX_WEBP_DIM = 16383;
-const COVER_MAX_WIDTH = 280;
 const DOWNLOAD_PACE_LOCAL_MS = 120;
 const DOWNLOAD_PACE_LLM_MS = 350;
 const MAX_TRANSLATE_RETRIES = 3;
 
 const CHAPTER_TEXT_RE = /\b(chapter|chap|ch\.?|episode|ep\.?|bab)\s*#?\s*(\d+(?:[.-]\d+)?)\b/i;
+const HASH_CHAPTER_PREFIX_RE = /^\s*\[?\s*#0*(\d+(?:[.-]\d+)?)\s*\]?(?:\s|$|[-–—:|•])/i;
 const CHAPTER_SUFFIX_RE =
   /\s*[-–—|•:]?\s*\b(?:chapter|chap|ch\.?|episode|ep\.?|bab)\s*#?\s*\d+(?:[.-]\d+)?(?:\s*[:\-–—|•(\[].*|\s+.*)?$/i;
 const CHAPTER_ONLY_RE =
@@ -65,6 +65,7 @@ function cleanSiteSuffixFromTitle(raw) {
 
 function stripChapterFromTitle(raw) {
   return String(raw || "")
+    .replace(/^\s*\[?\s*#0*\d+(?:[.-]\d+)?\s*\]?\s*[-–—:|•]?\s*/i, "")
     .replace(CHAPTER_SUFFIX_RE, "")
     .replace(/\s*[-–—|•:]+\s*$/, "")
     .replace(/^read\s+/i, "")
@@ -143,6 +144,11 @@ export function extractChapterMetadata({
     const match = CHAPTER_TEXT_RE.exec(src);
     if (match) {
       chapterLabel = formatChapterLabel(match[1], match[2]);
+      break;
+    }
+    const hashMatch = HASH_CHAPTER_PREFIX_RE.exec(src);
+    if (hashMatch) {
+      chapterLabel = `Chapter ${hashMatch[1]}`;
       break;
     }
   }
@@ -768,7 +774,7 @@ function snapshotTargetsWithOrder(targets, scrollContainer) {
 
 async function discoverAllChapterTargets(signal, { onScanProgress, backgroundMode = false } = {}) {
   const initialTargets = collectChapterTargets();
-  const scrollContainer = findReaderScrollContainer(initialTargets);
+  let scrollContainer = findReaderScrollContainer(initialTargets);
   const origWinX = window.scrollX;
   const origWinY = window.scrollY;
   const origContainerTop = scrollContainer ? scrollContainer.scrollTop : 0;
@@ -798,15 +804,15 @@ async function discoverAllChapterTargets(signal, { onScanProgress, backgroundMod
   onScanProgress?.(discovered.length);
 
   try {
-    const maxSteps = 260;
+    const maxSteps = 420;
+    const bottomRetryDelays = [250, 350, 450, 550];
     let y = 0;
-    let bottomRetries = 0;
 
     for (let stepIdx = 0; stepIdx < maxSteps; stepIdx += 1) {
       if (signal?.aborted) throw abortError();
       const ch = getClientHeight();
       const sh = getScrollHeight();
-      if (sh <= ch + 120 && stepIdx > 0 && bottomRetries >= 1) break;
+      if (sh <= ch + 120 && stepIdx > 0) break;
 
       setScrollTop(y);
       await sleepWithAbort(130, signal);
@@ -814,6 +820,9 @@ async function discoverAllChapterTargets(signal, { onScanProgress, backgroundMod
       const snapshot = snapshotTargetsWithOrder(collectChapterTargets(), scrollContainer);
       const prevLen = discovered.length;
       discovered = mergeDiscoveredTargets(discovered, snapshot);
+      if (!scrollContainer && discovered.length) {
+        scrollContainer = findReaderScrollContainer(discovered.map((entry) => entry.target));
+      }
       if (discovered.length !== prevLen || (backgroundMode && stepIdx % 5 === 0)) {
         onScanProgress?.(discovered.length);
       }
@@ -823,24 +832,29 @@ async function discoverAllChapterTargets(signal, { onScanProgress, backgroundMod
         ? Math.max(1000, Math.round(ch * 1.5))
         : Math.max(360, Math.round(ch * 0.85));
       if (y + ch >= nextSh - 24) {
-        if (bottomRetries < 2) {
-          bottomRetries += 1;
-          await sleepWithAbort(300, signal);
+        let expanded = false;
+        for (const delayMs of bottomRetryDelays) {
+          setScrollTop(Math.max(0, getScrollHeight() - ch));
+          await sleepWithAbort(delayMs, signal);
           const lateSnapshot = snapshotTargetsWithOrder(collectChapterTargets(), scrollContainer);
           const latePrevLen = discovered.length;
           discovered = mergeDiscoveredTargets(discovered, lateSnapshot);
-          if (discovered.length !== latePrevLen) {
+          if (!scrollContainer && discovered.length) {
+            scrollContainer = findReaderScrollContainer(discovered.map((entry) => entry.target));
+          }
+          if (discovered.length !== latePrevLen || backgroundMode) {
             onScanProgress?.(discovered.length);
           }
           const grewSh = getScrollHeight();
-          if (grewSh > nextSh + 40) {
-            y += step;
-            continue;
+          if (grewSh > nextSh + 40 || discovered.length > latePrevLen) {
+            y = Math.min(Math.max(0, nextSh - ch) + step, Math.max(0, grewSh - ch));
+            expanded = true;
+            break;
           }
         }
+        if (expanded) continue;
         break;
       }
-      bottomRetries = 0;
       y += step;
     }
 
@@ -990,37 +1004,6 @@ async function createCoverThumbnailFromSource(baseSource) {
     });
   } catch {
     return null;
-  }
-}
-
-async function createCoverThumbnailBlob(pageBlob, width, height) {
-  const objectUrl = URL.createObjectURL(pageBlob);
-  try {
-    const img = await new Promise((resolve, reject) => {
-      const node = new Image();
-      node.onload = () => resolve(node);
-      node.onerror = () => reject(new Error("Cover decode failed"));
-      node.src = objectUrl;
-    });
-    const srcW = Math.max(1, img.naturalWidth || width || COVER_MAX_WIDTH);
-    const srcH = Math.max(1, img.naturalHeight || height || COVER_MAX_WIDTH);
-    const outW = Math.min(COVER_MAX_WIDTH, srcW);
-    const cropH = srcH > srcW * 2.2 ? Math.round(srcW * 1.6) : srcH;
-    const outH = Math.max(1, Math.round(cropH * (outW / srcW)));
-    const canvas = document.createElement("canvas");
-    canvas.width = outW;
-    canvas.height = outH;
-    const ctx = canvas.getContext("2d");
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = "high";
-    ctx.drawImage(img, 0, 0, srcW, cropH, 0, 0, outW, outH);
-    return await new Promise((resolve) => {
-      canvas.toBlob((thumb) => resolve(thumb || null), "image/webp", 0.8);
-    });
-  } catch {
-    return null;
-  } finally {
-    URL.revokeObjectURL(objectUrl);
   }
 }
 
@@ -1211,7 +1194,6 @@ export function createChapterDownloader({
     }
 
     if (!baseSource) {
-      usedNetworkOcr = true;
       const rawSource = await fetchTargetBaseSource(target, { fetchCleanBaseImage, loadImageElement, signal });
       if (signal?.aborted) throw abortError();
 
@@ -1252,6 +1234,7 @@ export function createChapterDownloader({
       sourceHeight = ocr?.sourceHeight || scaled.height;
 
       if (ocr?.bubbles?.length) {
+        usedNetworkOcr = true;
         const refinePromise = ocr.inpaintJobId
           ? sendBackgroundMessage(MESSAGE.OFFSCREEN_INPAINT_REFINE, {
               inpaintJobId: ocr.inpaintJobId,
@@ -1318,9 +1301,7 @@ export function createChapterDownloader({
         coverMimeType = official.coverMimeType || "image/webp";
       } else {
         // Fallback to clean untranslated original page 1 (never OCR-overlaid text).
-        const coverBlob =
-          (await createCoverThumbnailFromSource(baseSource)) ||
-          (await createCoverThumbnailBlob(blob, outWidth, outHeight));
+        const coverBlob = await createCoverThumbnailFromSource(baseSource);
         if (coverBlob) {
           const encodedCover = await blobToBase64(coverBlob);
           coverBase64 = encodedCover.base64;
@@ -1433,23 +1414,37 @@ export function createChapterDownloader({
         });
         if (signal.aborted) throw abortError();
         if (!targets.length && retryEmptyDiscovery) {
-          await sleepWithAbort(1500, signal);
-          targets = await discoverAllChapterTargets(signal, {
-            backgroundMode: silentUnload,
-            onScanProgress: (foundCount) => {
-              emitProgress({
-                status: "downloading",
-                phase: "scanning",
-                completedPages: 0,
-                pageCount: foundCount,
-                totalBytes: 0,
-                error: "",
-                libraryCount: libraryStats.chapterCount,
-                libraryBytes: libraryStats.totalBytes,
-              });
-            },
-          });
-          if (signal.aborted) throw abortError();
+          const emptyRetryDelays = [1500, 2000, 2500, 3000];
+          for (const delayMs of emptyRetryDelays) {
+            emitProgress({
+              status: "downloading",
+              phase: "scanning",
+              completedPages: 0,
+              pageCount: 0,
+              totalBytes: 0,
+              error: "",
+              libraryCount: libraryStats.chapterCount,
+              libraryBytes: libraryStats.totalBytes,
+            });
+            await sleepWithAbort(delayMs, signal);
+            targets = await discoverAllChapterTargets(signal, {
+              backgroundMode: silentUnload,
+              onScanProgress: (foundCount) => {
+                emitProgress({
+                  status: "downloading",
+                  phase: "scanning",
+                  completedPages: 0,
+                  pageCount: foundCount,
+                  totalBytes: 0,
+                  error: "",
+                  libraryCount: libraryStats.chapterCount,
+                  libraryBytes: libraryStats.totalBytes,
+                });
+              },
+            });
+            if (signal.aborted) throw abortError();
+            if (targets.length) break;
+          }
         }
         totalPages = targets.length;
         if (!totalPages) {

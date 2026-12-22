@@ -39,6 +39,7 @@ function isChapterAlreadyComplete(record) {
 export function createBatchManager({
   getChapter,
   getStorageStats = async () => ({ chapterCount: 0, totalBytes: 0 }),
+  runHeadlessChapter = null,
   tabsApi = globalThis.chrome?.tabs,
   sleepFn = defaultSleep,
   interChapterDelayMs = INTER_CHAPTER_DELAY_MS,
@@ -86,14 +87,15 @@ export function createBatchManager({
 
   async function broadcast(job, { includeStats = false } = {}) {
     if (!job || !tabsApi) return;
+    const payload = snapshotJob(job);
     if (includeStats) {
       try {
         job.lastStats = await getStorageStats();
+        payload.stats = job.lastStats;
       } catch {
         // Keep lastStats.
       }
     }
-    const payload = snapshotJob(job);
     const targetIds = new Set();
     if (typeof job.sourceTabId === "number") targetIds.add(job.sourceTabId);
 
@@ -270,48 +272,84 @@ export function createBatchManager({
         }
 
         item.status = "downloading";
-        item.phase = "opening";
+        item.phase = "scanning";
         item.error = "";
         await broadcast(job);
 
         let workerTabId = null;
         let chapterResult = { ok: false, error: "Unknown error" };
+        let handledHeadless = false;
 
-        try {
-          const tab = await tabsApi.create({ url: item.url, active: false });
-          workerTabId = tab?.id;
-          if (typeof workerTabId !== "number") {
-            throw new Error("Could not open background tab");
+        // Fast path: download and translate headlessly in background + offscreen with zero tabs.
+        if (typeof runHeadlessChapter === "function") {
+          try {
+            const headlessRes = await runHeadlessChapter({
+              job,
+              item,
+              signal: job.abortController.signal,
+              onProgress: (p = {}) => {
+                if (job.cancelled || job.abortController.signal.aborted) return;
+                item.status = "downloading";
+                if (p.phase) item.phase = String(p.phase);
+                if (typeof p.completedPages === "number") item.completedPages = p.completedPages;
+                if (typeof p.pageCount === "number") item.pageCount = p.pageCount;
+                if (p.error) item.error = String(p.error);
+                void broadcast(job, { includeStats: Boolean(p.includeStats) });
+              },
+            });
+            if (headlessRes && !headlessRes.fallbackToTab) {
+              chapterResult = headlessRes;
+              handledHeadless = true;
+            }
+          } catch (err) {
+            if (err?.name === "AbortError" || job.cancelled || job.abortController.signal.aborted) {
+              chapterResult = { ok: false, aborted: true };
+              handledHeadless = true;
+            }
+            // Otherwise fall through seamlessly to background tab worker.
           }
-          job.workerTabId = workerTabId;
+        }
 
-          const waiterPromise = createChapterWaiter(job, workerTabId, item);
-          await waitForTabComplete(workerTabId, job.abortController.signal);
-          if (job.abortController.signal.aborted || job.cancelled) {
-            currentWaiter?.resolve({ ok: false, aborted: true });
-            break;
-          }
-
-          item.phase = "scanning";
+        // Automatic fallback: open 1 background tab for JS/canvas/XOR SPA readers (e.g. MangaFire, MANGA Plus).
+        if (!handledHeadless) {
+          item.phase = "opening";
           await broadcast(job);
+          try {
+            const tab = await tabsApi.create({ url: item.url, active: false });
+            workerTabId = tab?.id;
+            if (typeof workerTabId !== "number") {
+              throw new Error("Could not open background tab");
+            }
+            job.workerTabId = workerTabId;
 
-          const ack = await sendRunChapterWithRetry(job, workerTabId, item, job.abortController.signal);
-          if (!ack.ok) {
-            currentWaiter?.resolve({ ok: false, error: ack.error, aborted: ack.aborted });
-          }
+            const waiterPromise = createChapterWaiter(job, workerTabId, item);
+            await waitForTabComplete(workerTabId, job.abortController.signal);
+            if (job.abortController.signal.aborted || job.cancelled) {
+              currentWaiter?.resolve({ ok: false, aborted: true });
+              break;
+            }
 
-          chapterResult = await waiterPromise;
-        } catch (err) {
-          chapterResult = {
-            ok: false,
-            error: String(err?.message || "Failed to download chapter"),
-            aborted: Boolean(job.cancelled),
-          };
-        } finally {
-          if (currentWaiter?.jobId === job.jobId && currentWaiter?.chapterId === item.id) {
-            currentWaiter.resolve({ ok: false, aborted: true });
+            item.phase = "scanning";
+            await broadcast(job);
+
+            const ack = await sendRunChapterWithRetry(job, workerTabId, item, job.abortController.signal);
+            if (!ack.ok) {
+              currentWaiter?.resolve({ ok: false, error: ack.error, aborted: ack.aborted });
+            }
+
+            chapterResult = await waiterPromise;
+          } catch (err) {
+            chapterResult = {
+              ok: false,
+              error: String(err?.message || "Failed to download chapter"),
+              aborted: Boolean(job.cancelled),
+            };
+          } finally {
+            if (currentWaiter?.jobId === job.jobId && currentWaiter?.chapterId === item.id) {
+              currentWaiter.resolve({ ok: false, aborted: true });
+            }
+            await closeWorkerTab(job, workerTabId);
           }
-          await closeWorkerTab(job, workerTabId);
         }
 
         if (job.cancelled || chapterResult.aborted) {
@@ -338,12 +376,15 @@ export function createBatchManager({
 
         await broadcast(job, { includeStats: true });
 
-        // Pause safely between chapters when more work remains.
+        // Pause safely between chapters when more work remains (shorter polite pause for 0-tab headless).
         const hasMore = job.items.slice(i + 1).some((next) => next.status === "queued");
-        if (hasMore && !job.cancelled && interChapterDelayMs > 0) {
+        const pauseMs = chapterResult.headless
+          ? Math.min(interChapterDelayMs, 1000)
+          : interChapterDelayMs;
+        if (hasMore && !job.cancelled && pauseMs > 0) {
           job.phase = "waiting";
           await broadcast(job);
-          await sleepFn(interChapterDelayMs, job.abortController.signal);
+          await sleepFn(pauseMs, job.abortController.signal);
         }
       }
 

@@ -7,7 +7,7 @@ import { normalizeChapterId } from "../shared/chapter-db.js";
 import {
   extractSeriesTitleFromDocument,
   parseChapterRangeSelection,
-  scanSeriesChaptersFromDocument,
+  scanAllSeriesChapters,
 } from "./series-scanner.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -174,6 +174,10 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
   listEl.className = "mt-batch-list";
   listEl.hidden = true;
 
+  const appNoteEl = document.createElement("p");
+  appNoteEl.className = "mt-batch-note";
+  appNoteEl.hidden = true;
+
   // Footer
   const footer = document.createElement("div");
   footer.className = "mt-batch-footer";
@@ -209,7 +213,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
   });
 
   footer.append(hintEl, statusEl, errorDetailEl, progressBar, primaryBtn, libraryBtn);
-  card.append(head, emptyWrap, toolbar, listEl, footer);
+  card.append(head, emptyWrap, toolbar, listEl, appNoteEl, footer);
 
   // Left-edge MANGA tab
   const tab = document.createElement("button");
@@ -239,6 +243,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
   let scanned = null; // { seriesTitle, siteHost, seriesUrl, pageCoverUrl, chapters }
   let hasScanned = false;
   let scanning = false;
+  let scanProgress = { page: 0, totalFound: 0 };
   let savedIds = new Set();
   let partialIds = new Set();
   let selectedIds = new Set();
@@ -299,15 +304,23 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
     seriesTitleEl.textContent = scanned?.seriesTitle || fallbackTitle;
     const host = scanned?.siteHost || location.hostname || "";
     const chCount = scanned?.chapters?.length || 0;
-    metaEl.textContent = hasScanned
-      ? `${host ? `${host} · ` : ""}${chCount} ${t("readerChaptersCount")}`
-      : t("batchTitle");
+    if (scanning && scanProgress.page > 0) {
+      const scanText = uiLang() === "id"
+        ? `Memindai hal. ${scanProgress.page}… (${scanProgress.totalFound})`
+        : `Scanning p.${scanProgress.page}… (${scanProgress.totalFound})`;
+      metaEl.textContent = scanText;
+      scanLabel.textContent = scanText;
+    } else {
+      metaEl.textContent = hasScanned
+        ? `${host ? `${host} · ` : ""}${chCount} ${t("readerChaptersCount")}`
+        : t("batchTitle");
+      scanLabel.textContent = scanning ? t("batchScanning") : t("batchScanBtn");
+    }
 
-    rescanLabel.textContent = t("batchRescanBtn");
+    rescanLabel.textContent = scanning ? t("batchScanning") : t("batchRescanBtn");
     rescanBtn.disabled = scanning || (isRunning() && matchesCurrentSeries());
     rescanBtn.hidden = !hasScanned;
 
-    scanLabel.textContent = scanning ? t("batchScanning") : t("batchScanBtn");
     scanBtn.disabled = scanning;
 
     allBtn.textContent = t("batchSelectAll");
@@ -352,7 +365,11 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
       errorDetailEl.hidden = true;
       errorDetailEl.textContent = "";
       progressBar.hidden = false;
-      const pct = total > 0 ? Math.min(100, Math.round((doneAll / total) * 100)) : 5;
+      const activeFrac =
+        activeItem && activeItem.pageCount > 0
+          ? Math.min(1, Math.max(0, (Number(activeItem.completedPages) || 0) / activeItem.pageCount))
+          : 0;
+      const pct = total > 0 ? Math.min(100, Math.round(((doneAll + activeFrac) / total) * 100)) : 4;
       progressFill.style.width = `${Math.max(4, pct)}%`;
 
       primaryBtn.hidden = false;
@@ -438,9 +455,12 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
     if (!hasScanned || !scanned?.chapters?.length) {
       emptyWrap.hidden = false;
       emptyNote.hidden = !hasScanned;
-      emptyNote.textContent = hasScanned ? t("batchNoChapters") : "";
+      emptyNote.textContent = hasScanned
+        ? ((Number(scanned?.lockedCount) || 0) > 0 ? t("batchAppOnlyNote") : t("batchNoChapters"))
+        : "";
       toolbar.hidden = true;
       listEl.hidden = true;
+      appNoteEl.hidden = true;
       renderHeaderAndFooter();
       return;
     }
@@ -448,6 +468,9 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
     emptyWrap.hidden = true;
     toolbar.hidden = false;
     listEl.hidden = false;
+    const hasLocked = (Number(scanned?.lockedCount) || 0) > 0;
+    appNoteEl.hidden = !hasLocked;
+    appNoteEl.textContent = hasLocked ? t("batchAppOnlyNote") : "";
 
     const itemMap = getItemStatusMap();
     const running = isRunning() && matchesCurrentSeries();
@@ -591,11 +614,17 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
   async function runScan() {
     if (scanning) return;
     scanning = true;
+    scanProgress = { page: 1, totalFound: 0 };
     lastClickedIndex = -1;
     renderHeaderAndFooter();
 
     try {
-      const result = scanSeriesChaptersFromDocument(document, location.href);
+      const result = await scanAllSeriesChapters(document, location.href, {
+        onProgress: ({ page, totalFound }) => {
+          scanProgress = { page, totalFound };
+          renderHeaderAndFooter();
+        },
+      });
       scanned = result;
       hasScanned = true;
 
@@ -620,6 +649,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
       selectedIds = new Set([...selectedIds].filter((id) => validIds.has(id)));
     } finally {
       scanning = false;
+      scanProgress = { page: 0, totalFound: 0 };
       renderList();
     }
   }
@@ -742,6 +772,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
     syncBatchState,
     refreshSavedBadges,
     resetForNewPage,
+    isScanning: () => scanning,
     refreshLabels() {
       tab.title = t("batchTitle");
       renderList();

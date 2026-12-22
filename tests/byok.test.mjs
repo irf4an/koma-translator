@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {
   buildTextTranslatePrompt,
   parseByokTextResponse,
+  resolveGeminiThinkingConfig,
   resolveProviderConfig,
   runByokTextTranslate,
 } from "../src/background/byok.js";
@@ -160,6 +161,88 @@ await assert.rejects(
     glossary: "",
   });
   assert.ok(!noGlossary.includes('"glossary"'), "Empty glossary must not bloat prompt");
+}
+
+// 9. Gemini 3.x & 2.5 thinkingConfig, index-map parser, and missing-item retry / strict completeness guard.
+{
+  assert.deepEqual(resolveGeminiThinkingConfig("gemini-3.5-flash-lite"), { thinkingLevel: "MINIMAL" });
+  assert.deepEqual(resolveGeminiThinkingConfig("gemini-3-flash-preview"), { thinkingLevel: "MINIMAL" });
+  assert.deepEqual(resolveGeminiThinkingConfig("gemini-2.5-flash"), { thinkingBudget: 0 });
+  assert.equal(resolveGeminiThinkingConfig("gemini-2.0-flash"), null);
+
+  assert.deepEqual(parseByokTextResponse('{"0":"Halo","1":"Dunia"}', 2), ["Halo", "Dunia"]);
+  assert.deepEqual(parseByokTextResponse('{"items":[{"i":0,"translation":"Mantap"}]}', 1), ["Mantap"]);
+
+  // Mock Gemini returning only 1/3 items on first call, then returning the missing 2 on targeted retry.
+  const prevFetch = globalThis.fetch;
+  try {
+    const sentBodies = [];
+    let callCount = 0;
+    globalThis.fetch = async (_url, opts) => {
+      callCount += 1;
+      sentBodies.push(JSON.parse(opts.body));
+      const payload =
+        callCount === 1
+          ? { candidates: [{ content: { parts: [{ text: JSON.stringify({ items: [{ i: 0, t: "Pertama" }] }) }] } }] }
+          : {
+              candidates: [
+                {
+                  content: {
+                    parts: [
+                      {
+                        text: JSON.stringify({
+                          items: [
+                            { i: 0, t: "Kedua" },
+                            { i: 1, t: "Ketiga" },
+                          ],
+                        }),
+                      },
+                    ],
+                  },
+                },
+              ],
+            };
+      return { ok: true, status: 200, json: async () => payload, text: async () => JSON.stringify(payload) };
+    };
+
+    const res = await runByokTextTranslate({
+      provider: "gemini",
+      apiKey: "test-key",
+      model: "gemini-3.5-flash-lite",
+      texts: ["First", "Second", "Third"],
+      sourceLang: "en",
+      targetLang: "id",
+    });
+    assert.equal(callCount, 2, "Should automatically retry only the missing bubble indices");
+    assert.deepEqual(res.translations, ["Pertama", "Kedua", "Ketiga"]);
+    assert.deepEqual(sentBodies[0].generationConfig.thinkingConfig, { thinkingLevel: "MINIMAL" });
+    assert.equal(sentBodies[0].generationConfig.maxOutputTokens, 8192);
+    assert.ok(sentBodies[0].generationConfig.responseSchema, "Should send structured responseSchema to Gemini");
+
+    // If retry also returns only 1/4 bubbles, strict guard must throw instead of silently keeping English.
+    callCount = 0;
+    globalThis.fetch = async () => {
+      callCount += 1;
+      const payload = {
+        candidates: [{ content: { parts: [{ text: JSON.stringify({ items: [{ i: 0, t: "Satu" }] }) }] } }],
+      };
+      return { ok: true, status: 200, json: async () => payload, text: async () => JSON.stringify(payload) };
+    };
+    await assert.rejects(
+      () =>
+        runByokTextTranslate({
+          provider: "gemini",
+          apiKey: "test-key",
+          model: "gemini-3.5-flash-lite",
+          texts: ["One", "Two", "Three", "Four"],
+          sourceLang: "en",
+          targetLang: "id",
+        }),
+      /incomplete translations/i,
+    );
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
 }
 
 console.log("PASS byok LLM text-translate unit tests");

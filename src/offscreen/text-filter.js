@@ -78,6 +78,9 @@ export function cleanBubbleText(words) {
       "",
     )
     .replace(/(^|\s)\$[0O]\b(?!\.\d|\d)/g, "$1SO")
+    .replace(/(^|\s)5[oO]\b(?=\s+[A-Za-z])/g, "$1SO")
+    .replace(/([!?…])\s*\)+$/g, (m, p1) => (joined.includes("(") ? m : p1))
+    .replace(/([!?…])\s*\]+$/g, (m, p1) => (joined.includes("[") ? m : p1))
     .replace(/\bSOT(?=\s+(?:ENDURED|WENT|SAID|THOUGHT|DID|CAN|WILL|HAD|WAS|JUST|GOT|TOLD|MADE|TOOK|KEPT|LEFT|RAN|TRIED|DON['’]?T|COULDN['’]?T|WOULDN['’]?T|SHOULDN['’]?T|HAVE|KNOW|THINK|WANT|NEED|FEEL|SEE|HEARD|HOPE|MUST|GUESS|MEAN)\b)/gi, "SO I")
     .replace(/\bTT(?=[,.\?!…\s]|$)/g, "IT")
     .replace(/\bI(TOLD|KNOW|THINK|WANT|NEED|WAS|WILL|CAN|DON['’]?T|DIDN['’]?T|HAVE|HAD|GOT|JUST|FEEL|SEE|SAID|HEARD|HOPE|MUST|WOULD|COULD|SHOULD|GUESS|MEAN|LOVE|HATE|GIVE|ENDURED)\b/gi, "I $1")

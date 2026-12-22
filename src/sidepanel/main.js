@@ -6,6 +6,8 @@ import {
   SITE_LANG_OPTIONS,
   buildCustomSite,
   filterAndSortSites,
+  hostToMatchPattern,
+  isKnownComicHost,
   mergeSites,
   prepareSiteOpen,
 } from "../shared/sites.js";
@@ -224,6 +226,18 @@ async function handleSaveCustomSite(event) {
     else if (result.error === "duplicate_url") setFormError(t("duplicateSiteUrl"));
     else setFormError(t("invalidSiteUrl"));
     return;
+  }
+  const pattern = hostToMatchPattern(result.site.host);
+  if (
+    pattern &&
+    !isKnownComicHost(result.site.host, []) &&
+    typeof chrome.permissions?.request === "function"
+  ) {
+    const granted = await chrome.permissions.request({ origins: [pattern] }).catch(() => false);
+    if (!granted) {
+      setFormError(t("sitePermissionDenied"));
+      return;
+    }
   }
   const nextCustom = [...existingCustom, result.site];
   state.settings[PREFERENCE_KEY.CUSTOM_SITES] = nextCustom;

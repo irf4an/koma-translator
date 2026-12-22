@@ -12,6 +12,7 @@ import {
   TRANSLATION_TONES,
 } from "../shared/consts.js";
 import { getSettings, setSettings, hostOf, isAllowed, toggleAllowed } from "../shared/storage.js";
+import { hostToMatchPattern, isKnownComicHost } from "../shared/sites.js";
 import { getStorageStats } from "../shared/chapter-db.js";
 import { parseGlossary } from "../shared/glossary.js";
 import { setUiLang, t } from "../shared/i18n.js";
@@ -170,6 +171,30 @@ function themePicker(theme) {
   ]);
 }
 
+async function fetchMissingPermissions(host, isRegisteredHost) {
+  const missing = new Set();
+  if (typeof chrome.permissions?.contains === "function") {
+    if (isRegisteredHost && host) {
+      const pattern = hostToMatchPattern(host);
+      if (pattern) {
+        const has = await chrome.permissions.contains({ origins: [pattern] }).catch(() => true);
+        if (!has) missing.add(pattern);
+      }
+    }
+    try {
+      const res = await chrome.runtime.sendMessage({
+        target: "background",
+        type: MESSAGE.GET_MISSING_PERMISSIONS,
+      });
+      for (const origin of res?.origins || []) {
+        const has = await chrome.permissions.contains({ origins: [origin] }).catch(() => true);
+        if (!has) missing.add(origin);
+      }
+    } catch {}
+  }
+  return [...missing];
+}
+
 async function render(root) {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   const host = hostOf(tab?.url || "");
@@ -178,12 +203,15 @@ async function render(root) {
   const theme = normalizeUiTheme(settings[PREFERENCE_KEY.UI_THEME]);
   document.documentElement.dataset.mtTheme = theme;
   const sidebarEnabled = settings[PREFERENCE_KEY.SHOW_SITES_SIDEBAR] !== false;
+  const isRegisteredHost = Boolean(host && isKnownComicHost(host, settings[PREFERENCE_KEY.CUSTOM_SITES]));
+  const missingOrigins = await fetchMissingPermissions(host, isRegisteredHost);
 
   const header = el("header", { className: "head" }, [
     el("div", { className: "brand" }, [
       el("div", { className: "brand-text" }, [
         el("h1", {}, t("popupTitle")),
         el("p", { className: "host" }, host || "—"),
+        host && !isRegisteredHost ? el("p", { className: "host-inactive" }, t("siteInactive")) : null,
       ]),
     ]),
     el("span", { className: "emblem", "aria-hidden": "true" }, el("span", { className: "emblem-front" })),
@@ -194,8 +222,37 @@ async function render(root) {
     const libraryStats = await getStorageStats().catch(() => ({ chapterCount: 0, totalBytes: 0 }));
     const chapterCount = Number(libraryStats?.chapterCount) || 0;
     const totalBytes = Number(libraryStats?.totalBytes) || 0;
+    const permBanner = missingOrigins.length
+      ? el("div", { className: "perm-banner" }, [
+          el("span", { className: "perm-text" }, t("sitePermissionNeeded")),
+          el(
+            "button",
+            {
+              type: "button",
+              className: "perm-btn",
+              onclick: async () => {
+                const granted = await chrome.permissions
+                  .request({ origins: missingOrigins })
+                  .catch(() => false);
+                if (granted) {
+                  try {
+                    await chrome.runtime.sendMessage({
+                      target: "background",
+                      type: MESSAGE.CLEAR_MISSING_PERMISSION,
+                      payload: { origins: missingOrigins },
+                    });
+                  } catch {}
+                  render(root);
+                }
+              },
+            },
+            t("sitePermissionGrant"),
+          ),
+        ])
+      : null;
 
     main = el("main", { className: "panel" }, [
+      permBanner,
       el("div", { className: "site-row" }, [
         el("span", { className: "site-label" }, t("showSitesSidebar")),
         el("div", { className: "site-state" }, [

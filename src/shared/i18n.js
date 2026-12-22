@@ -172,6 +172,12 @@ const STRINGS = {
     batchWaiting: "Next chapter…",
     batchFinished: "Batch finished",
     batchCancelled: "Cancelled",
+    batchAppOnlyNote: "Free web chapters only (middle chapters are app-only).",
+    siteInactive: "Inactive on this site",
+    sitePermissionGrant: "Grant access",
+    sitePermissionNeeded: "Permission needed for this site or its image CDN.",
+    sitePermissionDenied: "Permission denied. Allow access to activate this site.",
+    actionTitleInactive: "Koma Translator (inactive on this site)",
   },
   id: {
     translate: "Terjemahkan",
@@ -346,6 +352,12 @@ const STRINGS = {
     batchWaiting: "Chapter berikutnya…",
     batchFinished: "Unduhan massal selesai",
     batchCancelled: "Dibatalkan",
+    batchAppOnlyNote: "Hanya chapter gratis di web (chapter tengah khusus aplikasi).",
+    siteInactive: "Tidak aktif di situs ini",
+    sitePermissionGrant: "Izinkan akses",
+    sitePermissionNeeded: "Perlu izin akses untuk situs ini atau CDN gambarnya.",
+    sitePermissionDenied: "Izin ditolak. Berikan akses agar situs ini bisa aktif.",
+    actionTitleInactive: "Koma Translator (tidak aktif di situs ini)",
   },
 };
 

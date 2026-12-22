@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { buildBubbleInteriorMask, buildFastInpaintPass } from "../src/offscreen/inpaint.js";
 import {
   buildTightAiMask,
   inspectNormalBackground,
@@ -151,4 +152,319 @@ function addGlyphs(data, lums, width, x0, y0, w, h, rgb = [15, 15, 15]) {
   assert.equal(needsAiInpaint(whiteBuf.data, whiteBuf.lums, W, H, { cluster: whiteCluster, style: "halo" }), false);
 }
 
-console.log("inpaint tests passed (7 scenarios)");
+// 8. Oval white speech bubble surrounded by dark screentone stays "normal" (oval corners excluded)
+//    and buildFastInpaintPass preserves curved borders and outside screentone in both normal & halo modes.
+{
+  const W = 300;
+  const H = 300;
+  const { data, lums } = makeCanvasBuffers(W, H, [150, 150, 150]);
+  const whiteBgId = new Int32Array(W * H);
+  const whiteBgArea = new Int32Array(2);
+  const cx = 150;
+  const cy = 150;
+  const rx = 86;
+  const ry = 92;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const norm = ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2;
+      const p = y * W + x;
+      const o = p * 4;
+      if (norm <= 0.94) {
+        data[o] = 255;
+        data[o + 1] = 255;
+        data[o + 2] = 255;
+        lums[p] = 255;
+        whiteBgId[p] = 1;
+        whiteBgArea[1] += 1;
+      } else if (norm <= 1.02) {
+        data[o] = 10;
+        data[o + 1] = 10;
+        data[o + 2] = 10;
+        lums[p] = 10;
+      }
+    }
+  }
+  // Glyphs stay inside the white oval while the rectangular cluster bbox corners extend outside into screentone.
+  const ovalCluster = addGlyphs(data, lums, W, 100, 100, 100, 100, [15, 15, 15]);
+  ovalCluster.x = 70;
+  ovalCluster.y = 70;
+  ovalCluster.w = 160;
+  ovalCluster.h = 160;
+  ovalCluster.bgId = 1;
+  ovalCluster.isMargin = false;
+  const bg = inspectNormalBackground(data, lums, W, H, ovalCluster);
+  assert.equal(bg.isBusyOrColored, false, "oval white bubble corners must not misclassify interior as busy");
+  assert.equal(needsAiInpaint(data, lums, W, H, { cluster: ovalCluster, style: "normal" }), false);
+
+  const prevDoc = globalThis.document;
+  try {
+    globalThis.document = {
+      createElement() {
+        return {
+          width: 0,
+          height: 0,
+          getContext() {
+            return {
+              createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+              putImageData: () => {},
+            };
+          },
+          toDataURL: () => "data:image/png;base64,AA==",
+        };
+      },
+    };
+    const borderBlob = { x: 65, y: 60, w: 170, h: 180, pixels: new Int32Array(0) };
+    const clusterWithBorderBlob = { ...ovalCluster, blobs: [...ovalCluster.blobs, borderBlob] };
+    const normalRes = buildFastInpaintPass(
+      data,
+      lums,
+      W,
+      H,
+      whiteBgId,
+      whiteBgArea,
+      null,
+      [{ cluster: clusterWithBorderBlob, style: "normal" }],
+      { aiInpainting: false, skipDataUrl: true },
+    );
+    assert.equal(normalRes.inpaintRgba[(70 * W + 70) * 4 + 3], 0, "normal: outside screentone corner must stay untouched");
+    assert.equal(normalRes.inpaintRgba[(60 * W + 150) * 4 + 3], 0, "normal: curved black border must stay intact");
+
+    // (ii) Pure-white-surround halo cluster inside the same oval must not paint a full white rectangle.
+    const haloCluster = addGlyphs(data, lums, W, 110, 110, 80, 80, [15, 15, 15]);
+    haloCluster.bgId = 1;
+    haloCluster.isMargin = false;
+    // Also test a halo cluster whose outer bbox extends over the oval's curved border & outside screentone.
+    const wideHaloCluster = { ...haloCluster, x: 70, y: 70, w: 160, h: 160 };
+    const haloRes = buildFastInpaintPass(
+      data,
+      lums,
+      W,
+      H,
+      whiteBgId,
+      whiteBgArea,
+      null,
+      [{ cluster: wideHaloCluster, style: "halo" }],
+      { aiInpainting: false, skipDataUrl: true },
+    );
+    assert.equal(haloRes.inpaintRgba[(70 * W + 70) * 4 + 3], 0, "halo: outside screentone corner must stay untouched");
+    assert.equal(haloRes.inpaintRgba[(60 * W + 150) * 4 + 3], 0, "halo: curved black border must stay intact");
+  } finally {
+    globalThis.document = prevDoc;
+  }
+}
+
+// Helper: stub document.createElement("canvas") for Node unit tests.
+function withMockCanvas(fn) {
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    createElement() {
+      return {
+        width: 0,
+        height: 0,
+        getContext() {
+          return {
+            createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+            putImageData: () => {},
+          };
+        },
+        toDataURL: () => "data:image/png;base64,AA==",
+      };
+    },
+  };
+  try {
+    return fn();
+  } finally {
+    globalThis.document = prevDoc;
+  }
+}
+
+function drawScreentone(data, lums, W, H) {
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const p = y * W + x;
+      const o = p * 4;
+      const dot = (x % 4 === 0 && y % 4 === 0) || (x % 4 === 2 && y % 4 === 2);
+      const v = dot ? 90 : 235;
+      data[o] = v;
+      data[o + 1] = v;
+      data[o + 2] = v;
+      data[o + 3] = 255;
+      lums[p] = v;
+    }
+  }
+}
+
+// 9. Curved oval bubble on halftone/screentone with non-empty border-arc blob & overhanging lineBoxes:
+//    border-arc blob must be skipped, curved outline & screentone preserved, interior glyphs erased.
+{
+  const W = 320;
+  const H = 320;
+  const { data, lums } = makeCanvasBuffers(W, H, [255, 255, 255]);
+  drawScreentone(data, lums, W, H);
+  const cx = 160;
+  const cy = 160;
+  const rx = 80;
+  const ry = 95;
+  const borderPixels = [];
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const norm = ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2;
+      const p = y * W + x;
+      const o = p * 4;
+      if (norm <= 0.92) {
+        data[o] = 255;
+        data[o + 1] = 255;
+        data[o + 2] = 255;
+        lums[p] = 255;
+      } else if (norm <= 1.02) {
+        data[o] = 12;
+        data[o + 1] = 12;
+        data[o + 2] = 12;
+        lums[p] = 12;
+        if (x < 120 && y < 120) borderPixels.push(p);
+      }
+    }
+  }
+  const cluster = addGlyphs(data, lums, W, 120, 120, 80, 80, [15, 15, 15]);
+  cluster.x = 85;
+  cluster.y = 75;
+  cluster.w = 150;
+  cluster.h = 170;
+  cluster.bgId = 1;
+  cluster.isMargin = false;
+  cluster.blobs.push({ x: 80, y: 70, w: 40, h: 50, pixels: Int32Array.from(borderPixels) });
+  const item = {
+    cluster,
+    style: "normal",
+    lineBoxes: [{ x: 80, y: 75, w: 160, h: 28 }, { x: 110, y: 140, w: 100, h: 32 }],
+  };
+  const interior = buildBubbleInteriorMask(lums, W, H, item, null, data);
+  assert.equal(interior.enclosed, true, "oval bubble on screentone must be detected as enclosed");
+
+  withMockCanvas(() => {
+    const res = buildFastInpaintPass(data, lums, W, H, new Int32Array(W * H), new Int32Array(2), null, [item], {
+      aiInpainting: false,
+      skipDataUrl: true,
+    });
+    const out = res.inpaintRgba;
+    let bleedPx = 0;
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const norm = ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2;
+        if (norm > 0.92 && out[(y * W + x) * 4 + 3] >= 128) bleedPx += 1;
+      }
+    }
+    assert.equal(bleedPx, 0, "oval bubble mask must not bleed onto curved outline or screentone");
+    for (const p of cluster.blobs[0].pixels) {
+      assert.equal(out[p * 4 + 3], 255, "interior text glyph pixel must be erased");
+    }
+  });
+}
+
+// 10. Thin anti-aliased bubble outline where global whiteBgId leaked outside into panel:
+//     local flood-fill seals the thin crack and keeps outside pixels untouched.
+{
+  const W = 280;
+  const H = 280;
+  const { data, lums } = makeCanvasBuffers(W, H, [245, 245, 245]);
+  const whiteBgId = new Int32Array(W * H).fill(1); // Simulate global whiteBgId leaking everywhere.
+  const whiteBgArea = new Int32Array([0, W * H]);
+  for (let y = 60; y <= 220; y++) {
+    for (let x = 60; x <= 220; x++) {
+      const p = y * W + x;
+      const o = p * 4;
+      const onWall = y === 60 || y === 220 || x === 60 || x === 220;
+      const v = onWall ? 40 : 255;
+      data[o] = v;
+      data[o + 1] = v;
+      data[o + 2] = v;
+      lums[p] = v;
+    }
+  }
+  // Punch a 1px white crack sandwiched between dark outline walls.
+  data[(60 * W + 140) * 4] = 240;
+  data[(60 * W + 140) * 4 + 1] = 240;
+  data[(60 * W + 140) * 4 + 2] = 240;
+  lums[60 * W + 140] = 240;
+  const cluster = addGlyphs(data, lums, W, 100, 110, 80, 60, [15, 15, 15]);
+  cluster.bgId = 1;
+  cluster.isMargin = false;
+  const item = { cluster, style: "normal" };
+  const interior = buildBubbleInteriorMask(lums, W, H, item, whiteBgId, data);
+  assert.equal(interior.enclosed, true, "strict crack-sealing pass must seal 1px outline gap");
+  withMockCanvas(() => {
+    const res = buildFastInpaintPass(data, lums, W, H, whiteBgId, whiteBgArea, null, [item], {
+      aiInpainting: false,
+      skipDataUrl: true,
+    });
+    assert.equal(res.inpaintRgba[(60 * W + 140) * 4 + 3], 0, "wall gap must stay unmasked");
+    assert.equal(res.inpaintRgba[(50 * W + 140) * 4 + 3], 0, "outside background must stay untouched");
+  });
+}
+
+// 11. Panel-clipped bubble (open on right edge, dark outline + screentone on 3 sides) & stacked bubbles:
+//     enclosed remains true (sidesHit <= 2), outline stays intact, un-targeted sibling region stays untouched.
+{
+  const W = 300;
+  const H = 260;
+  const { data, lums } = makeCanvasBuffers(W, H, [255, 255, 255]);
+  drawScreentone(data, lums, W, H);
+  // White bubble open to right ROI edge (x = 120..299), closed top/bottom/left by black lines.
+  for (let y = 70; y <= 190; y++) {
+    for (let x = 90; x < W; x++) {
+      const p = y * W + x;
+      const o = p * 4;
+      const onWall = y === 70 || y === 190 || x === 90;
+      const v = onWall ? 15 : 255;
+      data[o] = v;
+      data[o + 1] = v;
+      data[o + 2] = v;
+      lums[p] = v;
+    }
+  }
+  const cluster = addGlyphs(data, lums, W, 115, 100, 90, 60, [15, 15, 15]);
+  cluster.bgId = 1;
+  cluster.isMargin = false;
+  const item = { cluster, style: "normal" };
+  const interior = buildBubbleInteriorMask(lums, W, H, item, null, data);
+  assert.equal(interior.enclosed, true, "panel-clipped bubble touching 1 edge must be recognized");
+  withMockCanvas(() => {
+    const res = buildFastInpaintPass(data, lums, W, H, new Int32Array(W * H), new Int32Array(2), null, [item], {
+      aiInpainting: false,
+      skipDataUrl: true,
+    });
+    assert.equal(res.inpaintRgba[(70 * W + 140) * 4 + 3], 0, "top wall must stay intact");
+    assert.equal(res.inpaintRgba[(60 * W + 140) * 4 + 3], 0, "outside screentone above wall must stay untouched");
+    assert.equal(res.inpaintRgba[(130 * W + 260) * 4 + 3], 0, "far right sibling space must stay untouched");
+  });
+}
+
+// 12. Borderless dark text over halftone/screentone: returns enclosed=false and never paints a white rectangle.
+{
+  const W = 260;
+  const H = 260;
+  const { data, lums } = makeCanvasBuffers(W, H, [255, 255, 255]);
+  drawScreentone(data, lums, W, H);
+  const cluster = addGlyphs(data, lums, W, 80, 90, 100, 80, [15, 15, 15]);
+  cluster.bgId = 0;
+  cluster.isMargin = true;
+  const item = { cluster, style: "normal" };
+  const interior = buildBubbleInteriorMask(lums, W, H, item, null, data);
+  assert.equal(interior.enclosed, false, "borderless text over screentone must not be marked enclosed");
+  withMockCanvas(() => {
+    const res = buildFastInpaintPass(data, lums, W, H, new Int32Array(W * H), new Int32Array(2), null, [item], {
+      aiInpainting: false,
+      skipDataUrl: true,
+    });
+    // Ensure a gap pixel between glyphs was NOT overwritten with a pure-white rectangle.
+    const gapO = (100 * W + 88) * 4;
+    const isPureWhite =
+      res.inpaintRgba[gapO + 3] >= 128 &&
+      res.inpaintRgba[gapO] === 255 &&
+      res.inpaintRgba[gapO + 1] === 255 &&
+      res.inpaintRgba[gapO + 2] === 255;
+    assert.equal(isPureWhite, false, "borderless text on screentone must not get a pure white rectangle fill");
+  });
+}
+
+console.log("inpaint tests passed (12 scenarios)");
