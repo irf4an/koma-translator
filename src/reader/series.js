@@ -2,6 +2,13 @@
 // and resolving chapter order & adjacent-chapter navigation.
 import { normalizeChapterMode } from "../shared/chapter-db.js";
 
+// Scope the series Read/Continue action without hiding the other edition's rows.
+export function chaptersForReading(chapters, mode, toLang = "") {
+  if (mode !== "original" && mode !== "translated") return chapters;
+  return chapters.filter((chapter) => normalizeChapterMode(chapter.mode) === mode &&
+    (mode === "original" || !toLang || chapter.toLang === toLang));
+}
+
 export function parseChapterNumber(chapterLabel = "", sourceUrl = "") {
   const label = String(chapterLabel || "").trim();
   const labelMatch = /(?:chapter|chap|ch\.?|episode|ep\.?|bab)\s*#?\s*(\d+(?:\.\d+)?)/i.exec(label);
@@ -125,9 +132,9 @@ export function findAdjacentChapters(chapters = [], activeChapterId = "") {
     const activeChapter = series.chapters.find((c) => c.id === activeChapterId);
     if (activeChapter) {
       const activeMode = normalizeChapterMode(activeChapter.mode);
-      const sameModeChapters = series.chapters.filter(
-        (c) => normalizeChapterMode(c.mode) === activeMode,
-      );
+      const sameModeChapters = series.chapters.filter((c) =>
+        normalizeChapterMode(c.mode) === activeMode &&
+        (activeMode === "original" || c.toLang === activeChapter.toLang));
       const idx = sameModeChapters.findIndex((c) => c.id === activeChapterId);
       return {
         series,

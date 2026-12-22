@@ -1,8 +1,9 @@
 // Adaptive left MANGA drawer for Series main pages: scan chapters, select ranges, and launch
 // sequential background batch downloads into Offline Library.
-import { BATCH_ERROR_CODE, MESSAGE, PREFERENCE_KEY } from "../shared/consts.js";
+import { BATCH_ERROR_CODE, MESSAGE, PREFERENCE_KEY, TARGET_LANGS } from "../shared/consts.js";
 import { t, uiLang } from "../shared/i18n.js";
 import { normalizeUiTheme } from "../shared/ui-theme.js";
+import { setSettings } from "../shared/storage.js";
 import { normalizeChapterId, normalizeChapterMode } from "../shared/chapter-db.js";
 import {
   extractSeriesTitleFromDocument,
@@ -46,19 +47,31 @@ function formatDrawerMb(bytes) {
   return value < 10 ? `${value.toFixed(1)} MB` : `${Math.round(value)} MB`;
 }
 
-export function formatDownloadCta(count, mode = "translated") {
+export function formatDownloadCta(count, mode = "translated", partialCount = 0) {
   const isId = uiLang() === "id";
   if (count <= 0) {
     return isId ? `${t("batchDownloadSelected")} (0)` : "Select chapters";
   }
-  if (normalizeChapterMode(mode) === "original") {
-    if (isId) return `${t("batchDownloadSelected")} ${count} asli`;
-    return count === 1
-      ? `${t("batchDownloadSelected")} 1 original`
-      : `${t("batchDownloadSelected")} ${count} originals`;
+  if (partialCount > 0 && partialCount < count) {
+    return `${t("offlineResume")} ${partialCount} + ${t("batchDownloadSelected")} ${count - partialCount}`;
   }
-  if (isId) return `${t("batchDownloadSelected")} ${count} chapter`;
-  return count === 1 ? `${t("batchDownloadSelected")} 1 chapter` : `${t("batchDownloadSelected")} ${count} chapters`;
+  const action = t(partialCount === count ? "offlineResume" : "batchDownloadSelected");
+  const original = normalizeChapterMode(mode) === "original";
+  const noun = original ? (isId ? "asli" : "original") : "chapter";
+  return `${action} ${count} ${noun}${!isId && count > 1 ? "s" : ""}`;
+}
+
+export function formatBatchPhase(item) {
+  const id = uiLang() === "id";
+  if (item.phase === "verifying") return id ? "Memeriksa halaman" : "Verifying pages";
+  const recovery = item.recovery;
+  if (!recovery || recovery.resumed) return "";
+  const action = recovery.page
+    ? (id ? "Memulihkan halaman " : "Recovering page ") + recovery.page
+    : recovery.timedOut
+      ? (id ? "Memulai ulang tab yang macet" : "Restarting stalled tab")
+      : (id ? "Memulihkan unduhan" : "Recovering download");
+  return `${action} · ${id ? "Percobaan" : "Attempt"} ${recovery.attempt}/${recovery.limit}`;
 }
 
 export function formatBatchErrorText(item) {
@@ -198,6 +211,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
     btn.addEventListener("click", () => {
       if (downloadMode === mode || (isRunning() && matchesCurrentSeries())) return;
       downloadMode = mode;
+      partialIds.clear();
       renderHeaderAndFooter();
       void refreshSavedBadges();
     });
@@ -207,11 +221,23 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
   const modeOriginalBtn = makeModeBtn("original", "viewOriginal");
   modeSeg.append(modeTranslatedBtn, modeOriginalBtn);
 
+  const targetRow = document.createElement("label");
+  targetRow.className = "mt-batch-target";
+  const targetLabel = document.createElement("span");
+  const targetSelect = document.createElement("select");
+  targetSelect.className = "mt-drawer-select";
+  for (const [code, name] of TARGET_LANGS) targetSelect.add(new Option(name, code));
+  const targetError = document.createElement("span");
+  targetError.className = "mt-batch-target-error";
+  targetError.setAttribute("role", "alert");
+  targetError.hidden = true;
+  targetRow.append(targetLabel, targetSelect, targetError);
+
   const rangeInput = document.createElement("input");
   rangeInput.type = "text";
   rangeInput.className = "mt-batch-range";
   rangeInput.setAttribute("aria-label", t("batchRangePlaceholder"));
-  toolbar.append(modeSeg, selectRow, rangeInput);
+  toolbar.append(modeSeg, targetRow, selectRow, rangeInput);
 
   // Scrollable checklist
   const listEl = document.createElement("div");
@@ -231,6 +257,14 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
   const statusEl = document.createElement("div");
   statusEl.className = "mt-batch-status";
   statusEl.hidden = true;
+  const timerRow = document.createElement("div");
+  timerRow.className = "mt-batch-timer";
+  timerRow.hidden = true;
+  const timerLabel = document.createElement("span");
+  const timerValue = document.createElement("strong");
+  timerValue.setAttribute("role", "timer");
+  timerRow.append(timerLabel, timerValue);
+  let timerId = null;
   const bgTabNoticeEl = document.createElement("p");
   bgTabNoticeEl.className = "mt-batch-tab-notice";
   bgTabNoticeEl.hidden = true;
@@ -265,10 +299,10 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
   libraryBtn.append(makeSvg(ICON_PATH.library, 13), libraryLabel);
   libraryBtn.addEventListener("click", (event) => {
     event.preventDefault();
-    onOpenLibrary?.();
+    onOpenLibrary?.(downloadMode);
   });
 
-  footer.append(hintEl, statusEl, bgTabNoticeEl, errorBoxEl, progressBar, primaryBtn, libraryBtn);
+  footer.append(hintEl, statusEl, timerRow, bgTabNoticeEl, errorBoxEl, progressBar, primaryBtn, libraryBtn);
   card.append(head, emptyWrap, toolbar, listEl, appNoteEl, footer);
 
   // Left-edge MANGA tab
@@ -307,6 +341,28 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
   let libraryStats = { chapterCount: 0, totalBytes: 0 };
   let batchState = { status: "idle", mode: "translated", items: [] };
   let downloadMode = "translated";
+  let targetLang = settings?.[PREFERENCE_KEY.TO_LANG];
+  let pendingTarget = "";
+  targetSelect.addEventListener("change", async () => {
+    if (targetSelect.disabled || !targetSelect.value) return;
+    pendingTarget = targetSelect.value;
+    targetError.hidden = true;
+    ++checkSeq;
+    renderHeaderAndFooter();
+    try {
+      await setSettings({ [PREFERENCE_KEY.TO_LANG]: pendingTarget });
+      targetLang = pendingTarget;
+    } catch {
+      targetError.textContent = t("targetSaveFailed");
+      targetError.hidden = false;
+    } finally {
+      pendingTarget = "";
+      renderHeaderAndFooter();
+      void refreshSavedBadges();
+    }
+  });
+  const matchesEdition = () => normalizeChapterMode(batchState.mode) === downloadMode &&
+    (downloadMode === "original" || !batchState.toLang || batchState.toLang === targetLang);
   let checkSeq = 0;
 
   const isRunning = () => batchState?.status === "running";
@@ -317,6 +373,11 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
 
   function updateModeToggle() {
     const locked = isRunning() && matchesCurrentSeries();
+    const code = locked && batchState.toLang ? batchState.toLang : pendingTarget || targetLang;
+    targetRow.hidden = downloadMode !== "translated" || !code;
+    if (targetLabel.textContent !== t("to")) targetLabel.textContent = t("to");
+    targetSelect.disabled = locked || Boolean(pendingTarget);
+    if (code && targetSelect.value !== code) targetSelect.value = code;
     modeTranslatedBtn.textContent = t("viewTranslated");
     modeOriginalBtn.textContent = t("viewOriginal");
     const isOrig = downloadMode === "original";
@@ -338,7 +399,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
     const map = new Map();
     if (
       matchesCurrentSeries() &&
-      normalizeChapterMode(batchState?.mode) === downloadMode &&
+      matchesEdition() &&
       Array.isArray(batchState?.items)
     ) {
       for (const item of batchState.items) {
@@ -372,6 +433,14 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
 
     selectedStrong.textContent = String(selCount);
     selectedTail.textContent = formatSelectionSummary(selCount, chapters.length);
+  }
+
+  function updateElapsedTime() {
+    const elapsed = Math.max(0, (batchState.finishedAt ?? Date.now()) - batchState.startedAt);
+    const seconds = Math.floor(elapsed / 1000);
+    const parts = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60];
+    const value = parts.map((part) => String(part).padStart(2, "0")).join(":");
+    if (timerValue.textContent !== value) timerValue.textContent = value;
   }
 
   function renderHeaderAndFooter() {
@@ -433,7 +502,9 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
               : activeItem.phase === "scanning"
                 ? ` · ${t("offlineScanning")}`
                 : "";
-        statusLine = `${doneAll + 1}/${total} · ${activeItem.label}${pageStr}`;
+        const phase = formatBatchPhase(activeItem);
+        statusLine = phase ? `${phase}${activeItem.pageCount ? pageStr : ""}`
+          : `${doneAll + 1}/${total} · ${activeItem.label}${pageStr}`;
       } else {
         statusLine = `${doneAll}/${total}`;
       }
@@ -465,7 +536,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
     } else {
       bgTabNoticeEl.hidden = true;
       bgTabNoticeEl.textContent = "";
-      const modeMatches = normalizeChapterMode(batchState.mode) === downloadMode;
+      const modeMatches = matchesEdition();
       const failedItems =
         matchesCurrentSeries() && modeMatches && Array.isArray(batchState.items)
           ? batchState.items.filter((it) => it?.status === "failed")
@@ -497,7 +568,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
         errorDetailEl.textContent = errMsg;
         errorDetailEl.title = errMsg;
         retryFailedLabel.textContent = formatRetryFailedCta(failedItems.length);
-        retryFailedBtn.disabled = false;
+        retryFailedBtn.disabled = Boolean(pendingTarget);
         retryFailedBtn.hidden = false;
         errorBoxEl.hidden = false;
       } else {
@@ -514,19 +585,31 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
           : "Shift+click selects a chapter range";
         const count = selectedIds.size;
         primaryBtn.hidden = false;
-        primaryBtn.disabled = count === 0;
+        primaryBtn.disabled = count === 0 || Boolean(pendingTarget);
         primaryBtn.className = count > 0 ? "mt-batch-primary-btn is-ready" : "mt-batch-primary-btn";
         primaryBtn.textContent = "";
         if (count > 0) {
           primaryBtn.appendChild(makeSvg(ICON_PATH.download, 14));
         }
         const label = document.createElement("span");
-        label.textContent = formatDownloadCta(count, downloadMode);
+        const partialCount = [...selectedIds].filter((id) => partialIds.has(id)).length;
+        label.textContent = formatDownloadCta(count, downloadMode, partialCount);
         primaryBtn.appendChild(label);
       } else {
         hintEl.hidden = true;
         primaryBtn.hidden = true;
       }
+    }
+    timerRow.hidden = statusEl.hidden || !batchState.startedAt;
+    if (!timerRow.hidden) {
+      timerLabel.textContent = t(running ? "batchElapsed" : "batchDuration");
+      updateElapsedTime();
+    }
+    if (running && !timerRow.hidden) {
+      timerId ??= setInterval(updateElapsedTime, 1000);
+    } else {
+      clearInterval(timerId);
+      timerId = null;
     }
   }
 
@@ -550,6 +633,55 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
     }
   }
 
+  function createChapterRow(ch, idx) {
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "mt-batch-row";
+    row.setAttribute("role", "checkbox");
+    row.dataset.chapterId = ch.id;
+
+    const box = document.createElement("span");
+    box.className = "mt-batch-check-box";
+
+    const numEl = document.createElement("span");
+    numEl.className = "mt-batch-row-num";
+    numEl.textContent =
+      typeof ch.number === "number" && Number.isFinite(ch.number) ? String(ch.number) : String(idx + 1);
+
+    const labelEl = document.createElement("span");
+    labelEl.className = "mt-batch-row-label";
+    labelEl.textContent = ch.label;
+    labelEl.addEventListener("mouseenter", () => {
+      labelEl.title = labelEl.scrollWidth > labelEl.clientWidth ? ch.label : "";
+    });
+
+    row.append(box, numEl, labelEl);
+
+    row.addEventListener("click", (event) => {
+      if (row.disabled) return;
+      const targetState = !selectedIds.has(ch.id);
+      if (event.shiftKey && lastClickedIndex >= 0 && lastClickedIndex < scanned.chapters.length) {
+        const start = Math.min(lastClickedIndex, idx);
+        const end = Math.max(lastClickedIndex, idx);
+        for (let i = start; i <= end; i += 1) {
+          const spanId = scanned.chapters[i].id;
+          if (targetState) selectedIds.add(spanId);
+          else selectedIds.delete(spanId);
+        }
+        syncVisibleRowsSelection();
+      } else {
+        if (targetState) selectedIds.add(ch.id);
+        else selectedIds.delete(ch.id);
+        applyRowVisual(row, box, targetState);
+      }
+      lastClickedIndex = idx;
+      renderHeaderAndFooter();
+    });
+
+    return row;
+  }
+
+  let renderedChapters = null;
   function renderList() {
     if (!hasScanned || !scanned?.chapters?.length) {
       emptyWrap.hidden = false;
@@ -574,7 +706,11 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
     const itemMap = getItemStatusMap();
     const running = isRunning() && matchesCurrentSeries();
 
-    const frag = document.createDocumentFragment();
+    // Keep the pointer target and focus intact across badge and progress updates.
+    if (renderedChapters !== scanned.chapters) {
+      renderedChapters = scanned.chapters;
+      listEl.replaceChildren(...renderedChapters.map(createChapterRow));
+    }
     for (let idx = 0; idx < scanned.chapters.length; idx += 1) {
       const ch = scanned.chapters[idx];
       const qItem = itemMap.get(ch.id);
@@ -582,52 +718,12 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
       const isPartial = !isSaved && partialIds.has(ch.id);
       const isSelected = selectedIds.has(ch.id);
 
-      const row = document.createElement("button");
-      row.type = "button";
-      row.className = `mt-batch-row${isSaved ? " is-saved" : ""}${isSelected ? " is-selected" : ""}`;
-      row.setAttribute("role", "checkbox");
-      row.setAttribute("aria-checked", String(isSelected));
-      row.dataset.chapterId = ch.id;
+      const row = listEl.children[idx];
       row.disabled = running;
-
-      const box = document.createElement("span");
-      box.className = "mt-batch-check-box";
-      if (isSelected) {
-        box.appendChild(makeSvg(ICON_PATH.check, 11));
+      row.classList.toggle("is-saved", isSaved);
+      if (row.getAttribute("aria-checked") !== String(isSelected)) {
+        applyRowVisual(row, row.querySelector(".mt-batch-check-box"), isSelected);
       }
-
-      const numEl = document.createElement("span");
-      numEl.className = "mt-batch-row-num";
-      numEl.textContent =
-        typeof ch.number === "number" && Number.isFinite(ch.number) ? String(ch.number) : String(idx + 1);
-
-      const labelEl = document.createElement("span");
-      labelEl.className = "mt-batch-row-label";
-      labelEl.title = ch.label;
-      labelEl.textContent = ch.label;
-
-      row.append(box, numEl, labelEl);
-
-      row.addEventListener("click", (event) => {
-        if (running) return;
-        const targetState = !selectedIds.has(ch.id);
-        if (event.shiftKey && lastClickedIndex >= 0 && lastClickedIndex < scanned.chapters.length) {
-          const start = Math.min(lastClickedIndex, idx);
-          const end = Math.max(lastClickedIndex, idx);
-          for (let i = start; i <= end; i += 1) {
-            const spanId = scanned.chapters[i].id;
-            if (targetState) selectedIds.add(spanId);
-            else selectedIds.delete(spanId);
-          }
-          syncVisibleRowsSelection();
-        } else {
-          if (targetState) selectedIds.add(ch.id);
-          else selectedIds.delete(ch.id);
-          applyRowVisual(row, box, targetState);
-        }
-        lastClickedIndex = idx;
-        renderHeaderAndFooter();
-      });
 
       let pillText = "";
       let pillClass = "mt-batch-pill";
@@ -665,19 +761,18 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
         pillText = t("readerBadgePartial");
       }
 
+      const existing = row.querySelector(".mt-batch-pill");
       if (pillText) {
-        const pill = document.createElement("span");
+        const pill = existing || document.createElement("span");
         pill.className = pillClass;
-        pill.textContent = pillText;
-        if (pillTitle) pill.title = pillTitle;
-        row.append(pill);
+        if (pill.textContent !== pillText) pill.textContent = pillText;
+        pill.title = pillTitle;
+        if (!existing) row.append(pill);
+      } else {
+        existing?.remove();
       }
-
-      frag.append(row);
     }
 
-    listEl.textContent = "";
-    listEl.append(frag);
     renderHeaderAndFooter();
   }
 
@@ -703,6 +798,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
     });
     if (seq !== checkSeq || requestedMode !== downloadMode) return;
     if (res?.ok) {
+      if (res.toLang) targetLang = res.toLang;
       savedIds = new Set(Array.isArray(res.savedIds) ? res.savedIds : []);
       partialIds = new Set(Array.isArray(res.partialIds) ? res.partialIds : []);
       if (res.stats) {
@@ -740,6 +836,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
         : await sendBg(MESSAGE.CHAPTER_DB_STATS);
 
       if (checkRes?.ok) {
+        if (checkRes.toLang) targetLang = checkRes.toLang;
         savedIds = new Set(Array.isArray(checkRes.savedIds) ? checkRes.savedIds : []);
         partialIds = new Set(Array.isArray(checkRes.partialIds) ? checkRes.partialIds : []);
         if (checkRes.stats) {
@@ -832,6 +929,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
     downloadMode = retryMode;
     retryFailedBtn.disabled = true;
     const res = await sendBg(MESSAGE.BATCH_START, {
+      startedAt: Date.now(),
       seriesTitle: scanned?.seriesTitle || batchState.seriesTitle || "",
       seriesUrl: scanned?.seriesUrl || batchState.seriesUrl || "",
       seriesCoverUrl: scanned?.pageCoverUrl || "",
@@ -857,6 +955,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
     const chosen = scanned.chapters.filter((ch) => selectedIds.has(ch.id));
     primaryBtn.disabled = true;
     const res = await sendBg(MESSAGE.BATCH_START, {
+      startedAt: Date.now(),
       seriesTitle: scanned.seriesTitle,
       seriesUrl: scanned.seriesUrl,
       seriesCoverUrl: scanned.pageCoverUrl || "",
@@ -870,6 +969,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
 
   function syncBatchState(nextState) {
     if (!nextState) return;
+    const ended = isRunning() && ["done", "cancelled"].includes(nextState.status);
     batchState = nextState;
     if (nextState.stats) {
       libraryStats = {
@@ -883,7 +983,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
     if (
       Array.isArray(nextState.items) &&
       matchesCurrentSeries() &&
-      normalizeChapterMode(nextState.mode) === downloadMode
+      matchesEdition()
     ) {
       for (const item of nextState.items) {
         if (item.status === "done" || item.status === "skipped") {
@@ -894,6 +994,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
       }
     }
     renderList();
+    if (ended && matchesCurrentSeries()) void refreshSavedBadges();
   }
 
   function resetForNewPage() {
@@ -914,6 +1015,13 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
   return {
     setTheme,
     syncBatchState,
+    setTargetLanguage(code) {
+      targetLang = code;
+      targetError.hidden = true;
+      updateModeToggle();
+      if (!pendingTarget) void refreshSavedBadges();
+    },
+    isVisible: () => drawer.isConnected && !drawer.hidden,
     refreshSavedBadges,
     resetForNewPage,
     isScanning: () => scanning,
@@ -935,6 +1043,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
       setOpen(false);
     },
     destroy() {
+      clearInterval(timerId);
       drawer.remove();
     },
   };

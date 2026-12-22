@@ -236,7 +236,72 @@ import { MESSAGE } from "../src/shared/consts.js";
   assert.ok(wcUpdates.includes(2) && wcUpdates.includes(3), `Expected incremental page updates, got ${JSON.stringify(wcUpdates)}`);
 }
 
-// 7. Pipeline concurrency: Local mode runs 2 pages in flight with prefetch; BYOK LLM mode stays sequential for context
+// Original download resumes at page 36. A persistent block must hand off to the
+// worker without racing ahead, and a new run must discover fresh signed URLs.
+{
+  const saved = new Set(Array.from({ length: 35 }, (_, i) => i));
+  const requests = [];
+  const waits = [];
+  let token = "expired";
+  let finalized;
+  const runner = createHeadlessChapterRunner({
+    fetchHtml: async () => "<section>reader</section>",
+    parseChapterHtml: async () => ({
+      pageUrls: Array.from({ length: 51 }, (_, i) => `https://cdn.ex/${i + 1}.jpg?${token}`),
+      fromReaderContainer: true,
+    }),
+    fetchImageAsDataUrl: async (url) => {
+      requests.push(url);
+      if (url.endsWith("?expired")) throw new Error("Image fetch HTTP 403");
+      if (requests.length === 4) throw new Error("Image fetch HTTP 429");
+      return "data:image/jpeg;base64,YQ==";
+    },
+    getSavedPageIndices: async () => [...saved],
+    saveChapterStart: async () => {},
+    saveChapterPage: async ({ pageIndex }) => {
+      assert.ok(!saved.has(pageIndex));
+      saved.add(pageIndex);
+      return { completedPages: saved.size };
+    },
+    finalizeChapter: async (_, record) => { finalized = record; },
+    sleepFn: async (ms) => { waits.push(ms); },
+  });
+  const run = () => runner.runChapter({
+    job: { mode: "original" },
+    item: { url: "https://weebcentral.com/chapters/01TEST" },
+    signal: new AbortController().signal,
+  });
+  const failed = await run();
+  assert.equal(failed.fallbackToTab, true);
+  assert.match(failed.error, /Page 36\/51: Image fetch HTTP 403/);
+  assert.deepEqual(finalized, { status: "partial", pageCount: 51 });
+  assert.equal(saved.size, 35);
+  assert.deepEqual(requests, Array(3).fill("https://cdn.ex/36.jpg?expired"));
+  assert.deepEqual(waits, [1000, 2000]);
+  token = "fresh";
+  assert.equal((await run()).ok, true);
+  assert.equal(requests[3], "https://cdn.ex/36.jpg?fresh");
+  assert.equal(waits[2], 3000);
+  assert.deepEqual(waits.slice(3), Array(15).fill(120));
+  assert.equal(saved.size, 51);
+  assert.deepEqual(finalized, { status: "complete", pageCount: 51 });
+
+  // A saved manifest skips discovery, including when a gap precedes saved pages.
+  saved.delete(35);
+  const pageUrls = Array.from({ length: 51 }, (_, i) => `https://cdn.ex/${i + 1}.jpg?cached`);
+  const resume = () => runner.runChapter({
+    job: { mode: "original" }, item: { url: "https://weebcentral.com/chapters/01TEST" },
+    expectedPageCount: 51, resumeManifest: { pageUrls }, signal: new AbortController().signal,
+  });
+  assert.equal((await resume()).ok, true);
+  assert.equal(requests.at(-1), "https://cdn.ex/36.jpg?cached");
+  saved.delete(35);
+  pageUrls[35] = "https://cdn.ex/36.jpg?expired";
+  assert.equal((await resume()).ok, true);
+  assert.deepEqual(requests.slice(-2), [pageUrls[35], "https://cdn.ex/36.jpg?fresh"]);
+}
+
+// 7. Pipeline concurrency: Local mode runs 2 pages in flight; BYOK LLM mode stays sequential for context
 {
   const runModeTest = async (engineMode) => {
     let inFlight = 0;
@@ -253,7 +318,8 @@ import { MESSAGE } from "../src/shared/consts.js";
         const matches = [...html.matchAll(/src="([^"]+)"/g)].map((m) => m[1]);
         return { pageUrls: matches, htmxUrls: [], fromReaderContainer: true };
       },
-      processOffscreenPage: async ({ pageIndex, previousContext }) => {
+      processOffscreenPage: async ({ pageIndex, previousContext, settings }) => {
+        assert.equal(settings.toLang, "ms", "Batch language survives a popup change to Indonesian");
         inFlight += 1;
         if (inFlight > maxInFlight) maxInFlight = inFlight;
         seenContexts.push({ pageIndex, prevLen: (previousContext || []).length });
@@ -284,7 +350,7 @@ import { MESSAGE } from "../src/shared/consts.js";
     });
 
     const res = await runner.runChapter({
-      job: { seriesTitle: "Speed Test", seriesUrl: "https://weebcentral.com/series/s1", siteHost: "weebcentral.com" },
+      job: { toLang: "ms", seriesTitle: "Speed Test", seriesUrl: "https://weebcentral.com/series/s1", siteHost: "weebcentral.com" },
       item: { id: "https://weebcentral.com/chapters/01SPD", url: "https://weebcentral.com/chapters/01SPD", label: "Chapter 1" },
       signal: new AbortController().signal,
     });

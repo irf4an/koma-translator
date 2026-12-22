@@ -18,7 +18,6 @@ import {
 const DOWNLOAD_PACE_LOCAL_MS = 120;
 const DOWNLOAD_PACE_LLM_MS = 350;
 const PAGE_MAX_RETRIES = 2;
-const PREFETCH_AHEAD = 2;
 const LOCAL_PIPELINE_CONCURRENCY = 2;
 
 function abortError() {
@@ -199,10 +198,17 @@ export function createHeadlessChapterRunner({
     return { ok: false, fallbackToTab: true };
   }
 
-  async function runChapter({ job, item, mode, signal, onProgress = () => {} }) {
+  async function runChapter(options) {
+    const { job, item, mode, signal, expectedPageCount = 0, resumeManifest, onProgress = () => {} } = options;
     if (signal?.aborted) return { ok: false, aborted: true };
 
-    const discovery = await discoverPageUrls(item.url, signal);
+    const liveReader = /(^|\.)mangafire\.to$/i.test(new URL(item.url).hostname);
+    if (liveReader && expectedPageCount) return { ok: false, fallbackToTab: true };
+    const cached = expectedPageCount > 0 && Array.isArray(resumeManifest?.pageUrls) &&
+      resumeManifest.pageUrls.length === expectedPageCount &&
+      resumeManifest.pageUrls.every((url) => /^https?:\/\//i.test(url)) &&
+      new Set(resumeManifest.pageUrls).size === expectedPageCount;
+    const discovery = cached ? { ...resumeManifest, ok: true } : await discoverPageUrls(item.url, signal);
     if (!discovery.ok) {
       return { ok: false, fallbackToTab: true };
     }
@@ -211,10 +217,12 @@ export function createHeadlessChapterRunner({
     const isOriginal = resolvedMode === "original";
     const pageUrls = discovery.pageUrls;
     const totalPages = pageUrls.length;
-    const chapterId = buildChapterStorageId(item.id || item.url, resolvedMode);
-    const settings = isOriginal ? null : await getSettings();
+    if (totalPages < expectedPageCount) return { ok: false, fallbackToTab: true };
+    const settings = isOriginal ? null : { ...await getSettings() };
+    if (settings && job.toLang) settings[PREFERENCE_KEY.TO_LANG] = job.toLang;
     const fromLang = isOriginal ? "" : settings?.[PREFERENCE_KEY.FROM_LANG] || "auto";
     const toLang = isOriginal ? "" : settings?.[PREFERENCE_KEY.TO_LANG] || "en";
+    const chapterId = buildChapterStorageId(item.id || item.url, resolvedMode, toLang);
     const useLlm = !isOriginal && (settings?.[PREFERENCE_KEY.ENGINE_MODE] || "local") === "byok";
     const siteHost = job.siteHost || (() => {
       try {
@@ -238,6 +246,7 @@ export function createHeadlessChapterRunner({
 
     let savedCount = savedSet.size;
     await saveChapterStart({
+      resumeManifest: { pageUrls, referer: discovery.referer || item.url },
       id: chapterId,
       mode: resolvedMode,
       title: job.seriesTitle || "Untitled",
@@ -277,40 +286,37 @@ export function createHeadlessChapterRunner({
     signal?.addEventListener("abort", onParentAbort, { once: true });
     if (signal?.aborted) chapterAbort.abort();
 
-    // Prefetch up to PREFETCH_AHEAD upcoming page images so network download overlaps OCR/translate.
-    const prefetchedImages = new Map();
-    const queuePrefetch = (fromPos) => {
-      if (runSignal.aborted) return;
-      const limit = Math.min(missingIndices.length, fromPos + 1 + PREFETCH_AHEAD);
-      for (let k = fromPos; k < limit; k += 1) {
-        const idx = missingIndices[k];
-        if (prefetchedImages.has(idx)) continue;
-        const pUrl = pageUrls[idx];
-        const task = Promise.resolve()
-          .then(() => fetchImageAsDataUrl(pUrl, discovery.referer || item.url))
-          .catch((err) => ({ __prefetchError: err }));
-        prefetchedImages.set(idx, task);
-      }
-    };
-
-    const fetchPageDataUrl = async (pageIndex, pageUrl, forceFresh = false) => {
-      if (!forceFresh && prefetchedImages.has(pageIndex)) {
-        const cached = prefetchedImages.get(pageIndex);
-        prefetchedImages.delete(pageIndex);
-        const val = await raceWithAbort(cached, runSignal);
-        if (val && typeof val === "object" && "__prefetchError" in val) {
-          throw val.__prefetchError;
+    // Serialize CDN requests (including cooldowns), while the two local workers
+    // can still overlap image processing with the next download.
+    let imageQueue = Promise.resolve();
+    let firstImage = true;
+    const fetchPageDataUrl = (pageUrl, pageIndex) => {
+      imageQueue = imageQueue.then(async () => {
+        if (!firstImage) await sleepFn(DOWNLOAD_PACE_LOCAL_MS, runSignal);
+        firstImage = false;
+        for (let attempt = 0; ; attempt += 1) {
+          if (runSignal.aborted) throw abortError();
+          try {
+            return await raceWithAbort(fetchImageAsDataUrl(pageUrl, discovery.referer || item.url), runSignal);
+          } catch (err) {
+            if (err?.name === "AbortError" || runSignal.aborted) throw err;
+            if (attempt >= PAGE_MAX_RETRIES || (cached && !isRateLimitError(err))) {
+              const failure = new Error(`Page ${pageIndex + 1}/${totalPages}: ${err.message || err}`);
+              failure.fallbackToTab = true;
+              throw failure;
+            }
+            await sleepFn((isRateLimitError(err) ? 3000 : 1000) * 2 ** attempt, runSignal);
+          }
         }
-        return val;
-      }
-      return raceWithAbort(fetchImageAsDataUrl(pageUrl, discovery.referer || item.url), runSignal);
+      });
+      return imageQueue;
     };
 
     const runSinglePage = async (pos) => {
       if (runSignal.aborted) throw abortError();
       const pageIndex = missingIndices[pos];
       const pageUrl = pageUrls[pageIndex];
-      queuePrefetch(pos + 1);
+      const dataUrl = await fetchPageDataUrl(pageUrl, pageIndex);
 
       let pageResult = null;
       let pageBlob = null;
@@ -322,7 +328,6 @@ export function createHeadlessChapterRunner({
       for (let attempt = 0; attempt <= PAGE_MAX_RETRIES; attempt += 1) {
         if (runSignal.aborted) throw abortError();
         try {
-          const dataUrl = await fetchPageDataUrl(pageIndex, pageUrl, attempt > 0);
           if (runSignal.aborted) throw abortError();
 
           if (isOriginal) {
@@ -425,10 +430,8 @@ export function createHeadlessChapterRunner({
     };
 
     try {
-      queuePrefetch(0);
       if (useLlm || missingIndices.length <= 1) {
-        // LLM mode stays strictly sequential so dialogue context flows cleanly page-to-page,
-        // while image prefetching still overlaps network fetches ahead of OCR.
+        // Preserve dialogue context in LLM mode.
         for (let pos = 0; pos < missingIndices.length; pos += 1) {
           const outcome = await runSinglePage(pos);
           if (outcome.usedTranslate && pos + 1 < missingIndices.length) {
@@ -463,6 +466,8 @@ export function createHeadlessChapterRunner({
         if (firstError) throw firstError;
       }
 
+      if (runSignal.aborted) throw abortError();
+      onProgress({ phase: "verifying", completedPages: savedCount, pageCount: totalPages });
       await finalizeChapter(chapterId, { status: "complete", pageCount: totalPages });
       return {
         ok: true,
@@ -483,9 +488,15 @@ export function createHeadlessChapterRunner({
       } catch {
         // Ignore cleanup errors.
       }
+      if (cached && !isAbort && err?.fallbackToTab) {
+        await sleepFn(1000, signal);
+        return runChapter({ ...options, resumeManifest: null });
+      }
       return {
         ok: false,
         aborted: isAbort,
+        fallbackToTab: !isAbort && Boolean(err?.fallbackToTab),
+        errorCode: err?.message?.includes("Verification failed: missing page") ? "READER_STALLED" : "",
         status: savedCount >= 1 ? "partial" : "failed",
         mode: resolvedMode,
         completedPages: savedCount,
@@ -494,7 +505,7 @@ export function createHeadlessChapterRunner({
         headless: true,
       };
     } finally {
-      prefetchedImages.clear();
+      chapterAbort.abort();
       signal?.removeEventListener("abort", onParentAbort);
     }
   }

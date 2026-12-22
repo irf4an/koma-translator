@@ -15,6 +15,7 @@ import {
 } from "../src/background/batch-downloader.js";
 import {
   formatBatchErrorText,
+  formatBatchPhase,
   formatDownloadCta,
   formatRetryFailedCta,
 } from "../src/content/batch-drawer.js";
@@ -290,6 +291,9 @@ import { setUiLang, t } from "../src/shared/i18n.js";
 
   // Cancel test: stop mid-queue and close active tab.
   let cancelTabId = null;
+  let workerReady;
+  const workerAccepted = new Promise((resolve) => { workerReady = resolve; });
+  const cancelledIds = [];
   const cancelTabs = {
     async create({ url }) {
       cancelTabId = 200;
@@ -306,11 +310,15 @@ import { setUiLang, t } from "../src/shared/i18n.js";
     },
     onUpdated: { addListener() {}, removeListener() {} },
     async sendMessage(_tabId, msg) {
-      if (msg.type === MESSAGE.BATCH_RUN_CHAPTER) return { ok: true, accepted: true };
+      if (msg.type === MESSAGE.BATCH_RUN_CHAPTER) {
+        workerReady();
+        return { ok: true, accepted: true };
+      }
       return { ok: true };
     },
   };
   const cancelManager = createBatchManager({
+    deleteChapter: async (id) => { cancelledIds.push(id); return true; },
     getChapter: async () => null,
     getStorageStats: async () => ({ chapterCount: 0, totalBytes: 0 }),
     tabsApi: cancelTabs,
@@ -326,10 +334,43 @@ import { setUiLang, t } from "../src/shared/i18n.js";
       { id: "https://ex.com/c/2", url: "https://ex.com/c/2", number: 2, label: "Chapter 2" },
     ],
   });
+  await workerAccepted;
   const cancelledState = await cancelManager.cancelBatch();
   await cancelManager.waitForIdle();
+  assert.deepEqual(cancelledIds, ["https://ex.com/c/1"]);
   assert.equal(cancelledState.status, "cancelled");
+  assert.ok(cancelledState.finishedAt >= cancelledState.startedAt);
   assert.ok(cancelledState.items.every((it) => it.status === "cancelled"));
+}
+
+// Cancel waits for in-flight writes and discards only the active chapter and mode.
+for (const mode of ["translated", "original"]) {
+  const events = [];
+  let started;
+  const ready = new Promise((resolve) => { started = resolve; });
+  const manager = createBatchManager({
+    getChapter: async () => null,
+    runHeadlessChapter: async ({ signal }) => {
+      started();
+      await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+      await Promise.resolve();
+      events.push("last write");
+      return { aborted: true };
+    },
+    deleteChapter: async (id, options) => {
+      events.push([id, options]);
+      return true;
+    },
+  });
+  await manager.startBatch({
+    mode,
+    chapters: ["https://ex.com/c/1", "https://ex.com/c/2"].map((url) => ({ id: url, url })),
+  });
+  await ready;
+  await manager.cancelBatch();
+  await manager.waitForIdle();
+  const id = mode === "original" ? "https://ex.com/c/1::original" : "https://ex.com/c/1";
+  assert.deepEqual(events, ["last write", [id, { incompleteOnly: true }]]);
 }
 
 // 6. scanAllSeriesChapters: MangaFire-style SPA pagination collects all pages & restores page 1
@@ -653,6 +694,7 @@ import { setUiLang, t } from "../src/shared/i18n.js";
   });
 
   await origManager.startBatch({
+    startedAt: 123456,
     seriesTitle: "Mode Test",
     seriesUrl: "https://ex.com/title/mode",
     siteHost: "ex.com",
@@ -660,8 +702,12 @@ import { setUiLang, t } from "../src/shared/i18n.js";
     chapters: [{ id: "https://ex.com/ch/9", url: "https://ex.com/ch/9", number: 9, label: "Chapter 9" }],
   });
   await origManager.waitForIdle();
+  assert.equal(origManager.getState().startedAt, 123456);
+  assert.ok(origManager.getState().finishedAt >= 123456);
   assert.equal(origManager.getState().mode, "original");
-  assert.deepEqual(checkedIds, ["https://ex.com/ch/9::original"]);
+  assert.deepEqual(checkedIds, ["https://ex.com/ch/9::original", "https://ex.com/ch/9::original"]);
+  assert.equal(origManager.getState().failedCount, 1);
+  assert.match(origManager.getState().items[0].error, /Original download could not be verified/);
   assert.equal(runPayloads[0].chapterId, "https://ex.com/ch/9");
   assert.equal(runPayloads[0].mode, "original");
 
@@ -679,6 +725,9 @@ import { setUiLang, t } from "../src/shared/i18n.js";
     assert.equal(formatDownloadCta(5, "translated"), "Download 5 chapters");
     assert.equal(formatDownloadCta(1, "original"), "Download 1 original");
     assert.equal(formatDownloadCta(5, "original"), "Download 5 originals");
+    assert.equal(formatDownloadCta(1, "translated", 1), "Resume 1 chapter");
+    assert.equal(formatDownloadCta(2, "original", 2), "Resume 2 originals");
+    assert.equal(formatDownloadCta(3, "translated", 1), "Resume 1 + Download 2");
 
     setUiLang("id");
     assert.equal(formatDownloadCta(0, "translated"), "Unduh (0)");
@@ -686,12 +735,123 @@ import { setUiLang, t } from "../src/shared/i18n.js";
     assert.equal(formatDownloadCta(5, "translated"), "Unduh 5 chapter");
     assert.equal(formatDownloadCta(1, "original"), "Unduh 1 asli");
     assert.equal(formatDownloadCta(5, "original"), "Unduh 5 asli");
+    assert.equal(formatDownloadCta(1, "translated", 1), "Lanjutkan 1 chapter");
+    assert.equal(formatDownloadCta(1, "original", 1), "Lanjutkan 1 asli");
   } finally {
     setUiLang("auto");
   }
 }
 
-// 10. Single-tab reuse, collapsed "Koma Downloads" tab group, and clean close at batch end.
+// Recover two abandoned workers without removing a normal tab in the same group.
+{
+  const removed = [];
+  let busy = true;
+  const manager = createBatchManager({
+    tabGroupsApi: { query: async () => [1, 2].map((id) => ({ id, title: "Koma Downloads" })) },
+    tabsApi: {
+      query: async ({ groupId }) => [
+        { id: groupId * 10, groupId, title: "[Koma Downloading · Chapter 3] Test" },
+        { id: 99, groupId, title: "My reader" },
+      ],
+      remove: async (id) => {
+        if (busy) { busy = false; throw new Error("Tabs cannot be edited right now"); }
+        removed.push(id);
+      },
+    },
+    sleepFn: async () => {},
+  });
+  await manager.cleanupOrphanWorkers();
+  assert.deepEqual(removed, [10, 20]);
+}
+
+// A new MV3 worker must honor a late completion only for its registered tab.
+{
+  const removed = [];
+  const records = {};
+  const session = {
+    async set(values) { Object.assign(records, values); },
+    async get(key) { return { [key]: records[key] }; },
+    async remove(key) { delete records[key]; },
+  };
+  let ready;
+  const started = new Promise((resolve) => { ready = resolve; });
+  const tabsApi = {
+    async create() { return { id: 765 }; },
+    async remove(id) { removed.push(id); },
+    async sendMessage(id, msg) {
+      if (msg.type === MESSAGE.BATCH_RUN_CHAPTER) ready(msg.payload);
+      return { ok: true, accepted: true };
+    },
+  };
+  const options = { tabsApi, session, getChapter: async () => null };
+  const original = createBatchManager(options);
+  const url = "https://mangafire.to/read/test/en/ch-3";
+  await original.startBatch({ sourceTabId: 12, chapters: [{ id: url, url }] });
+  const final = { ...await started, final: true, ok: true, status: "complete" };
+  const restarted = createBatchManager(options);
+  await restarted.finishWorker(12, final);
+  await restarted.finishWorker(765, { ...final, jobId: "different" });
+  assert.deepEqual(removed, []);
+  await restarted.finishWorker(765, final);
+  await restarted.finishWorker(765, final);
+  assert.deepEqual(removed, [765]);
+  assert.deepEqual(records, {});
+  original.handleTabRemoved(765);
+  await original.waitForIdle();
+}
+
+// A stalled virtual reader restarts from saved pages, never with two workers.
+for (const results of [[55, 66], [55, 55, 55, 55, 55, 55], [55, 60, 61, 66], [65, 66]]) {
+  const url = "https://mangafire.to/title/fixture/chapter/ireland";
+  const events = [];
+  const waits = [];
+  let saved = 0;
+  let runs = 0;
+  const manager = createBatchManager({
+    getChapter: async () => saved ? { completedPages: saved, pageCount: 66, status: "partial" } : null,
+    sleepFn: async ms => {
+      const item = manager.getState().items[0];
+      assert.equal(item.phase, "recovering");
+      assert.equal(item.recovery.attempt, waits.length + 1);
+      assert.equal(item.recovery.timedOut, results[0] === 65);
+      if (!item.recovery.timedOut) assert.equal(item.recovery.page, 8);
+      waits.push(ms);
+    },
+    inactivityTimeoutMs: 20,
+    tabsApi: {
+      async create({active}) {
+        assert.equal(active, false);
+        events.push("open");
+        return {id: ++runs, status: "complete"};
+      },
+      async get(id) { return {id, status: "complete"}; },
+      async remove() { events.push("close"); },
+      async query() { return []; },
+      async sendMessage(id, msg) {
+        if (msg.type === MESSAGE.BATCH_RUN_CHAPTER) {
+          events.push(manager.getState().items[0].completedPages);
+          saved = results[id - 1] || 66;
+          if (results[0] === 65 && id === 1) return {ok:true, accepted:true};
+          manager.handleWorkerProgress(id, {
+            ...msg.payload, final: true, ok: saved === 66, completedPages: saved, pageCount: 66,
+            status: saved === 66 ? "complete" : "partial",
+            errorCode: saved === 66 ? "" : "READER_STALLED",
+            recoveryPage: 8,
+          });
+        }
+        return {ok: true, accepted: true};
+      },
+    },
+  });
+  await manager.startBatch({seriesUrl: url, sourceTabId: 100, chapters: [{id:url, url, label:"Ireland"}]});
+  await manager.waitForIdle();
+  assert.deepEqual(events, results.flatMap((_,i)=>["open", results[i-1] || 0, "close"]));
+  assert.deepEqual(waits, [1000,2000,4000,8000,16000].slice(0,results.length-1));
+  assert.equal(manager.getState().failedCount, saved === 66 ? 0 : 1);
+  assert.equal(manager.getState().completedCount, saved === 66 ? 1 : 0);
+}
+
+// 10. Single-tab reuse, expanded "Koma Downloads" tab group, and clean close at batch end.
 {
   const createdTabs = [];
   const navigatedUrls = [];
@@ -798,7 +958,7 @@ import { setUiLang, t } from "../src/shared/i18n.js";
     groupId: 40,
     title: WORKER_TAB_GROUP_TITLE,
     color: "grey",
-    collapsed: true,
+    collapsed: false,
   });
   assert.deepEqual(removedTabs, [700], "Single worker tab must be closed once at batch end");
   assert.ok(
@@ -806,6 +966,25 @@ import { setUiLang, t } from "../src/shared/i18n.js";
     "Must broadcast usingBackgroundTab: true while running on a tab",
   );
   assert.equal(broadcasts[broadcasts.length - 1].usingBackgroundTab, false);
+
+  const events = [];
+  const create = tabsApi.create;
+  tabsApi.create = async (opts) => {
+    const tab = await create(opts);
+    events.push("open " + tab.id);
+    return tab;
+  };
+  tabsApi.update = async (id, opts) => {
+    if (opts.url) throw new Error("Navigation interrupted");
+    return { id };
+  };
+  tabsApi.remove = async (id) => events.push("close " + id);
+  await manager.startBatch({
+    sourceTabId: 12, seriesUrl: "https://mangafire.to/title/reuse",
+    chapters: st.items.filter((item) => item.status === "done"),
+  });
+  await manager.waitForIdle();
+  assert.deepEqual(events, ["open 701", "close 701", "open 702", "close 702"]);
 }
 
 // 11. Orphan-tab guard: cancelling while tabsApi.create is in-flight immediately closes the late tab.
@@ -940,6 +1119,8 @@ import { setUiLang, t } from "../src/shared/i18n.js";
       t("batchErrorTabClosed"),
     );
     assert.equal(formatBatchErrorText({ error: "Rate limit" }), "Rate limit");
+    assert.equal(formatBatchPhase({recovery:{page:8,attempt:2,limit:5}}), "Recovering page 8 · Attempt 2/5");
+    assert.equal(formatBatchPhase({phase:"verifying"}), "Verifying pages");
     assert.equal(formatRetryFailedCta(1), "Retry 1 failed");
     assert.equal(formatRetryFailedCta(3), "Retry 3 failed");
     assert.equal(formatRetryFailedCta(0), "Retry failed");
@@ -950,6 +1131,7 @@ import { setUiLang, t } from "../src/shared/i18n.js";
       t("batchErrorTabClosed"),
     );
     assert.equal(formatRetryFailedCta(1), "Coba lagi 1 gagal");
+    assert.equal(formatBatchPhase({recovery:{page:8,attempt:2,limit:5}}), "Memulihkan halaman 8 · Percobaan 2/5");
     assert.equal(formatRetryFailedCta(3), "Coba lagi 3 gagal");
     assert.equal(formatRetryFailedCta(0), "Coba lagi yang gagal");
   } finally {

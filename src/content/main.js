@@ -147,7 +147,7 @@ async function writeCache(key, value) {
 }
 
 function abortActiveChapterDownload() {
-  state.downloader?.cancelDownload();
+  state.downloader?.cancelDownload({ discard: false });
 }
 
 function ensureDownloader() {
@@ -182,7 +182,7 @@ async function ensureBatchDrawer() {
   const downloader = ensureDownloader();
   if (!state.batchDrawer) {
     state.batchDrawer = createBatchDrawer(state.root, state.settings, {
-      onOpenLibrary: () => downloader.openLibrary(),
+      onOpenLibrary: (mode) => downloader.openLibrary(mode),
     });
   } else {
     state.batchDrawer.setTheme(state.settings[PREFERENCE_KEY.UI_THEME]);
@@ -271,7 +271,7 @@ async function ensureReady() {
       onOfflineRead: () => downloader.openReader(),
       onOfflineExportCbz: () => downloader.exportCbz(),
       onOfflineClear: () => downloader.clearChapter(),
-      onOpenLibrary: () => downloader.openLibrary(),
+      onOpenLibrary: () => downloader.openLibrary(state.viewMode),
     });
     downloader.refreshStatus();
   } else {
@@ -886,6 +886,7 @@ function drawOverlay(
     refining: Boolean(refinePromise),
     refinePromise: refinePromise || null,
     signature: signature || targetSignature(target),
+    toLang: settings[PREFERENCE_KEY.TO_LANG],
     renderMeta: { entries, sourceWidth, sourceHeight, inpaintDataUrl: activeInpaintUrl, restoredIndices },
     upgradeInpaint: async (nextDataUrl) => {
       if (!nextDataUrl || !container.isConnected) return;
@@ -1244,6 +1245,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           silentUnload: true,
           retryEmptyDiscovery: true,
           overrideChapterId: chapterId,
+          targetLanguage: payload.toLang,
           overrideMeta,
           mode,
           onProgress: (p) => {
@@ -1274,6 +1276,15 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 });
 
 chrome.storage.onChanged.addListener(async (changes, area) => {
+  if (changes[PREFERENCE_KEY.TO_LANG]) {
+    if (state.batchWorkerActive) return;
+    const code = changes[PREFERENCE_KEY.TO_LANG].newValue || (await getSettings())[PREFERENCE_KEY.TO_LANG];
+    state.batchDrawer?.setTargetLanguage(code);
+    if (state.batchDrawer?.isVisible() && Object.keys(changes).length === 1) {
+      if (state.settings) state.settings[PREFERENCE_KEY.TO_LANG] = code;
+      return;
+    }
+  }
   if (area === "local") {
     if (changes[PREFERENCE_KEY.BYOK_GLOSSARY] || changes[PREFERENCE_KEY.CUSTOM_SITES]) {
       const fresh = await getSettings();

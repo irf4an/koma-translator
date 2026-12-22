@@ -43,6 +43,21 @@ function writeProgressMap(map, storage = getDefaultStorage()) {
   } catch {}
 }
 
+export function migrateLanguageProgress(chapters, storage = getDefaultStorage()) {
+  const map = readProgressMap(storage);
+  let changed = false;
+  for (const { id, legacyId } of chapters) {
+    if (!legacyId || !map.chapters[legacyId]) continue;
+    map.chapters[id] ??= map.chapters[legacyId];
+    delete map.chapters[legacyId];
+    for (const entry of Object.values(map.series)) {
+      if (entry?.chapterId === legacyId) entry.chapterId = id;
+    }
+    changed = true;
+  }
+  if (changed) writeProgressMap(map, storage);
+}
+
 export function saveReadingProgress(
   { seriesKey = "", chapterId = "", pageIndex = 0, totalPages = 0 } = {},
   storage = getDefaultStorage(),

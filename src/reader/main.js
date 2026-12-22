@@ -1,4 +1,4 @@
-import { PREFERENCE_KEY } from "../shared/consts.js";
+import { PREFERENCE_KEY, TARGET_LANGS } from "../shared/consts.js";
 import { getSettings } from "../shared/storage.js";
 import { setUiLang, t, uiLang } from "../shared/i18n.js";
 import { normalizeUiTheme, UI_THEME_CSS } from "../shared/ui-theme.js";
@@ -18,6 +18,7 @@ import {
 import { buildCbzBlob, sanitizeCbzFilename } from "../shared/cbz.js";
 import { fetchBestSeriesMetadata } from "../shared/cover-fetcher.js";
 import {
+  chaptersForReading,
   findAdjacentChapters,
   groupChaptersBySeries,
   isChapterComplete,
@@ -30,6 +31,7 @@ import {
   formatShortChapterLabel,
   getChapterReadingProgress,
   getSeriesReadingProgress,
+  migrateLanguageProgress,
   migrateSeriesReadingProgress,
   saveReadingProgress,
 } from "./progress.js";
@@ -199,6 +201,7 @@ function localizedExtra(key, param = "") {
   if (key === "moreInLibrary") return isId ? "Lainnya di Pustaka" : "More in Library";
   if (key === "chapterSearchPlaceholder") return isId ? "Cari chapter…" : "Chapter no.";
   if (key === "continueReading") return isId ? "Lanjutkan" : "Continue";
+  if (key === "editionMissing") return isId ? "Versi ini belum tersimpan" : "This edition hasn't been saved";
   return key;
 }
 
@@ -559,7 +562,9 @@ function openClearAllConfirm() {
 }
 
 async function refreshLibraryData() {
+  const seq = state.routeSeq;
   const [chapters, stats] = await Promise.all([listChapters(), getStorageStats()]);
+  if (seq !== state.routeSeq) return;
   state.chapters = chapters;
   state.stats = stats;
   if (state.routeView === "series") {
@@ -707,7 +712,7 @@ function buildChapterListRow(chapter, series) {
   if (dateStr) metaParts.push(dateStr);
 
   const mode = normalizeChapterMode(chapter.mode);
-  const modeLabel = mode === "original" ? t("readerBadgeOriginal") : t("readerBadgeTranslated");
+  const modeLabel = editionLabel(mode, chapter.toLang);
   return el("div", { className: "chapter-row" }, [
     el("div", { className: "chapter-row-info" }, [
       el("div", { className: "chapter-row-title-line" }, [
@@ -924,7 +929,10 @@ function mountSeriesDetailShell() {
     ]);
   }
 
-  const firstChapter = series.chapters[0];
+  const requestedMode = new URLSearchParams(location.search).get("downloadMode");
+  const target = new URLSearchParams(location.search).get("toLang");
+  const readingChapters = chaptersForReading(series.chapters, requestedMode, target);
+  const firstChapter = readingChapters[0];
   const meta =
     state.activeSeriesMeta && state.activeSeriesMeta.key === series.key
       ? state.activeSeriesMeta
@@ -1080,7 +1088,9 @@ function mountSeriesDetailShell() {
   }
 
   // Actions row keeps Read/Continue only (no Change Cover, no Bookmark, no 3 extra icons, no Share row).
-  const resumeInfo = getSeriesReadingProgress(series);
+  const resumeInfo = getSeriesReadingProgress({ ...series, chapters: readingChapters });
+  const actionMode = resumeInfo?.chapter.mode || firstChapter?.mode || requestedMode;
+  const edition = editionLabel(actionMode, resumeInfo?.chapter.toLang || firstChapter?.toLang || target);
   let primaryCtaBtn = null;
   if (resumeInfo) {
     const chShort = formatShortChapterLabel(resumeInfo.chapter.chapterLabel);
@@ -1098,7 +1108,7 @@ function mountSeriesDetailShell() {
       [
         el("span", { className: "btn-continue-main" }, [
           svgIcon(ICON.book),
-          el("span", {}, localizedExtra("continueReading")),
+          el("span", {}, `${localizedExtra("continueReading")} · ${edition}`),
         ]),
         chShort ? el("span", { className: "btn-continue-ch" }, chShort) : null,
       ],
@@ -1117,13 +1127,16 @@ function mountSeriesDetailShell() {
           "span",
           {},
           firstChapter.chapterLabel
-            ? `${t("offlineRead")} · ${firstChapter.chapterLabel}`
-            : t("offlineRead"),
+            ? `${t("offlineRead")} · ${edition} · ${firstChapter.chapterLabel}`
+            : `${t("offlineRead")} · ${edition}`,
         ),
       ],
     );
   }
 
+  if (!firstChapter && requestedMode) {
+    primaryCtaBtn = el("span", {}, `${edition} · ${localizedExtra("editionMissing")}`);
+  }
   const ctaRow = primaryCtaBtn
     ? el("div", { className: "series-hero-cta" }, [primaryCtaBtn])
     : null;
@@ -1944,6 +1957,12 @@ function handleKeyDown(event) {
 
 /* ---------- Routing & Lifecycle ---------- */
 
+function editionLabel(mode, target) {
+  if (mode === "original") return t("readerBadgeOriginal");
+  const language = TARGET_LANGS.find(([code]) => code === target)?.[1];
+  return [t("readerBadgeTranslated"), language].filter(Boolean).join(" · ");
+}
+
 async function renderRoute() {
   const loadSeq = ++state.routeSeq;
   const route = parseRoute();
@@ -1967,6 +1986,9 @@ async function renderRoute() {
     ]);
     if (loadSeq !== state.routeSeq) return;
 
+    migrateLanguageProgress(allChapters);
+    const migrated = !data && allChapters.find((ch) => ch.legacyId === route.chapterId);
+    if (migrated) return navigateToChapter(migrated.id);
     state.chapters = allChapters;
     if (data && data.chapter) {
       state.activeChapter = data.chapter;
@@ -1989,6 +2011,7 @@ async function renderRoute() {
   const [chapters, stats] = await Promise.all([listChapters(), getStorageStats()]);
   if (loadSeq !== state.routeSeq) return;
 
+  migrateLanguageProgress(chapters);
   state.chapters = chapters;
   state.stats = stats;
 
@@ -2099,6 +2122,8 @@ async function init() {
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") {
       persistCurrentReaderProgress();
+    } else if (state.routeView !== "reader" && !state.editingChapterId && !state.editingSeriesTitle) {
+      void refreshLibraryData();
     }
   });
 

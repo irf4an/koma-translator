@@ -18,6 +18,35 @@ const TAB_LOAD_TIMEOUT_MS = 15000;
 const HANDSHAKE_RETRY_MS = 700;
 const HANDSHAKE_MAX_MS = 18000;
 const INACTIVITY_TIMEOUT_MS = 180000;
+const MAX_RECOVERY_ATTEMPTS = 5;
+
+// Runs only in the temporary MangaFire reader. Chrome suspends animation
+// frames in hidden tabs, including frames used to mount the next reader page.
+export function enableHiddenReaderFrames() {
+  if (!document.hidden || !/(^|\.)mangafire\.to$/i.test(location.hostname)) return;
+  const request = window.requestAnimationFrame;
+  const cancel = window.cancelAnimationFrame;
+  const timers = new Map();
+  let nextId = -1;
+  window.requestAnimationFrame = (callback) => {
+    if (!document.hidden) return request.call(window, callback);
+    const id = nextId--;
+    timers.set(id, setTimeout(() => {
+      timers.delete(id);
+      callback(performance.now());
+    }, 32));
+    return id;
+  };
+  window.cancelAnimationFrame = (id) => {
+    if (!timers.has(id)) return cancel.call(window, id);
+    clearTimeout(timers.get(id));
+    timers.delete(id);
+  };
+  document.addEventListener("visibilitychange", () => {
+    window.requestAnimationFrame = request;
+    window.cancelAnimationFrame = cancel;
+  }, { once: true });
+}
 
 function defaultSleep(ms, signal) {
   return new Promise((resolve) => {
@@ -46,10 +75,13 @@ function isChapterAlreadyComplete(record) {
 
 export function createBatchManager({
   getChapter,
+  deleteChapter,
   getStorageStats = async () => ({ chapterCount: 0, totalBytes: 0 }),
   runHeadlessChapter = null,
   tabsApi = globalThis.chrome?.tabs,
   tabGroupsApi = globalThis.chrome?.tabGroups,
+  session = globalThis.chrome?.storage?.session,
+  scripting = globalThis.chrome?.scripting,
   sleepFn = defaultSleep,
   interChapterDelayMs = INTER_CHAPTER_DELAY_MS,
   tabLoadTimeoutMs = TAB_LOAD_TIMEOUT_MS,
@@ -58,9 +90,43 @@ export function createBatchManager({
   inactivityTimeoutMs = INACTIVITY_TIMEOUT_MS,
 } = {}) {
   let activeJob = null;
+  let startQueue = Promise.resolve();
+
+  // A service worker restart loses activeJob. Require both extension-specific
+  // markers, never remove an entire group or unrelated tabs moved into it.
+  async function cleanupOrphanWorkers() {
+    if (!tabGroupsApi?.query || !tabsApi?.query || !tabsApi?.remove) return;
+    const groups = await tabGroupsApi.query({ title: WORKER_TAB_GROUP_TITLE }).catch(() => []);
+    for (const group of groups) {
+      if (group.title !== WORKER_TAB_GROUP_TITLE) continue;
+      const tabs = await tabsApi.query({ groupId: group.id }).catch(() => []);
+      for (const tab of tabs) {
+        if (tab.id === activeJob?.workerTabId || tab.groupId !== group.id ||
+            !/^\[Koma Downloading(?: · .*?)?\]/.test(tab.title || "")) continue;
+        await closeWorkerTab({}, tab.id);
+      }
+    }
+  }
   let currentWaiter = null;
   let jobCounter = 0;
   const closingTabIds = new Set();
+  const workerKey = (id) => `koma.download.worker.${id}`;
+
+  // The content script can outlive the MV3 service worker that opened its tab.
+  async function finishWorker(tabId, payload) {
+    const job = activeJob;
+    if (handleWorkerProgress(tabId, payload)) {
+      // Keep the final message alive through tab removal and the last broadcast.
+      if (job.currentIndex === job.items.length - 1) await job.promise;
+      return;
+    }
+    if (!Number.isInteger(tabId) || !payload.jobId || !payload.chapterId) return;
+    const key = workerKey(tabId);
+    const owner = (await session?.get(key).catch(() => null))?.[key];
+    if (owner?.jobId !== payload.jobId || owner.chapterId !== payload.chapterId ||
+        activeJob?.workerTabId === tabId) return;
+    await closeWorkerTab({}, tabId);
+  }
 
   function snapshotJob(job = activeJob, stats = null) {
     if (!job) {
@@ -83,11 +149,14 @@ export function createBatchManager({
     }
     return {
       jobId: job.jobId,
+      startedAt: job.startedAt,
+      finishedAt: job.finishedAt,
       status: job.status,
       seriesTitle: job.seriesTitle,
       seriesUrl: job.seriesUrl,
       siteHost: job.siteHost,
       mode: job.mode || "translated",
+      toLang: job.toLang,
       currentIndex: job.currentIndex,
       completedCount: job.completedCount,
       failedCount: job.failedCount,
@@ -278,7 +347,8 @@ export function createBatchManager({
           await tabGroupsApi.update(groupId, {
             title: WORKER_TAB_GROUP_TITLE,
             color: "grey",
-            collapsed: true,
+            // Keep the inactive reader runnable in browsers that freeze collapsed groups.
+            collapsed: false,
           });
         }
       }
@@ -296,7 +366,10 @@ export function createBatchManager({
         jobId: job.jobId,
         chapterId: item.id,
         mode: job.mode || "translated",
+        toLang: job.toLang,
         overrideMeta: {
+          expectedPageCount: item.pageCount || 0,
+          deferredPages: item.recovery?.deferredPages,
           title: job.seriesTitle,
           chapterLabel: item.label,
           pageCoverUrl: job.seriesCoverUrl || "",
@@ -326,18 +399,39 @@ export function createBatchManager({
   function createChapterWaiter(job, tabId, item, tabAbortController = null) {
     let settleFn = null;
     let inactivityTimer = null;
+    let progressTimer = null;
+    let highWater = item.completedPages;
+    const timeout = () => {
+      if (currentWaiter?.resolve === settleFn) {
+        settleFn({ ok: false, errorCode: "WORKER_TIMEOUT", error: "Chapter timed out" });
+      }
+    };
+    // Messages from a looping reader must not keep the chapter alive forever.
+    const trackProgress = (completed) => {
+      if (progressTimer && !(completed > highWater)) return;
+      highWater = completed;
+      clearTimeout(progressTimer);
+      progressTimer = setTimeout(timeout, inactivityTimeoutMs * 2);
+    };
+    // An MV3 worker can go idle before the chapter timeout or a slow OCR reply.
+    // Check the tab without activating it. This does not reset the progress deadline.
+    const tabCheck = setInterval(() => {
+      tabsApi.get?.(tabId)?.catch(() => {
+        if (currentWaiter?.resolve === settleFn) {
+          settleFn({ ok: false, error: "Chapter tab closed" });
+        }
+      });
+    }, 20000);
 
     const resetTimer = () => {
       if (inactivityTimer) clearTimeout(inactivityTimer);
-      inactivityTimer = setTimeout(() => {
-        if (currentWaiter?.tabId === tabId && currentWaiter?.jobId === job.jobId) {
-          settleFn?.({ ok: false, error: "Chapter timed out" });
-        }
-      }, inactivityTimeoutMs);
+      inactivityTimer = setTimeout(timeout, inactivityTimeoutMs);
     };
 
     const promise = new Promise((resolve) => {
       settleFn = (result) => {
+        clearInterval(tabCheck);
+        clearTimeout(progressTimer);
         if (inactivityTimer) {
           clearTimeout(inactivityTimer);
           inactivityTimer = null;
@@ -348,6 +442,7 @@ export function createBatchManager({
         resolve(result);
       };
       resetTimer();
+      trackProgress(highWater);
     });
 
     currentWaiter = {
@@ -357,6 +452,7 @@ export function createBatchManager({
       tabClosed: false,
       onTabClosed: () => tabAbortController?.abort(),
       resetTimer,
+      trackProgress,
       resolve: settleFn,
     };
 
@@ -374,9 +470,16 @@ export function createBatchManager({
     if (!tabsApi?.remove) return;
     closingTabIds.add(tabId);
     try {
-      await tabsApi.remove(tabId);
-    } catch {
-      // Tab may already be closed.
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          await tabsApi.remove(tabId);
+          await session?.remove(workerKey(tabId)).catch(() => {});
+          break;
+        } catch (err) {
+          if (/no tab with id|invalid tab id/i.test(err?.message || "")) break;
+          if (attempt < 2) await sleepFn(150 * (attempt + 1));
+        }
+      }
     } finally {
       closingTabIds.delete(tabId);
     }
@@ -394,11 +497,12 @@ export function createBatchManager({
         // Auto-skip already complete chapters in IndexedDB.
         let existing = null;
         try {
-          existing = await getChapter(buildChapterStorageId(item.id, job.mode));
+          existing = await getChapter(buildChapterStorageId(item.id, job.mode, job.toLang));
         } catch {
           existing = null;
         }
-        if (isChapterAlreadyComplete(existing)) {
+        if (job.cancelled) break;
+        if (isChapterAlreadyComplete(existing) && (job.mode !== "original" || existing.mode === "original")) {
           item.status = "skipped";
           item.completedPages = Number(existing.completedPages) || Number(existing.pageCount) || 0;
           item.pageCount = Number(existing.pageCount) || item.completedPages;
@@ -409,25 +513,39 @@ export function createBatchManager({
         }
 
         item.status = "downloading";
-        item.phase = "scanning";
+        item.pageCount = Number(existing?.pageCount) || 0;
+        item.completedPages = Number(existing?.completedPages) || 0;
+        item.phase = item.completedPages ? "resuming" : "scanning";
         item.error = "";
         item.errorCode = "";
         await broadcast(job);
+        if (job.cancelled) break;
 
         let workerTabId = null;
         let chapterResult = { ok: false, error: "Unknown error" };
         let handledHeadless = false;
 
         // Fast path: download and translate headlessly in background + offscreen with zero tabs.
-        if (typeof runHeadlessChapter === "function") {
+        if (!item.recovery && typeof runHeadlessChapter === "function") {
+          const deadline = new AbortController();
+          const signal = AbortSignal.any([job.abortController.signal, deadline.signal]);
+          let timer;
+          const arm = () => {
+            clearTimeout(timer);
+            timer = setTimeout(() => deadline.abort(), inactivityTimeoutMs);
+          };
+          arm();
           try {
-            const headlessRes = await runHeadlessChapter({
+            job.headlessTask = runHeadlessChapter({
+              resumeManifest: existing?.completedPages ? existing.resumeManifest : null,
+              expectedPageCount: item.pageCount,
               job,
               item,
               mode: job.mode,
-              signal: job.abortController.signal,
+              signal,
               onProgress: (p = {}) => {
-                if (job.cancelled || job.abortController.signal.aborted) return;
+                if (signal.aborted) return;
+                if (p.completedPages > item.completedPages) arm();
                 item.status = "downloading";
                 if (p.phase) item.phase = String(p.phase);
                 if (typeof p.completedPages === "number") item.completedPages = p.completedPages;
@@ -436,6 +554,7 @@ export function createBatchManager({
                 void broadcast(job, { includeStats: Boolean(p.includeStats) });
               },
             });
+            const headlessRes = await job.headlessTask;
             if (headlessRes && !headlessRes.fallbackToTab) {
               chapterResult = headlessRes;
               handledHeadless = true;
@@ -446,9 +565,17 @@ export function createBatchManager({
               handledHeadless = true;
             }
             // Otherwise fall through seamlessly to background tab worker.
+          } finally {
+            clearTimeout(timer);
+            if (deadline.signal.aborted && !job.cancelled) {
+              chapterResult = { ok: false, errorCode: "WORKER_TIMEOUT", error: "Chapter timed out" };
+              handledHeadless = true;
+            }
+            job.headlessTask = null;
           }
         }
 
+        if (job.cancelled) break;
         // Automatic fallback: reuse 1 grouped background tab for JS/canvas/XOR SPA readers (e.g. MangaFire, MANGA Plus).
         if (handledHeadless) {
           job.usingBackgroundTab = false;
@@ -496,9 +623,7 @@ export function createBatchManager({
                   }
                   waiterPromise = null;
                   if (job.workerTabId === candidateId) {
-                    job.workerTabId = null;
-                    job.workerGroupId = null;
-                    job.workerLastUrl = "";
+                    await closeWorkerTab(job, candidateId);
                   }
                 }
               }
@@ -562,9 +687,19 @@ export function createBatchManager({
               } else if (tabClosedDuringLoad) {
                 chapterResult = await waiterPromise;
               } else {
-                item.phase = "scanning";
+                item.phase = item.completedPages ? "resuming" : "scanning";
                 await broadcast(job);
 
+                await session?.set({
+                  [workerKey(workerTabId)]: { jobId: job.jobId, chapterId: item.id },
+                }).catch(() => {});
+                if (scripting?.executeScript && /^https:\/\/(?:[a-z0-9-]+\.)*mangafire\.to\//i.test(item.url)) {
+                  await scripting.executeScript({
+                    target: { tabId: workerTabId },
+                    world: "MAIN",
+                    func: enableHiddenReaderFrames,
+                  }).catch(() => {});
+                }
                 const ack = await sendRunChapterWithRetry(
                   job,
                   workerTabId,
@@ -603,18 +738,51 @@ export function createBatchManager({
             }
             if (
               typeof workerTabId === "number" &&
-              (shouldRecycleTab || job.cancelled || job.abortController.signal.aborted)
+              (shouldRecycleTab || !chapterResult.ok || i === job.items.length - 1 ||
+                job.cancelled || job.abortController.signal.aborted)
             ) {
               await closeWorkerTab(job, workerTabId);
             }
           }
         }
 
+        // A worker may be running an older content script. Its success response
+        // alone cannot establish that it saved the requested original.
+        if (!job.cancelled && job.mode === "original" && chapterResult.ok) {
+          const id = buildChapterStorageId(item.id, job.mode, job.toLang);
+          const stored = await getChapter(id).catch(() => null);
+          if (stored?.id !== id || stored.mode !== "original" || !isChapterAlreadyComplete(stored)) {
+            chapterResult = {
+              ok: false,
+              error: "Original download could not be verified in the library. Refresh the chapter and retry Original.",
+            };
+          }
+        }
         if (job.cancelled || chapterResult.aborted) {
           item.status = "cancelled";
           item.phase = "";
           break;
         }
+
+        // The old worker has finalized its partial and closed. Re-read IndexedDB
+        // on the same queue item so gaps are filled even for non-contiguous saves.
+        const attempt = (item.recovery?.attempt || 0) + 1;
+        if (!chapterResult.ok && attempt <= MAX_RECOVERY_ATTEMPTS &&
+            ["READER_STALLED", "WORKER_TIMEOUT"].includes(chapterResult.errorCode)) {
+          item.completedPages = chapterResult.completedPages || item.completedPages;
+          item.pageCount = chapterResult.pageCount || item.pageCount;
+          item.recovery = {
+            attempt, limit: MAX_RECOVERY_ATTEMPTS, page: chapterResult.recoveryPage || 0,
+            timedOut: chapterResult.errorCode === "WORKER_TIMEOUT",
+            deferredPages: chapterResult.deferredPages,
+          };
+          item.phase = "recovering";
+          await broadcast(job);
+          await sleepFn(1000 * 2 ** (attempt - 1), job.abortController.signal);
+          i -= 1;
+          continue;
+        }
+        item.recovery = null;
 
         if (chapterResult.ok && chapterResult.status === "complete") {
           item.status = "done";
@@ -648,6 +816,7 @@ export function createBatchManager({
         }
       }
 
+      job.finishedAt ??= Date.now();
       if (job.cancelled) {
         for (const item of job.items) {
           if (item.status === "queued" || item.status === "downloading") {
@@ -674,12 +843,23 @@ export function createBatchManager({
     }
   }
 
-  async function cancelBatch() {
+  async function cancelBatch({ discard = true } = {}) {
     const job = activeJob;
+    if (job?.cancelling) return job.cancelling;
     if (!job || job.status !== "running") {
       return snapshotJob(job);
     }
+    job.cancelling = stopBatch(job, discard).finally(() => { job.cancelling = null; });
+    return job.cancelling;
+  }
+
+  async function stopBatch(job, discard) {
+    const current = job.items[job.currentIndex];
+    const discardId = discard && current?.status === "downloading"
+      ? buildChapterStorageId(current.id, job.mode, job.toLang)
+      : null;
     job.cancelled = true;
+    job.finishedAt = Date.now();
     job.status = "cancelled";
     job.phase = "";
     job.usingBackgroundTab = false;
@@ -711,22 +891,41 @@ export function createBatchManager({
       await closeWorkerTab(job, tabToClose);
     }
 
+    // The headless runner can still be committing the last page or finalizing
+    // partial progress. A worker tab, in contrast, may already have been closed.
+    if (discardId && deleteChapter) {
+      await job.headlessTask?.catch(() => {});
+      const removed = await deleteChapter(discardId, { incompleteOnly: true });
+      if (removed) current.completedPages = 0;
+    }
     await broadcast(job, { includeStats: true });
     return snapshotJob(job);
   }
 
-  async function startBatch({
+  function startBatch(options) {
+    const pending = startQueue.then(() => beginBatch(options));
+    startQueue = pending.catch(() => {});
+    return pending;
+  }
+
+  async function beginBatch({
+    startedAt = Date.now(),
     seriesTitle = "",
     seriesUrl = "",
     seriesCoverUrl = "",
     siteHost = "",
     chapters = [],
     mode = "translated",
+    toLang = "",
     sourceTabId = null,
   } = {}) {
-    if (activeJob && activeJob.status === "running") {
-      await cancelBatch();
+    if (activeJob?.cancelling) {
+      await activeJob.cancelling;
+    } else if (activeJob?.status === "running") {
+      await cancelBatch({ discard: false });
     }
+    await activeJob?.promise?.catch(() => {});
+    await cleanupOrphanWorkers();
 
     const normalizedChapters = Array.isArray(chapters)
       ? chapters
@@ -752,12 +951,15 @@ export function createBatchManager({
     jobCounter += 1;
     const job = {
       jobId: `batch-${Date.now()}-${jobCounter}`,
+      startedAt: Number.isFinite(startedAt) && startedAt > 0 ? Math.min(startedAt, Date.now()) : Date.now(),
+      finishedAt: null,
       status: "running",
       seriesTitle: String(seriesTitle || "Untitled").trim(),
       seriesUrl: normalizeChapterId(seriesUrl),
       seriesCoverUrl: String(seriesCoverUrl || ""),
       siteHost: String(siteHost || ""),
       mode: normalizeChapterMode(mode),
+      toLang: mode === "original" ? "" : toLang,
       sourceTabId,
       currentIndex: -1,
       completedCount: 0,
@@ -791,6 +993,7 @@ export function createBatchManager({
 
     if (currentWaiter && currentWaiter.chapterId === item.id) {
       currentWaiter.resetTimer();
+      currentWaiter.trackProgress(payload.completedPages);
     }
 
     if (payload.final) {
@@ -801,6 +1004,9 @@ export function createBatchManager({
           completedPages: Number(payload.completedPages) || 0,
           pageCount: Number(payload.pageCount) || 0,
           error: payload.error || "",
+          errorCode: payload.errorCode || "",
+          recoveryPage: Number(payload.recoveryPage) || 0,
+          deferredPages: payload.deferredPages,
           aborted: Boolean(payload.aborted),
         });
       }
@@ -809,6 +1015,9 @@ export function createBatchManager({
 
     item.status = "downloading";
     if (payload.phase) item.phase = String(payload.phase);
+    if (item.recovery && payload.completedPages > item.completedPages) {
+      item.recovery = { ...item.recovery, resumed: true };
+    }
     if (typeof payload.completedPages === "number") item.completedPages = payload.completedPages;
     if (typeof payload.pageCount === "number") item.pageCount = payload.pageCount;
     if (payload.error) item.error = String(payload.error);
@@ -846,9 +1055,11 @@ export function createBatchManager({
 
   return {
     startBatch,
+    cleanupOrphanWorkers,
     cancelBatch,
     getState: () => snapshotJob(activeJob),
     handleWorkerProgress,
+    finishWorker,
     handleTabRemoved,
     touchWorkerActivity,
     waitForIdle: () => activeJob?.promise || Promise.resolve(),

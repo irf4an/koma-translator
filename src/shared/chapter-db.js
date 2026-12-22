@@ -1,5 +1,6 @@
 const DB_NAME = "koma-offline-chapters";
-const DB_VERSION = 2;
+const DB_VERSION = 3;
+const TARGET_SUFFIX = /::translated:([a-z]{2,3}(?:-[a-z]+)?)$/i;
 const CHAPTERS_STORE = "chapters";
 const PAGES_STORE = "pages";
 const SERIES_META_STORE = "seriesMeta";
@@ -33,7 +34,7 @@ export function stripChapterModeSuffix(chapterId) {
   if (raw.endsWith(ORIGINAL_ID_SUFFIX)) {
     return raw.slice(0, -ORIGINAL_ID_SUFFIX.length);
   }
-  return raw;
+  return raw.replace(TARGET_SUFFIX, "");
 }
 
 function inferModeFromId(chapterId) {
@@ -58,8 +59,7 @@ function safeHostOf(urlString) {
 export function normalizeChapterId(urlString) {
   const raw = String(urlString || "").trim();
   if (!raw) return "";
-  const isOriginal = raw.endsWith(ORIGINAL_ID_SUFFIX);
-  const baseRaw = isOriginal ? raw.slice(0, -ORIGINAL_ID_SUFFIX.length) : raw;
+  const baseRaw = stripChapterModeSuffix(raw);
   if (!baseRaw) return "";
   let normalized;
   try {
@@ -78,13 +78,41 @@ export function normalizeChapterId(urlString) {
     }
   }
   if (!normalized) return "";
-  return isOriginal ? `${normalized}${ORIGINAL_ID_SUFFIX}` : normalized;
+  return normalized + raw.slice(baseRaw.length);
 }
 
-export function buildChapterStorageId(urlOrId, mode = "translated") {
+export function buildChapterStorageId(urlOrId, mode = "translated", toLang = "") {
   const base = normalizeChapterId(stripChapterModeSuffix(urlOrId));
   if (!base) return "";
-  return normalizeChapterMode(mode) === "original" ? `${base}${ORIGINAL_ID_SUFFIX}` : base;
+  if (normalizeChapterMode(mode) === "original") return base + ORIGINAL_ID_SUFFIX;
+  const target = toLang || String(urlOrId).match(TARGET_SUFFIX)?.[1];
+  return target ? `${base}::translated:${target}` : base;
+}
+
+// Re-key legacy chapters and their page blobs in the same upgrade transaction.
+// Entries without a known target stay readable under their old IDs.
+function migrateTranslatedChapters(tx) {
+  const chapters = tx.objectStore(CHAPTERS_STORE);
+  const pages = tx.objectStore(PAGES_STORE);
+  chapters.openCursor().onsuccess = ({ target }) => {
+    const cursor = target.result;
+    if (!cursor) return;
+    const record = cursor.value;
+    if (/^[a-z]{2,3}(?:-[a-z]+)?$/i.test(record.toLang || "") &&
+        record.mode !== "original" && stripChapterModeSuffix(record.id) === record.id) {
+      const id = buildChapterStorageId(record.id, "translated", record.toLang);
+      chapters.add({ ...record, id, legacyId: record.id });
+      cursor.delete();
+      pages.index("chapterId").openCursor(record.id).onsuccess = (event) => {
+        const page = event.target.result;
+        if (!page) return;
+        pages.add({ ...page.value, chapterId: id, key: `${id}#${page.value.pageIndex}` });
+        page.delete();
+        page.continue();
+      };
+    }
+    cursor.continue();
+  };
 }
 
 export function openChapterDb() {
@@ -101,7 +129,7 @@ export function openChapterDb() {
   const openPromise = new Promise((resolve, reject) => {
     const req = idb.open(DB_NAME, DB_VERSION);
 
-    req.onupgradeneeded = () => {
+    req.onupgradeneeded = (event) => {
       const db = req.result;
       if (!db.objectStoreNames.contains(CHAPTERS_STORE)) {
         const chapters = db.createObjectStore(CHAPTERS_STORE, { keyPath: "id" });
@@ -114,6 +142,7 @@ export function openChapterDb() {
       if (!db.objectStoreNames.contains(SERIES_META_STORE)) {
         db.createObjectStore(SERIES_META_STORE, { keyPath: "key" });
       }
+      if (event.oldVersion > 0) migrateTranslatedChapters(req.transaction);
     };
 
     req.onsuccess = () => {
@@ -144,6 +173,7 @@ export function openChapterDb() {
 }
 
 export async function saveChapterStart({
+  resumeManifest = null,
   id,
   title,
   chapterLabel,
@@ -158,7 +188,7 @@ export async function saveChapterStart({
     mode !== undefined && mode !== null
       ? normalizeChapterMode(mode)
       : inferModeFromId(id);
-  const chapterId = buildChapterStorageId(id || sourceUrl || "", requestedMode);
+  const chapterId = buildChapterStorageId(id || sourceUrl || "", requestedMode, toLang);
   if (!chapterId) {
     throw new Error("saveChapterStart requires a valid id or sourceUrl");
   }
@@ -196,7 +226,7 @@ export async function saveChapterStart({
       ? toLang !== undefined
         ? String(toLang)
         : String(existing?.toLang ?? "")
-      : String(toLang || existing?.toLang || "en");
+      : String(toLang || chapterId.match(TARGET_SUFFIX)?.[1] || existing?.toLang || "en");
 
   const record = existing
     ? {
@@ -235,6 +265,7 @@ export async function saveChapterStart({
         updatedAt: now,
       };
 
+  record.resumeManifest = resumeManifest;
   await reqToPromise(store.put(record));
   await done;
   return record;
@@ -256,7 +287,7 @@ export async function saveChapterPage({
   if (!Number.isInteger(pageIndex) || pageIndex < 0) {
     throw new Error("saveChapterPage requires a non-negative integer pageIndex");
   }
-  if (!blob || typeof blob.size !== "number") {
+  if (!blob || typeof blob.size !== "number" || !blob.size) {
     throw new Error("saveChapterPage requires a valid Blob");
   }
 
@@ -306,7 +337,7 @@ export async function saveChapterPage({
         siteHost: safeHostOf(cid),
         sourceUrl: stripChapterModeSuffix(cid),
         fromLang: fallbackMode === "original" ? "" : "auto",
-        toLang: fallbackMode === "original" ? "" : "en",
+        toLang: fallbackMode === "original" ? "" : cid.match(TARGET_SUFFIX)?.[1] || "en",
         pageCount: Math.max(completedPages, pageIndex + 1),
         completedPages,
         status: "downloading",
@@ -329,19 +360,35 @@ export async function finalizeChapter(chapterId, { status, pageCount } = {}) {
   }
 
   const db = await openChapterDb();
-  const tx = db.transaction([CHAPTERS_STORE], "readwrite");
+  const tx = db.transaction([CHAPTERS_STORE, PAGES_STORE], "readwrite");
   const done = txDone(tx);
   const store = tx.objectStore(CHAPTERS_STORE);
 
   const existing = await reqToPromise(store.get(cid));
   if (!existing) {
     await done;
+    if (status === "complete") throw new Error("Chapter missing during verification");
     return null;
   }
 
+  // Check the actual keys in the same transaction that publishes "complete".
+  // A matching count alone can hide a hole and an out-of-range page.
+  if (status === "complete") {
+    const expected = Number(pageCount ?? existing.pageCount);
+    const keys = new Set(await reqToPromise(tx.objectStore(PAGES_STORE).index("chapterId").getAllKeys(cid)));
+    let missing = 0;
+    while (missing < expected && keys.has(`${cid}#${missing}`)) missing++;
+    if (!expected || keys.size !== expected || missing !== expected) {
+      await done;
+      throw new Error(missing < expected
+        ? `Verification failed: missing page ${missing + 1} of ${expected}`
+        : "Verification failed: unexpected page count");
+    }
+  }
   const updated = withNormalizedMode({
     ...existing,
     status,
+    resumeManifest: status === "complete" ? null : existing.resumeManifest,
     pageCount:
       pageCount !== undefined && pageCount !== null
         ? Math.max(0, Number(pageCount) || 0)
@@ -483,7 +530,7 @@ export async function updateChapterCover(chapterId, coverBlob) {
   return updated;
 }
 
-export async function deleteChapter(chapterId) {
+export async function deleteChapter(chapterId, { incompleteOnly = false } = {}) {
   const cid = normalizeChapterId(chapterId);
   if (!cid) return;
 
@@ -493,12 +540,21 @@ export async function deleteChapter(chapterId) {
   const chaptersStore = tx.objectStore(CHAPTERS_STORE);
   const pagesStore = tx.objectStore(PAGES_STORE);
 
+  // Check and delete in one transaction so a just-completed chapter survives Cancel.
+  if (incompleteOnly) {
+    const chapter = await reqToPromise(chaptersStore.get(cid));
+    if (chapter?.status === "complete") {
+      await done;
+      return false;
+    }
+  }
   chaptersStore.delete(cid);
   const pageKeys = await reqToPromise(pagesStore.index("chapterId").getAllKeys(cid));
   for (const key of pageKeys) {
     pagesStore.delete(key);
   }
   await done;
+  return true;
 }
 
 export async function clearAllChapters() {

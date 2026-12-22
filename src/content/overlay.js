@@ -502,6 +502,31 @@ const CSS = `${UI_THEME_CSS}
   flex-direction: column;
   gap: 8px;
 }
+.mt-batch-target:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 2px 0 10px;
+  border-bottom: 1px solid color-mix(in srgb, var(--mt-ui-ink) 12%, transparent);
+  color: var(--mt-ui-muted);
+  font: 600 11.5px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+.mt-batch-target .mt-drawer-select {
+  border-radius: 6px;
+  border-color: color-mix(in srgb, var(--mt-ui-ink) 28%, transparent);
+  font-size: 13px;
+}
+.mt-batch-target .mt-drawer-select:hover:enabled {
+  border-color: var(--mt-ui-accent);
+}
+.mt-batch-target .mt-drawer-select:disabled {
+  cursor: default;
+  color: var(--mt-ui-muted);
+}
+.mt-batch-target-error {
+  color: var(--mt-ui-accent);
+  text-wrap: pretty;
+}
 .mt-batch-mode-seg {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -616,7 +641,7 @@ const CSS = `${UI_THEME_CSS}
 }
 .mt-batch-list {
   flex: 1 1 auto;
-  min-height: 0;
+  min-height: 36px;
   max-height: 320px;
   overflow-y: auto;
   border-radius: 8px;
@@ -638,7 +663,11 @@ const CSS = `${UI_THEME_CSS}
 }
 .mt-batch-row:last-child { border-bottom: 0; }
 .mt-batch-row:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--mt-ui-wash) 70%, var(--mt-ui-surface));
+  background: color-mix(in srgb, var(--mt-ui-accent) 8%, var(--mt-ui-surface));
+}
+.mt-batch-row:hover:not(:disabled):not(.is-selected) .mt-batch-check-box {
+  border-color: var(--mt-ui-accent);
+  background: color-mix(in srgb, var(--mt-ui-accent) 12%, var(--mt-ui-surface));
 }
 .mt-batch-row.is-selected {
   background: color-mix(in srgb, var(--mt-ui-accent) 12%, var(--mt-ui-surface));
@@ -756,6 +785,18 @@ const CSS = `${UI_THEME_CSS}
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.mt-batch-timer:not([hidden]) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--mt-ui-muted);
+  font: 500 12px/1.3 system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+.mt-batch-timer strong {
+  color: var(--mt-ui-ink);
+  font-size: 14px;
 }
 .mt-batch-tab-notice {
   margin: 0;

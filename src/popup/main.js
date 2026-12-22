@@ -80,6 +80,7 @@ function select(options, value, onChange, label) {
     options.map(([code, name]) => el("option", { value: code, selected: code === valid }, name)),
   );
   node.value = valid;
+  if (options === TARGET_LANGS) node.dataset.setting = PREFERENCE_KEY.TO_LANG;
   if (label) node.setAttribute("aria-label", label);
   return node;
 }
@@ -713,6 +714,13 @@ async function render(root) {
 const style = document.createElement("style");
 style.textContent = UI_THEME_CSS;
 document.head.appendChild(style);
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== "sync" || !changes[PREFERENCE_KEY.TO_LANG]) return;
+  const target = document.querySelector('select[data-setting="toLang"]');
+  const value = changes[PREFERENCE_KEY.TO_LANG].newValue;
+  if (target && value && target.value !== value) target.value = value;
+});
 
 render(document.getElementById("root")).catch((error) => {
   document.getElementById("root").textContent = String(error);

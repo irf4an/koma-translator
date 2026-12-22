@@ -285,6 +285,7 @@ const headlessRunner = createHeadlessChapterRunner({
 
 const batchManager = createBatchManager({
   getChapter,
+  deleteChapter,
   getStorageStats,
   runHeadlessChapter: headlessRunner.runChapter,
 });
@@ -416,6 +417,7 @@ function toggleSitesDrawerOrFallback(tab) {
 }
 
 chrome.runtime.onInstalled.addListener(() => {
+  void batchManager.cleanupOrphanWorkers();
   void syncCustomSiteContentScripts();
 });
 
@@ -529,13 +531,13 @@ async function fetchWithReferer(url, referer) {
 
   if (!host || !origin || !chrome.declarativeNetRequest || !refererHosts.has(host)) {
     const direct = await fetch(url, { credentials: "include", cache: "force-cache" });
-    if ((direct.ok && !isHtmlResponse(direct)) || !origin || !host || !chrome.declarativeNetRequest) {
+    if (direct.status === 429 || (direct.ok && !isHtmlResponse(direct)) || !origin || !host || !chrome.declarativeNetRequest) {
       return direct;
     }
   }
 
   let response = await fetchWithDnrHeaders(url, host, origin);
-  if ((!response.ok || isHtmlResponse(response)) && referer && referer !== origin) {
+  if (response.status !== 429 && (!response.ok || isHtmlResponse(response)) && referer && referer !== origin) {
     response = await fetchWithDnrHeaders(url, host, referer);
   }
   if (response.ok && !isHtmlResponse(response)) {
@@ -680,7 +682,7 @@ async function handleTranslateFetch(payload) {
 
 function stripBlobFields(chapter) {
   if (!chapter) return null;
-  const { coverBlob, ...rest } = chapter;
+  const { coverBlob, resumeManifest, ...rest } = chapter;
   return {
     ...rest,
     hasCover: Boolean(coverBlob),
@@ -741,6 +743,7 @@ async function handleChapterDbGetStatus(payload = {}) {
     ok: true,
     chapter: stripBlobFields(chapter),
     savedIndices,
+    resumeManifest: payload.resume ? chapter?.resumeManifest : undefined,
     stats,
   };
 }
@@ -772,7 +775,7 @@ async function handleChapterDbDelete(payload = {}) {
   const chapterId = payload.mode
     ? buildChapterStorageId(payload.chapterId, payload.mode)
     : payload.chapterId;
-  await deleteChapter(chapterId);
+  await deleteChapter(chapterId, { incompleteOnly: payload.incompleteOnly === true });
   const stats = await getStorageStats();
   return { ok: true, stats };
 }
@@ -783,6 +786,7 @@ async function handleChapterDbStats() {
 }
 
 async function handleChapterDbCheckSaved(payload = {}) {
+  const toLang = payload.mode === "translated" ? (await getSettings()).toLang : "";
   const ids = Array.isArray(payload.chapterIds) ? payload.chapterIds : [];
   const hasMode = payload.mode !== undefined && payload.mode !== null && payload.mode !== "";
   const [chapters, stats] = await Promise.all([listChapters().catch(() => []), getStorageStats()]);
@@ -794,7 +798,7 @@ async function handleChapterDbCheckSaved(payload = {}) {
   const partialIds = [];
   for (const rawId of ids) {
     const id = normalizeChapterId(rawId);
-    const lookupId = hasMode ? buildChapterStorageId(rawId, payload.mode) : id;
+    const lookupId = hasMode ? buildChapterStorageId(rawId, payload.mode, toLang) : id;
     const ch = byId.get(lookupId);
     if (!ch) continue;
     const total = Number(ch.pageCount) || 0;
@@ -805,12 +809,15 @@ async function handleChapterDbCheckSaved(payload = {}) {
       partialIds.push(id);
     }
   }
-  return { ok: true, savedIds, partialIds, stats };
+  return { ok: true, savedIds, partialIds, stats, toLang };
 }
 
 async function handleOpenReader(payload = {}) {
   const chapterId = String(payload.chapterId || "").trim();
-  const suffix = chapterId ? `#chapter=${encodeURIComponent(chapterId)}` : "";
+  const target = payload.mode === "translated" ? "&toLang=" + encodeURIComponent((await getSettings()).toLang) : "";
+  const suffix = chapterId
+    ? `#chapter=${encodeURIComponent(chapterId)}`
+    : payload.mode ? `?downloadMode=${normalizeChapterMode(payload.mode)}${target}` : "";
   const url = chrome.runtime.getURL(`${READER_PATH}${suffix}`);
   await chrome.tabs.create({ url });
   return { ok: true };
@@ -907,8 +914,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   if (message?.target === "background" && message.type === MESSAGE.BATCH_START) {
     const payload = message.payload || {};
-    batchManager
-      .startBatch({
+    (payload.mode === "original" ? Promise.resolve({}) : getSettings())
+      .then(({ toLang }) => batchManager.startBatch({
+        toLang,
+        startedAt: payload.startedAt,
         seriesTitle: payload.seriesTitle,
         seriesUrl: payload.seriesUrl,
         seriesCoverUrl: payload.seriesCoverUrl,
@@ -916,7 +925,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         chapters: payload.chapters,
         mode: normalizeChapterMode(payload.mode),
         sourceTabId: sender?.tab?.id ?? null,
-      })
+      }))
       .then((state) => sendResponse({ ok: true, state }))
       .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
     return true;
@@ -943,6 +952,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
   if (message?.target === "background" && message.type === MESSAGE.BATCH_CHAPTER_PROGRESS) {
+    if (message.payload?.final) {
+      batchManager.finishWorker(sender?.tab?.id, message.payload)
+        .then(() => sendResponse({ ok: true }))
+        .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
+      return true;
+    }
     batchManager.handleWorkerProgress(sender?.tab?.id ?? null, message.payload || {});
     sendResponse({ ok: true });
     return false;
@@ -979,5 +994,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 });
 
 chrome.runtime.onStartup.addListener(() => {
+  void batchManager.cleanupOrphanWorkers();
   void syncCustomSiteContentScripts();
 });

@@ -9,6 +9,7 @@ import {
   createChapterDownloader,
   extractChapterMetadata,
   extractLazyImageUrl,
+  fetchChapterImage,
   formatBytesMb,
   mergeDiscoveredTargets,
   parseDataUrl,
@@ -16,6 +17,7 @@ import {
 } from "../src/content/chapter-downloader.js";
 import { filterCardGridItems } from "../src/content/chapter-gate.js";
 import {
+  chaptersForReading,
   findAdjacentChapters,
   groupChaptersBySeries,
   parseChapterNumber,
@@ -31,6 +33,7 @@ import {
 } from "../src/shared/cover-fetcher.js";
 import {
   buildChapterStorageId,
+  deleteChapter,
   deleteSeriesMeta,
   finalizeChapter,
   getChapter,
@@ -573,6 +576,7 @@ const readText = (relPath) => fs.readFileSync(path.join(ROOT, relPath), "utf8");
     assert.equal(afterOverwrite.completedPages, 2);
     assert.equal(afterOverwrite.totalBytes, 3500);
     assert.equal(afterOverwrite.coverBlob?.size, 3);
+    await assert.rejects(finalizeChapter(cid, { status: "complete", pageCount: 2 }), /missing page 2/);
 
     await finalizeChapter(cid, { status: "partial", pageCount: 3 });
     const resumed = await saveChapterStart({
@@ -967,14 +971,15 @@ const readText = (relPath) => fs.readFileSync(path.join(ROOT, relPath), "utf8");
   assert.equal(normalizeChapterMode("other"), "translated");
 
   const rawUrl = "https://EXAMPLE.com/manga/solo/ch-1/#page=3";
-  const transId = buildChapterStorageId(rawUrl, "translated");
+  const transId = buildChapterStorageId(rawUrl, "translated", "en");
+  const baseId = stripChapterModeSuffix(transId);
   const origId = buildChapterStorageId(rawUrl, "original");
-  assert.equal(transId, "https://example.com/manga/solo/ch-1");
+  assert.equal(transId, "https://example.com/manga/solo/ch-1::translated:en");
   assert.equal(origId, "https://example.com/manga/solo/ch-1::original");
   assert.equal(normalizeChapterId("https://EXAMPLE.com/manga/solo/ch-1/::original"), origId);
   assert.equal(buildChapterStorageId(origId, "original"), origId);
-  assert.equal(buildChapterStorageId(origId, "translated"), transId);
-  assert.equal(stripChapterModeSuffix(origId), transId);
+  assert.equal(buildChapterStorageId(origId, "translated", "en"), transId);
+  assert.equal(stripChapterModeSuffix(origId), baseId);
 
   const parsedData = parseDataUrl("data:image/jpeg;base64,aGVsbG8=");
   assert.deepEqual(parsedData, { mimeType: "image/jpeg", base64: "aGVsbG8=" });
@@ -1107,7 +1112,7 @@ const readText = (relPath) => fs.readFileSync(path.join(ROOT, relPath), "utf8");
 
     assert.equal(transRec.id, transId);
     assert.equal(origRec.id, origId);
-    assert.equal(origRec.sourceUrl, transId);
+    assert.equal(origRec.sourceUrl, baseId);
     assert.equal(origRec.fromLang, "");
     assert.equal(origRec.toLang, "");
 
@@ -1116,6 +1121,7 @@ const readText = (relPath) => fs.readFileSync(path.join(ROOT, relPath), "utf8");
     legacyDb.stores.get("chapters").data.set("https://example.com/manga/solo/ch-2", {
       id: "https://example.com/manga/solo/ch-2",
       title: "Solo Leveling",
+      toLang: "en",
       chapterLabel: "Chapter 2",
       siteHost: "example.com",
       status: "complete",
@@ -1142,6 +1148,20 @@ const readText = (relPath) => fs.readFileSync(path.join(ROOT, relPath), "utf8");
     const adjOrig = findAdjacentChapters(all, origId);
     assert.equal(adjOrig.prevChapter, null);
     assert.equal(adjOrig.nextChapter, null);
+    const editions = [loadedTrans.chapter, loadedOrig.chapter];
+    const malay = { ...loadedTrans.chapter, id: buildChapterStorageId(baseId, "translated", "ms"), toLang: "ms" };
+    assert.deepEqual(chaptersForReading([...editions, malay], "translated", "ms"), [malay]);
+    assert.equal(findAdjacentChapters([...all, malay], malay.id).total, 1);
+    assert.deepEqual(chaptersForReading(editions, "original"), [loadedOrig.chapter]);
+    assert.deepEqual(chaptersForReading(editions, "translated"), [loadedTrans.chapter]);
+    assert.deepEqual(chaptersForReading([loadedTrans.chapter], "original"), []);
+    assert.deepEqual(chaptersForReading(editions, null), editions);
+    assert.equal(await deleteChapter(transId, { incompleteOnly: true }), false);
+    await finalizeChapter(origId, { status: "partial", pageCount: 2 });
+    assert.equal(await deleteChapter(origId, { incompleteOnly: true }), true);
+    assert.equal(await getChapter(origId), null);
+    assert.equal((await getChapterWithPages(transId)).pages.length, 1);
+    assert.equal(legacyDb.stores.get("pages").data.size, 1);
   } finally {
     globalThis.indexedDB = prevIndexedDb;
   }
@@ -1264,6 +1284,111 @@ const readText = (relPath) => fs.readFileSync(path.join(ROOT, relPath), "utf8");
     assert.equal(savePageMsg.payload.width, 900);
     assert.equal(savePageMsg.payload.height, 1300);
     assert.equal(states.at(-1)?.mode, "original");
+
+    // A partial from before manifest support can resume from the current DOM.
+    const images = Array.from({ length: 52 }, (_, i) => ({
+      ...mockImg,
+      src: `https://cdn.example/page-${i + 1}.jpg`,
+      currentSrc: `https://cdn.example/page-${i + 1}.jpg`,
+      getAttribute: (name) => name === "src" ? `https://cdn.example/page-${i + 1}.jpg` : "",
+      getBoundingClientRect: () => ({ top: i * 1300, left: 0, width: 900, height: 1300 }),
+    }));
+    globalThis.document.querySelectorAll = (sel) => sel === "img" ? images : [];
+    globalThis.document.body.querySelectorAll = globalThis.document.querySelectorAll;
+    globalThis.document.documentElement.querySelectorAll = globalThis.document.querySelectorAll;
+    let scrolls = 0;
+    globalThis.window.scrollTo = () => { scrolls++; };
+    const saved = Array.from({ length: 31 }, (_, i) => i);
+    const originalSend = globalThis.chrome.runtime.sendMessage;
+    globalThis.chrome.runtime.sendMessage = (msg, cb) => {
+      if (msg.type === MESSAGE.CHAPTER_DB_GET_STATUS) {
+        cb({ ok: true, chapter: { pageCount: 52, completedPages: saved.length }, savedIndices: [...saved] });
+      } else if (msg.type === MESSAGE.CHAPTER_DB_SAVE_PAGE) {
+        saved.push(msg.payload.pageIndex);
+        cb({ ok: true, chapter: { completedPages: saved.length } });
+      } else originalSend(msg, cb);
+    };
+    const phases = [];
+    const resumed = await downloader.startDownload({
+      resume: true, silentUnload: true, onProgress: (p) => phases.push(p.phase),
+    });
+    assert.equal(resumed.ok, true, resumed.error);
+    assert.equal(scrolls, 0);
+    assert.ok(!phases.includes("scanning"));
+    assert.deepEqual(saved, Array.from({ length: 52 }, (_, i) => i));
+
+    // 63/65 saved, reader exposes 64 slots. Save the known missing page now,
+    // then resume the last page even if only that slot has mounted.
+    const urls = Array.from({ length: 65 }, (_, i) => `https://cdn.example/page-${i + 1}.jpg`);
+    const slots = urls.map((url, i) => ({
+      ...mockImg, src: url, currentSrc: url,
+      getAttribute: (key) => key === "src" ? url : "",
+      closest: (selector) => selector === "[data-page]" ? { getAttribute: () => String(i + 1) } : null,
+      getBoundingClientRect: () => ({ top: i * 1300, left: 0, width: 900, height: 1300 }),
+    }));
+    images.splice(0, images.length, ...slots.slice(0, 64));
+    saved.splice(0, saved.length, ...Array.from({ length: 63 }, (_, i) => i));
+    let resumeManifest = { pageUrls: urls };
+    globalThis.chrome.runtime.sendMessage = (msg, cb) => {
+      if (msg.type === MESSAGE.CHAPTER_DB_GET_STATUS) {
+        cb({ ok: true, chapter: { pageCount: 65, completedPages: saved.length },
+          savedIndices: [...saved], resumeManifest });
+      } else if (msg.type === MESSAGE.CHAPTER_DB_SAVE_PAGE) {
+        saved.push(msg.payload.pageIndex);
+        cb({ ok: true, chapter: { completedPages: saved.length } });
+      } else originalSend(msg, cb);
+    };
+    const retry = (overrideMeta) => downloader.startDownload({
+      overrideMeta,
+      resume: true, silentUnload: true, onProgress: (p) => phases.push(p.phase),
+    });
+    assert.equal((await retry()).ok, true);
+    assert.deepEqual(saved.slice(63), [63, 64]);
+    assert.equal(scrolls, 0);
+    resumeManifest = null;
+    saved.pop();
+    saved.pop();
+    const partial = await retry();
+    assert.equal(partial.ok, false);
+    assert.equal(partial.status, "partial");
+    assert.match(partial.error, /65/);
+    assert.deepEqual(saved.slice(63), [63]);
+    images.splice(0, images.length, slots[64]);
+    assert.equal((await retry()).ok, true);
+    assert.equal(saved.at(-1), 64);
+    assert.ok(!phases.includes("scanning"));
+
+    // Live MangaFire exposes all 65 controls but only a few mounted images.
+    globalThis.location = new URL("https://mangafire.to/title/17njv-suiheisen-no-nella/chapter/od099p1");
+    saved.splice(0, saved.length, ...Array.from({ length: 65 }, (_, i) => i).filter(i => i !== 63));
+    const clicks = [];
+    const buttons = slots.map((_, i) => ({
+      getAttribute: () => `Page ${i + 1} of 65`,
+      click: () => clicks.push(i + 1),
+    }));
+    globalThis.document.querySelectorAll = (selector) =>
+      selector === "button.reader-progress__segment" ? buttons : [];
+    globalThis.document.querySelector = (selector) => {
+      if (selector === 'button.reader-progress__segment[aria-label="Page 64 of 65"]') return buttons[63];
+      if (selector === 'img.reader-page__image[alt="Page 64"]' && clicks.length) return slots[63];
+      return null;
+    };
+    assert.equal((await retry()).ok, true);
+    assert.deepEqual(clicks, [64]);
+    assert.equal(saved.at(-1), 63);
+    assert.ok(!phases.includes("scanning"));
+    saved.splice(0, saved.length, 0, 1);
+    globalThis.document.querySelector = () => null;
+    const stalled = await retry();
+    assert.equal(stalled.status, "partial");
+    assert.match(stalled.error, /Reader stalled on pages 3, 4/);
+    assert.equal(stalled.errorCode, "READER_STALLED");
+    assert.deepEqual(stalled.deferredPages, [3, 4]);
+    assert.equal(stalled.recoveryPage, 3);
+    assert.ok(phases.includes("verifying"));
+    const nextPass = await retry({deferredPages: stalled.deferredPages});
+    assert.deepEqual(nextPass.deferredPages, [5, 6]);
+    assert.deepEqual(saved, [0, 1]);
   } finally {
     globalThis.window = prevWindow;
     globalThis.document = prevDocument;
@@ -1271,6 +1396,58 @@ const readText = (relPath) => fs.readFileSync(path.join(ROOT, relPath), "utf8");
     globalThis.chrome = prevChrome;
     globalThis.getComputedStyle = prevGetComputedStyle;
     globalThis.Node = prevNode;
+  }
+}
+
+// Reader refresh wins over both the discovery snapshot and a stale lazy attribute.
+{
+  const { window, chrome, fetch, document } = globalThis;
+  const stale = "https://cdn.ex/36.jpg?old";
+  const fresh = "https://cdn.ex/36.jpg?new";
+  const waits = [];
+  const proxyUrls = [];
+  const restores = [];
+  const img = {
+    isConnected: true, complete: true, naturalWidth: 900, naturalHeight: 1300,
+    currentSrc: stale, getAttribute: (name) => name === "data-src" ? stale : null,
+    scrollIntoView() { this.currentSrc = fresh; },
+  };
+  const load = () => fetchChapterImage({ kind: "img", el: img, url: stale }, {
+    signal: new AbortController().signal,
+    sleepFn: async (ms) => { waits.push(ms); },
+  });
+  try {
+    globalThis.window = { scrollX: 4, scrollY: 500, scrollTo: (...args) => restores.push(args) };
+    globalThis.chrome = { runtime: { sendMessage(message, cb) {
+      proxyUrls.push(message.payload.imageUrl);
+      cb({ ok: false, error: "Image fetch HTTP 403" });
+    } } };
+    const readerRequests = [];
+    globalThis.fetch = async (url, options) => {
+      readerRequests.push([url, options.credentials]);
+      return new Response("raw", { headers: { "Content-Type": "image/jpeg" } });
+    };
+    assert.equal(await load(), "data:image/jpeg;base64,cmF3");
+    assert.deepEqual(readerRequests, [[fresh, "include"]]);
+    assert.deepEqual(proxyUrls, [stale]);
+    assert.deepEqual(restores, [[4, 500]]);
+
+    globalThis.fetch = async () => new Response(null, { status: 403 });
+    let tainted = true;
+    globalThis.document = { createElement: () => ({
+      getContext: () => ({
+        drawImage() {},
+        getImageData() { if (tainted) throw new DOMException("tainted", "SecurityError"); },
+      }),
+      toDataURL: () => "data:image/png;base64,cmF3",
+    }) };
+    await assert.rejects(load(), /HTTP 403.*reader refresh.*retry later/i);
+    assert.deepEqual(waits, [1500, 1500, 3000]);
+    assert.deepEqual(proxyUrls.slice(1), [fresh, fresh, fresh]);
+    tainted = false;
+    assert.equal(await load(), "data:image/png;base64,cmF3");
+  } finally {
+    Object.assign(globalThis, { window, chrome, fetch, document });
   }
 }
 

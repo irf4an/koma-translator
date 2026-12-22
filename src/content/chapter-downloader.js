@@ -24,7 +24,7 @@ import {
 } from "./chapter-gate.js";
 import { collectAllTargets, targetSignature } from "./detect.js";
 import { downscale, toDataUrl, isCanvasPopulated } from "./image.js";
-import { renderTranslatedImageBlob, resolveFontFamily } from "./overlay.js";
+import { ensureFontsLoaded, renderTranslatedImageBlob, resolveFontFamily } from "./overlay.js";
 import { translateTexts, translateTextsWithByok } from "./translate.js";
 
 const MAX_WEBP_DIM = 16383;
@@ -778,7 +778,165 @@ function snapshotTargetsWithOrder(targets, scrollContainer) {
   });
 }
 
-async function discoverAllChapterTargets(signal, { onScanProgress, backgroundMode = false } = {}) {
+// Resume readers that lay out one element per page without sweeping saved pages.
+// A virtualized or incomplete DOM still needs the normal discovery path.
+function indexedReaderTargets(targets, count) {
+  for (const attr of ["data-page", "data-number", "data-index"]) {
+    const indexed = [];
+    for (const target of targets) {
+      const node = target.el.closest?.(`[${attr}]`);
+      const raw = node?.getAttribute(attr);
+      if (/^\d+$/.test(raw)) indexed.push([Number(raw), target]);
+    }
+    if (!indexed.length) continue;
+    const zero = indexed.some(([n]) => n === 0);
+    if (!zero && !indexed.some(([n]) => n === count) && attr !== "data-page") continue;
+    const pages = Array(count).fill(null);
+    let valid = true;
+    for (const [n, target] of indexed) {
+      const i = zero ? n : n - 1;
+      if (i < 0 || i >= count || pages[i]) { valid = false; break; }
+      pages[i] = target;
+    }
+    if (valid) return pages;
+  }
+  return null;
+}
+
+// MangaFire virtualizes its reader. The progress bar retains every page number
+// even when only the current page and its immediate neighbors have images.
+async function mangaFirePageCount(signal) {
+  if (!/(^|\.)mangafire\.to$/i.test(location.hostname)) return 0;
+  for (const delay of [0, 150, 350, 750, 1500, 2500]) {
+    if (delay) await sleepWithAbort(delay, signal);
+    const buttons = [...document.querySelectorAll("button.reader-progress__segment")];
+    if (buttons.length && buttons.every((button, i) =>
+      button.getAttribute("aria-label") === `Page ${i + 1} of ${buttons.length}`)) return buttons.length;
+  }
+  return 0;
+}
+
+export async function loadMangaFirePage(number, count, signal) {
+  const find = () => {
+    const img = document.querySelector(`img.reader-page__image[alt="Page ${number}"]`);
+    if (!img?.isConnected) return null;
+    const loaded = loadedPageUrl(img);
+    if (loaded) return { kind: "img", el: img, url: loaded };
+    // The browser can defer lazy decoding indefinitely in a collapsed tab.
+    // Fetch the exact numbered page through the existing credentialed proxy.
+    if (document.hidden) {
+      const url = extractLazyImageUrl(img, location.href);
+      if (/^https?:\/\//i.test(url) && !isPlaceholderImageUrl(url)) {
+        return { kind: "img", el: img, url };
+      }
+      if (img.loading === "lazy") img.loading = "eager";
+    }
+    return null;
+  };
+  const existing = find();
+  if (existing) return existing;
+  if (signal.aborted) throw abortError();
+  const segment = (n) => document.querySelector(
+    `button.reader-progress__segment[aria-label="Page ${n} of ${count}"]`
+  );
+  const button = segment(number);
+  button?.click();
+  const slot = document.hidden && document.querySelector(`.reader-page[data-index="${number - 1}"]`);
+  if (!button && !slot) return null;
+  // Long strip keeps zero-based slots but mounts images only near the viewport.
+  // Hidden tabs can defer smooth scrolling and native scroll notifications.
+  if (slot) {
+    slot.scrollIntoView({ block: "center", behavior: "instant" });
+    for (let el = slot.parentElement; el; el = el.parentElement) {
+      el.dispatchEvent(new Event("scroll"));
+    }
+    window.dispatchEvent(new Event("scroll"));
+    window.dispatchEvent(new Event("resize"));
+  }
+  const immediate = find();
+  if (immediate) return immediate;
+  return new Promise((resolve, reject) => {
+    const finish = (target) => {
+      clearTimeout(timeout);
+      clearTimeout(retry);
+      observer.disconnect();
+      document.removeEventListener("load", check, true);
+      signal.removeEventListener("abort", abort);
+      if (signal.aborted) reject(abortError());
+      else resolve(target);
+    };
+    const check = () => {
+      const target = find();
+      if (target) finish(target);
+    };
+    const abort = () => finish(null);
+    // A nearby jump can remount the same image when the reader ignores
+    // a click on its already-selected page. Only accept the requested alt.
+    const retry = setTimeout(() => {
+      if (!signal.aborted && count > 1) segment(number < count ? number + 1 : number - 1)?.click();
+    }, 2500);
+    const timeout = setTimeout(() => finish(find()), 6500);
+    const observer = new MutationObserver(check);
+    observer.observe(document.documentElement, {
+      subtree: true, childList: true, attributes: true,
+      attributeFilter: ["alt", "src", "srcset", "data-src"],
+    });
+    document.addEventListener("load", check, true);
+    signal.addEventListener("abort", abort, { once: true });
+  });
+}
+
+async function resumeReaderTargets(count, savedIndices, signal, manifest) {
+  if (!count || !savedIndices.length) return null;
+  const missing = computeMissingPageIndices(count, savedIndices);
+  const urls = manifest?.pageUrls;
+  const cached = Array.isArray(urls) && urls.length === count ? urls : [];
+  const pages = Array(count).fill(null);
+  for (const delay of [0, 350, 750, 1200]) {
+    if (delay) await sleepWithAbort(delay, signal);
+    const targets = collectChapterTargets();
+    const seen = new Set(targets.map((target) => target.el));
+    for (const el of findScrollSweepSlots()) {
+      if (!seen.has(el)) targets.push({ el, kind: el.tagName === "IMG" ? "img" : "canvas", url: "" });
+    }
+    const indexed = indexedReaderTargets(targets, count);
+    for (const i of missing) {
+      const url = cached[i];
+      if (indexed?.[i]) pages[i] = indexed[i];
+      else if (/^https?:\/\//i.test(url) && cached.indexOf(url) === cached.lastIndexOf(url)) {
+        pages[i] = targets.find((t) => t.url === url) || { kind: "img", url, el: null };
+      }
+    }
+    if (missing.every((i) => pages[i])) return pages;
+    if (targets.length !== count) {
+      // Lazy readers often mount the final slots only after a jump to the tail.
+      // Use the position to trigger loading, never to assign a page number.
+      const i = missing.find((index) => !pages[index]);
+      const container = findReaderScrollContainer(targets);
+      const root = container || document.scrollingElement || document.documentElement;
+      const height = root.scrollHeight - (container ? container.clientHeight : window.innerHeight);
+      if (height > 0) {
+        const y = height * (delay === 350 ? missing.at(-1) : i) / Math.max(1, count - 1);
+        if (container) container.scrollTop = y;
+        else window.scrollTo(window.scrollX, y);
+      }
+      continue;
+    }
+    const ordered = snapshotTargetsWithOrder(targets, findReaderScrollContainer(targets))
+      .sort((a, b) => a.orderTop - b.orderTop || a.orderLeft - b.orderLeft || a.seq - b.seq);
+    if (ordered.some((entry, i) => i && entry.orderTop === ordered[i - 1].orderTop &&
+        entry.orderLeft === ordered[i - 1].orderLeft)) continue;
+    const complete = ordered.map((entry) => entry.target);
+    const liveUrls = missing.map((i) => complete[i].url).filter(Boolean);
+    if (new Set(liveUrls).size === liveUrls.length) return complete;
+  }
+  if (missing.some((i) => pages[i])) return pages;
+  return null;
+}
+
+async function discoverAllChapterTargets(signal, {
+  onScanProgress, backgroundMode = false, firstMissing = 0, expectedPages = 0,
+} = {}) {
   const initialTargets = collectChapterTargets();
   let scrollContainer = findReaderScrollContainer(initialTargets);
   const origWinX = window.scrollX;
@@ -812,7 +970,11 @@ async function discoverAllChapterTargets(signal, { onScanProgress, backgroundMod
   try {
     const maxSteps = 420;
     const bottomRetryDelays = [250, 350, 450, 550];
-    let y = 0;
+    // For a nearly complete strip, sweep only the remaining tail and a small
+    // overlap. The final count is still checked before mapping any page.
+    const tail = firstMissing > 2 && expectedPages > firstMissing;
+    let y = tail ? Math.max(0, getScrollHeight() - getClientHeight()) *
+      (firstMissing - 2) / expectedPages : 0;
 
     for (let stepIdx = 0; stepIdx < maxSteps; stepIdx += 1) {
       if (signal?.aborted) throw abortError();
@@ -826,6 +988,7 @@ async function discoverAllChapterTargets(signal, { onScanProgress, backgroundMod
       const snapshot = snapshotTargetsWithOrder(collectChapterTargets(), scrollContainer);
       const prevLen = discovered.length;
       discovered = mergeDiscoveredTargets(discovered, snapshot);
+      if (tail && discovered.length === expectedPages) break;
       if (!scrollContainer && discovered.length) {
         scrollContainer = findReaderScrollContainer(discovered.map((entry) => entry.target));
       }
@@ -864,7 +1027,8 @@ async function discoverAllChapterTargets(signal, { onScanProgress, backgroundMod
       y += step;
     }
 
-    const slots = findScrollSweepSlots().slice(0, 60);
+    const slots = findScrollSweepSlots().filter((el) => !tail ||
+      el.getBoundingClientRect().bottom >= 0).slice(0, 60);
     if (slots.length) {
       for (const el of slots) {
         if (signal?.aborted) throw abortError();
@@ -937,57 +1101,100 @@ function normalizeToCanvas(source) {
   return canvas;
 }
 
-async function fetchTargetBaseSource(target, { fetchCleanBaseImage, loadImageElement, signal }) {
-  const tryOnce = async () => {
-    if (target.kind === "img") {
-      const img = target.el;
-      const connected = Boolean(img?.isConnected);
-      const activeSrc = connected ? img.currentSrc || img.src || "" : "";
-      const sameLoaded =
-        connected &&
-        img.complete &&
-        img.naturalWidth > 0 &&
-        img.naturalHeight > 0 &&
-        !isPlaceholderImageUrl(activeSrc) &&
-        (!target.url || activeSrc === target.url);
-      if (sameLoaded) {
-        return fetchCleanBaseImage(target);
+function loadedPageUrl(img) {
+  if (!img?.isConnected || !img.complete ||
+      img.naturalWidth < minSidePx() || img.naturalHeight < minSidePx()) return "";
+  const active = img.currentSrc || img.src;
+  return isPlaceholderImageUrl(active) ? "" : active;
+}
+
+function cleanPageCanvas(img) {
+  try {
+    const canvas = normalizeToCanvas(img);
+    canvas.getContext("2d").getImageData(0, 0, 1, 1);
+    return canvas;
+  } catch {
+    // A cross-origin image can display even when the browser forbids pixel access.
+    return null;
+  }
+}
+
+function liveImageUrl(target) {
+  const img = target.el;
+  if (target.kind !== "img" || !img?.isConnected) return target.url;
+  return loadedPageUrl(img) || extractLazyImageUrl(img, location.href) || target.url;
+}
+
+async function readerImageDataUrl(url, signal) {
+  const response = await fetch(url, { credentials: "include", signal });
+  if (!response.ok) throw new Error(`Image fetch HTTP ${response.status}`);
+  const blob = await response.blob();
+  if (!blob.size || !blob.type.startsWith("image/")) throw new Error("Invalid reader image");
+  const { mimeType, base64 } = await blobToBase64(blob);
+  return `data:${mimeType};base64,${base64}`;
+}
+
+export async function fetchChapterImage(target, { signal, sleepFn = sleepWithAbort }) {
+  const img = target.kind === "img" ? target.el : null;
+  let lastError;
+  let blocked = false;
+  for (let attempt = 0; attempt <= 2; attempt += 1) {
+    if (signal?.aborted) throw abortError();
+    const scroll = attempt > 0 && img?.isConnected;
+    const x = window.scrollX;
+    const y = window.scrollY;
+    let url;
+    try {
+      if (attempt) {
+        if (scroll) img.scrollIntoView?.({ behavior: "instant", block: "center" });
+        await sleepFn(computeBackoffDelayMs(attempt - 1, {
+          baseMs: 1500, isRateLimit: /\b429\b/.test(lastError?.message),
+        }), signal);
       }
-      const url = target.url || (connected ? extractLazyImageUrl(img, location.href) : "");
-      if (!url) throw new Error("Missing image URL for target");
-      if (/^(?:data|blob):/i.test(url)) {
-        return loadImageElement(url);
+      url = liveImageUrl(target);
+      if (isPlaceholderImageUrl(url)) throw new Error("Missing image URL for target");
+      if (/^data:/i.test(url)) return url;
+      if (/^blob:/i.test(url)) return await readerImageDataUrl(url, signal);
+      if (attempt) {
+        try {
+          return await readerImageDataUrl(url, signal);
+        } catch (err) {
+          if (err?.name === "AbortError" || signal?.aborted || /\b429\b/.test(err.message)) throw err;
+          blocked ||= /\b403\b/.test(err.message);
+        }
       }
       const res = await sendBackgroundMessage(MESSAGE.FETCH_IMAGE, { imageUrl: url });
-      if (res?.dataUrl) return loadImageElement(res.dataUrl);
-      if (connected) return fetchCleanBaseImage({ ...target, url });
-      return loadImageElement(url);
-    }
-    return fetchCleanBaseImage(target);
-  };
-
-  const backoffDelays = [350, 900];
-  let lastErr = null;
-  for (let attempt = 0; attempt <= backoffDelays.length; attempt += 1) {
-    try {
-      return await tryOnce();
+      if (!parseDataUrl(res.dataUrl)) throw new Error("Invalid background image");
+      return res.dataUrl;
     } catch (err) {
       if (err?.name === "AbortError" || signal?.aborted) throw err;
-      lastErr = err;
-      if (attempt >= backoffDelays.length) break;
-      const origX = window.scrollX;
-      const origY = window.scrollY;
-      try {
-        if (target.el?.isConnected) {
-          target.el.scrollIntoView?.({ behavior: "instant", block: "center" });
-        }
-        await sleepWithAbort(backoffDelays[attempt], signal);
-      } finally {
-        window.scrollTo(origX, origY);
+      lastError = err;
+      blocked ||= /\b403\b/.test(err.message);
+      // Keep original bytes whenever possible. Re-encode only as a last resort.
+      if (attempt && url && loadedPageUrl(img) === url) {
+        const canvas = cleanPageCanvas(img);
+        const png = canvas?.toDataURL("image/png");
+        if (png?.startsWith("data:image/png;base64,")) return png;
       }
+    } finally {
+      if (scroll) window.scrollTo(x, y);
     }
   }
-  throw lastErr;
+  const error = new Error(blocked
+    ? "Image fetch HTTP 403. The site denied access after retries and reader refresh. Check site access and retry later."
+    : lastError.message);
+  error.imageRetriesExhausted = true;
+  throw error;
+}
+
+async function fetchTargetBaseSource(target, options) {
+  if (target.kind !== "img") return options.fetchCleanBaseImage(target);
+  const img = target.el;
+  if (loadedPageUrl(img)) {
+    const canvas = cleanPageCanvas(img);
+    if (canvas) return canvas;
+  }
+  return options.loadImageElement(await fetchChapterImage(target, options));
 }
 
 export function parseDataUrl(dataUrl) {
@@ -1013,71 +1220,11 @@ function canvasToBlob(canvas, mimeType = "image/png") {
 }
 
 async function fetchOriginalPageData(target, { fetchCleanBaseImage, loadImageElement, signal }) {
-  const connected = Boolean(target.el?.isConnected);
-  const url =
-    target.url ||
-    (target.kind === "img" && connected
-      ? extractLazyImageUrl(target.el, location.href) || target.el.currentSrc || target.el.src || ""
-      : "");
-
-  if (target.kind !== "canvas" && url && !isPlaceholderImageUrl(url)) {
-    if (/^data:/i.test(url)) {
-      const parsed = parseDataUrl(url);
-      if (parsed) {
-        return { base64: parsed.base64, mimeType: parsed.mimeType, dataUrl: url, decodedImg: null };
-      }
-    }
-    if (/^blob:/i.test(url)) {
-      try {
-        const res = await fetch(url, { signal });
-        if (res.ok) {
-          const blob = await res.blob();
-          const encoded = await blobToBase64(blob);
-          return {
-            base64: encoded.base64,
-            mimeType: encoded.mimeType,
-            dataUrl: `data:${encoded.mimeType};base64,${encoded.base64}`,
-            decodedImg: null,
-          };
-        }
-      } catch (err) {
-        if (err?.name === "AbortError" || signal?.aborted) throw err;
-      }
-    }
-    if (/^https?:/i.test(url)) {
-      const backoffDelays = [350, 900];
-      let lastErr = null;
-      for (let attempt = 0; attempt <= backoffDelays.length; attempt += 1) {
-        try {
-          const res = await sendBackgroundMessage(MESSAGE.FETCH_IMAGE, { imageUrl: url });
-          const parsed = parseDataUrl(res?.dataUrl);
-          if (parsed) {
-            return {
-              base64: parsed.base64,
-              mimeType: parsed.mimeType,
-              dataUrl: res.dataUrl,
-              decodedImg: null,
-            };
-          }
-          throw new Error("Background image fetch returned invalid data URL");
-        } catch (err) {
-          if (err?.name === "AbortError" || signal?.aborted) throw err;
-          lastErr = err;
-          if (attempt >= backoffDelays.length) break;
-          const origX = window.scrollX;
-          const origY = window.scrollY;
-          try {
-            if (connected) {
-              target.el.scrollIntoView?.({ behavior: "instant", block: "center" });
-            }
-            await sleepWithAbort(backoffDelays[attempt], signal);
-          } finally {
-            window.scrollTo(origX, origY);
-          }
-        }
-      }
-      if (!connected && lastErr) throw lastErr;
-    }
+  if (target.kind !== "canvas" && liveImageUrl(target)) {
+    const dataUrl = await fetchChapterImage(target, { signal });
+    const parsed = parseDataUrl(dataUrl);
+    if (parsed) return { ...parsed, dataUrl, decodedImg: null };
+    throw new Error("Invalid original page image");
   }
 
   const rawSource = await fetchTargetBaseSource(target, { fetchCleanBaseImage, loadImageElement, signal });
@@ -1192,8 +1339,11 @@ export function createChapterDownloader({
 
   const resolveMode = (explicitMode) =>
     normalizeChapterMode(explicitMode !== undefined && explicitMode !== null ? explicitMode : getViewMode());
-  const currentChapterId = (explicitMode) =>
-    buildChapterStorageId(location.href, resolveMode(explicitMode));
+  const currentChapterId = async (explicitMode) => {
+    const mode = resolveMode(explicitMode);
+    const target = mode === "original" ? "" : (await getSettings())?.[PREFERENCE_KEY.TO_LANG] || "en";
+    return buildChapterStorageId(location.href, mode, target);
+  };
 
   const emitStateFromStatus = (statusRes, { error = "", mode = "translated" } = {}) => {
     const state = deriveDrawerOfflineState(statusRes, {
@@ -1211,7 +1361,7 @@ export function createChapterDownloader({
     }
     lastError = error || "";
     const resolvedMode = resolveMode(mode);
-    const chapterId = buildChapterStorageId(location.href, resolvedMode);
+    const chapterId = await currentChapterId(resolvedMode);
     try {
       const res = await sendBackgroundMessage(MESSAGE.CHAPTER_DB_GET_STATUS, { chapterId });
       return emitStateFromStatus(res, { error: lastError, mode: resolvedMode });
@@ -1264,7 +1414,8 @@ export function createChapterDownloader({
     const overlays = getOverlays();
     const existing = target.el?.isConnected ? overlays?.get(target.el) : null;
     const sig = target.el?.isConnected ? targetSignature(target) : target.url || "";
-    const usableOverlay = existing && existing.signature === sig && !existing.failed;
+    const usableOverlay = existing && existing.signature === sig && !existing.failed &&
+      existing.toLang === settings[PREFERENCE_KEY.TO_LANG];
 
     let baseSource = null;
     let inpaintSource = null;
@@ -1383,9 +1534,10 @@ export function createChapterDownloader({
     }
 
     if (signal?.aborted) throw abortError();
-    await document.fonts?.ready?.catch(() => {});
-
-    const fontFamily = resolveFontFamily(settings?.[PREFERENCE_KEY.FONT_FAMILY]);
+    // FontFaceSet.ready also waits for the host's layout and unrelated fonts.
+    const fontKey = settings?.[PREFERENCE_KEY.FONT_FAMILY];
+    if (activeEntries.length) await raceWithAbort(ensureFontsLoaded(fontKey), signal);
+    const fontFamily = resolveFontFamily(fontKey);
     const fontSizeOverride = settings?.[PREFERENCE_KEY.FONT_SIZE];
     const maxDim = Math.max(sourceWidth, sourceHeight);
     const clampScale = maxDim > MAX_WEBP_DIM ? MAX_WEBP_DIM / maxDim : 1;
@@ -1528,6 +1680,7 @@ export function createChapterDownloader({
     silentUnload = false,
     overrideMeta = null,
     overrideChapterId = "",
+    targetLanguage = "",
     mode = null,
     onProgress = null,
     retryEmptyDiscovery = false,
@@ -1555,10 +1708,11 @@ export function createChapterDownloader({
     const run = async () => {
       const resolvedMode = resolveMode(mode);
       const isOriginal = resolvedMode === "original";
-      const chapterId = buildChapterStorageId(overrideChapterId || location.href, resolvedMode);
-      const settings = isOriginal ? null : await getSettings();
+      const settings = isOriginal ? null : { ...await getSettings() };
+      if (settings && targetLanguage) settings[PREFERENCE_KEY.TO_LANG] = targetLanguage;
       const fromLang = isOriginal ? "" : settings?.[PREFERENCE_KEY.FROM_LANG] || "auto";
       const toLang = isOriginal ? "" : settings?.[PREFERENCE_KEY.TO_LANG] || "en";
+      const chapterId = buildChapterStorageId(overrideChapterId || location.href, resolvedMode, toLang);
       const useLlm = !isOriginal && (settings?.[PREFERENCE_KEY.ENGINE_MODE] || "local") === "byok";
       const domMeta = readPageMetadataFromDom();
       const meta = {
@@ -1570,42 +1724,45 @@ export function createChapterDownloader({
       let totalPages = 0;
       let totalBytes = 0;
       let finalStatus = "idle";
+      let errorCode = "";
+      let recoveryPage = 0;
+      const unresolved = [];
       let aborted = false;
       let libraryStats = { chapterCount: 0, totalBytes: 0 };
 
       try {
         let savedIndices = [];
+        let manifest = null;
+        let expectedPages = Number(overrideMeta?.expectedPageCount) || 0;
         if (resume) {
-          const statusRes = await sendBackgroundMessage(MESSAGE.CHAPTER_DB_GET_STATUS, { chapterId });
+          const statusRes = await sendBackgroundMessage(MESSAGE.CHAPTER_DB_GET_STATUS, { chapterId, resume: true });
+          manifest = statusRes?.resumeManifest;
           savedIndices = Array.isArray(statusRes?.savedIndices) ? statusRes.savedIndices : [];
           savedCount = savedIndices.length;
+          expectedPages = Math.max(expectedPages, Number(statusRes?.chapter?.pageCount) || 0);
           libraryStats = {
             chapterCount: Number(statusRes?.stats?.chapterCount) || 0,
             totalBytes: Number(statusRes?.stats?.totalBytes) || 0,
           };
         }
 
-        emitProgress({
-          status: "downloading",
-          phase: "scanning",
-          mode: resolvedMode,
-          completedPages: 0,
-          pageCount: 0,
-          totalBytes: 0,
-          error: "",
-          libraryCount: libraryStats.chapterCount,
-          libraryBytes: libraryStats.totalBytes,
-        });
-
-        let targets = await discoverAllChapterTargets(signal, {
+        totalPages = expectedPages;
+        const firstMissing = computeMissingPageIndices(expectedPages, savedIndices)[0] || 0;
+        const numberedPages = silentUnload ? await mangaFirePageCount(signal) : 0;
+        const targetsByNumber = numberedPages ? Array(numberedPages).fill(null) : null;
+        let targets = targetsByNumber || await resumeReaderTargets(expectedPages, savedIndices, signal, manifest);
+        const fastResume = !numberedPages && Boolean(targets);
+        const scan = () => discoverAllChapterTargets(signal, {
           backgroundMode: silentUnload,
+          firstMissing,
+          expectedPages,
           onScanProgress: (foundCount) => {
             emitProgress({
               status: "downloading",
               phase: "scanning",
               mode: resolvedMode,
-              completedPages: 0,
-              pageCount: foundCount,
+              completedPages: savedCount,
+              pageCount: expectedPages || foundCount,
               totalBytes: 0,
               error: "",
               libraryCount: libraryStats.chapterCount,
@@ -1613,8 +1770,13 @@ export function createChapterDownloader({
             });
           },
         });
+        if (!targets) {
+          emitProgress({ status: "downloading", phase: "scanning", mode: resolvedMode,
+            completedPages: savedCount, pageCount: expectedPages, totalBytes: 0, error: "" });
+          targets = await scan();
+        }
         if (signal.aborted) throw abortError();
-        if (!targets.length && retryEmptyDiscovery) {
+        if (!targets.length && retryEmptyDiscovery && !savedCount) {
           const emptyRetryDelays = [1500, 2000, 2500, 3000];
           for (const delayMs of emptyRetryDelays) {
             emitProgress({
@@ -1649,6 +1811,10 @@ export function createChapterDownloader({
             if (targets.length) break;
           }
         }
+        if (targets.length < expectedPages) {
+          totalPages = expectedPages;
+          throw new Error(`Reader found only ${targets.length}/${expectedPages} pages. Retry when the chapter has loaded.`);
+        }
         totalPages = targets.length;
         if (!totalPages) {
           throw new Error(t("offlineNoPages"));
@@ -1660,6 +1826,11 @@ export function createChapterDownloader({
         }
 
         const startRes = await sendBackgroundMessage(MESSAGE.CHAPTER_DB_SAVE_START, {
+          resumeManifest: {
+            pageUrls: targets.map((target, i) => !target ? manifest?.pageUrls?.[i] || "" :
+              target.kind === "img" && /^https?:\/\//i.test(target.url) ? target.url : ""),
+            referer: location.href,
+          },
           id: chapterId,
           mode: resolvedMode,
           title: meta.title,
@@ -1690,6 +1861,11 @@ export function createChapterDownloader({
         const missingIndices = resume
           ? computeMissingPageIndices(totalPages, savedIndices)
           : Array.from({ length: totalPages }, (_, idx) => idx);
+        // Don't let two broken slots starve the rest of a virtual reader.
+        if (numberedPages && overrideMeta?.deferredPages?.length) {
+          const deferred = new Set(overrideMeta.deferredPages);
+          missingIndices.sort((a, b) => Number(deferred.has(a + 1)) - Number(deferred.has(b + 1)));
+        }
 
         const pageCoverUrl = overrideMeta?.pageCoverUrl || extractPageCoverUrl(document, location.href);
         const seriesSourceUrl = overrideMeta?.seriesSourceUrl || location.href;
@@ -1706,11 +1882,40 @@ export function createChapterDownloader({
             }).catch(() => null)
           : null;
 
+        let firstImageError = "";
+        let consecutiveMisses = 0;
         const PAGE_MAX_RETRIES = 2;
         for (let pos = 0; pos < missingIndices.length; pos += 1) {
           if (signal.aborted) throw abortError();
           const pageIndex = missingIndices[pos];
-          const target = targets[pageIndex];
+          let target = numberedPages
+            ? await loadMangaFirePage(pageIndex + 1, numberedPages, signal)
+            : targets[pageIndex];
+          if (!target) {
+            unresolved.push(pageIndex + 1);
+            recoveryPage ||= pageIndex + 1;
+            if (numberedPages && ++consecutiveMisses >= 2) {
+              errorCode = "READER_STALLED";
+              throw new Error(`Reader stalled on pages ${unresolved.slice(-2).join(", ")}. Retry to resume.`);
+            }
+            continue;
+          }
+          consecutiveMisses = 0;
+          if (fastResume && target.el && (!target.el.isConnected || !target.url)) {
+            target.el.scrollIntoView?.({ block: "center", behavior: "instant" });
+            for (const ms of [150, 350, 700]) {
+              await sleepWithAbort(ms, signal);
+              if (!target.el.isConnected) break;
+              if (target.kind === "img") target.url = liveImageUrl(target);
+              if (target.url || (target.kind === "canvas" && isCanvasPopulated(target.el))) break;
+            }
+            if (!target.el.isConnected || (!target.url &&
+                (target.kind !== "canvas" || !isCanvasPopulated(target.el)))) {
+              unresolved.push(pageIndex + 1);
+              recoveryPage ||= pageIndex + 1;
+              continue;
+            }
+          }
 
           let usedNetworkOcr = false;
           let saveRes = null;
@@ -1744,7 +1949,14 @@ export function createChapterDownloader({
             } catch (err) {
               if (err?.name === "AbortError" || signal.aborted) throw err;
               pageErr = err;
-              if (attempt >= PAGE_MAX_RETRIES) break;
+              if (fastResume && err.imageRetriesExhausted && !target.el && attempt < PAGE_MAX_RETRIES) {
+                const refreshed = await resumeReaderTargets(totalPages, savedIndices, signal, null);
+                if (refreshed?.[pageIndex]?.url && refreshed[pageIndex].url !== target.url) {
+                  target = refreshed[pageIndex];
+                  continue;
+                }
+              }
+              if (err.imageRetriesExhausted || attempt >= PAGE_MAX_RETRIES) break;
               const waitMs = isRateLimitError(err)
                 ? 3000 * (attempt + 1)
                 : 1000 * (attempt + 1);
@@ -1752,6 +1964,12 @@ export function createChapterDownloader({
             }
           }
           if (pageErr) {
+            if (silentUnload && pageErr.imageRetriesExhausted) {
+              firstImageError ||= String(pageErr.message || pageErr);
+              recoveryPage ||= pageIndex + 1;
+              unresolved.push(pageIndex + 1);
+              continue;
+            }
             throw new Error(
               `Page ${pageIndex + 1}/${totalPages}: ${String(pageErr?.message || pageErr || "Failed")}`,
             );
@@ -1778,12 +1996,20 @@ export function createChapterDownloader({
             libraryBytes: libraryStats.totalBytes,
           });
 
-          if (!isOriginal && usedNetworkOcr && pos + 1 < missingIndices.length) {
-            const paceMs = useLlm ? DOWNLOAD_PACE_LLM_MS : DOWNLOAD_PACE_LOCAL_MS;
+          if (pos + 1 < missingIndices.length) {
+            const paceMs = usedNetworkOcr && useLlm ? DOWNLOAD_PACE_LLM_MS : DOWNLOAD_PACE_LOCAL_MS;
             await sleepWithAbort(paceMs, signal);
           }
         }
 
+        if (signal.aborted) throw abortError();
+        if (unresolved.length) {
+          errorCode = "READER_STALLED";
+          if (firstImageError) throw new Error(`Pages ${unresolved.join(", ")} of ${totalPages}: ${firstImageError}`);
+          throw new Error(`Reader has not loaded pages ${unresolved.join(", ")} of ${totalPages}. Retry to resume.`);
+        }
+        emitProgress({ status: "downloading", phase: "verifying", mode: resolvedMode,
+          completedPages: savedCount, pageCount: totalPages, totalBytes });
         await sendBackgroundMessage(MESSAGE.CHAPTER_DB_FINALIZE, {
           chapterId,
           status: "complete",
@@ -1791,11 +2017,15 @@ export function createChapterDownloader({
         });
         finalStatus = "complete";
       } catch (err) {
-        const isAbort = err?.name === "AbortError";
+        const isAbort = signal.aborted || err?.name === "AbortError";
         aborted = isAbort;
         const errorText = isAbort ? "" : String(err?.message || t("offlineDownloadFailed"));
+        if (errorText.includes("Verification failed: missing page")) errorCode = "READER_STALLED";
         try {
-          if (savedCount >= 1) {
+          if (signal.reason === "discard-download") {
+            await sendBackgroundMessage(MESSAGE.CHAPTER_DB_DELETE, { chapterId, incompleteOnly: true });
+            savedCount = totalBytes = 0;
+          } else if (savedCount >= 1) {
             await sendBackgroundMessage(MESSAGE.CHAPTER_DB_FINALIZE, {
               chapterId,
               status: "partial",
@@ -1807,7 +2037,7 @@ export function createChapterDownloader({
             finalStatus = "idle";
           }
         } catch {
-          // Ignore cleanup errors during abort/failure recovery.
+          if (signal.reason === "discard-download") lastError = "Could not remove the cancelled download.";
         }
         if (!isAbort) {
           lastError = errorText;
@@ -1829,6 +2059,9 @@ export function createChapterDownloader({
         pageCount: totalPages,
         totalBytes,
         error: lastError,
+        errorCode,
+        recoveryPage,
+        deferredPages: unresolved,
         aborted,
       };
     };
@@ -1837,36 +2070,36 @@ export function createChapterDownloader({
     return activeRunPromise;
   }
 
-  function cancelDownload() {
+  function cancelDownload({ discard = true } = {}) {
     if (activeAbort && !activeAbort.signal.aborted) {
-      activeAbort.abort();
+      activeAbort.abort(discard ? "discard-download" : undefined);
     }
   }
 
   async function clearChapter() {
-    cancelDownload();
+    cancelDownload({ discard: false });
     if (activeRunPromise) {
       await activeRunPromise.catch(() => {});
     }
-    const chapterId = currentChapterId();
+    const chapterId = await currentChapterId();
     await sendBackgroundMessage(MESSAGE.CHAPTER_DB_DELETE, { chapterId }).catch(() => {});
     await refreshStatus();
   }
 
   async function openReader() {
-    const chapterId = currentChapterId();
+    const chapterId = await currentChapterId();
     await sendBackgroundMessage(MESSAGE.OPEN_READER, { chapterId }).catch(() => {});
   }
 
-  async function openLibrary() {
-    await sendBackgroundMessage(MESSAGE.OPEN_READER, {}).catch(() => {});
+  async function openLibrary(mode) {
+    await sendBackgroundMessage(MESSAGE.OPEN_READER, { mode: resolveMode(mode) }).catch(() => {});
   }
 
   async function exportCbz() {
     if (exporting) return;
     exporting = true;
     try {
-      const chapterId = currentChapterId();
+      const chapterId = await currentChapterId();
       const statusRes = await sendBackgroundMessage(MESSAGE.CHAPTER_DB_GET_STATUS, { chapterId });
       const chapter = statusRes?.chapter ?? null;
       const savedIndices = Array.isArray(statusRes?.savedIndices)
