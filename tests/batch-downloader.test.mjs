@@ -7,8 +7,19 @@ import {
   scanAllSeriesChapters,
   scanSeriesChaptersFromDocument,
 } from "../src/content/series-scanner.js";
-import { createBatchManager } from "../src/background/batch-downloader.js";
-import { MESSAGE } from "../src/shared/consts.js";
+import {
+  TAB_CLOSED_ERROR_CODE,
+  TAB_CLOSED_ERROR_MESSAGE,
+  WORKER_TAB_GROUP_TITLE,
+  createBatchManager,
+} from "../src/background/batch-downloader.js";
+import {
+  formatBatchErrorText,
+  formatDownloadCta,
+  formatRetryFailedCta,
+} from "../src/content/batch-drawer.js";
+import { BATCH_ERROR_CODE, MESSAGE } from "../src/shared/consts.js";
+import { setUiLang, t } from "../src/shared/i18n.js";
 
 // 1. isLikelySeriesPageUrl classification
 {
@@ -601,6 +612,351 @@ import { MESSAGE } from "../src/shared/consts.js";
   );
 }
 
+// 8. batch-downloader mode parameter passthrough (default "translated", explicit "original").
+{
+  const checkedIds = [];
+  const runPayloads = [];
+  let origManager;
+  origManager = createBatchManager({
+    getChapter: async (id) => {
+      checkedIds.push(id);
+      return null;
+    },
+    getStorageStats: async () => ({ chapterCount: 0, totalBytes: 0 }),
+    tabsApi: {
+      async create({ url }) { return { id: 300, url, status: "complete" }; },
+      async remove() {},
+      async get(id) { return { id, status: "complete" }; },
+      async query() { return []; },
+      onUpdated: { addListener() {}, removeListener() {} },
+      async sendMessage(tabId, msg) {
+        if (msg.type === MESSAGE.BATCH_RUN_CHAPTER) {
+          runPayloads.push(msg.payload);
+          queueMicrotask(() => {
+            origManager.handleWorkerProgress(tabId, {
+              jobId: msg.payload.jobId,
+              chapterId: msg.payload.chapterId,
+              final: true,
+              ok: true,
+              status: "complete",
+              completedPages: 2,
+              pageCount: 2,
+            });
+          });
+          return { ok: true, accepted: true };
+        }
+        return { ok: true };
+      },
+    },
+    sleepFn: async () => {},
+    interChapterDelayMs: 0,
+  });
+
+  await origManager.startBatch({
+    seriesTitle: "Mode Test",
+    seriesUrl: "https://ex.com/title/mode",
+    siteHost: "ex.com",
+    mode: "original",
+    chapters: [{ id: "https://ex.com/ch/9", url: "https://ex.com/ch/9", number: 9, label: "Chapter 9" }],
+  });
+  await origManager.waitForIdle();
+  assert.equal(origManager.getState().mode, "original");
+  assert.deepEqual(checkedIds, ["https://ex.com/ch/9::original"]);
+  assert.equal(runPayloads[0].chapterId, "https://ex.com/ch/9");
+  assert.equal(runPayloads[0].mode, "original");
+
+  const defaultManager = createBatchManager({ getChapter: async () => null });
+  assert.equal(defaultManager.getState().mode, "translated");
+}
+
+// 9. formatDownloadCta localization for translated vs original batch modes.
+{
+  try {
+    setUiLang("en");
+    assert.equal(formatDownloadCta(0, "translated"), "Select chapters");
+    assert.equal(formatDownloadCta(0, "original"), "Select chapters");
+    assert.equal(formatDownloadCta(1, "translated"), "Download 1 chapter");
+    assert.equal(formatDownloadCta(5, "translated"), "Download 5 chapters");
+    assert.equal(formatDownloadCta(1, "original"), "Download 1 original");
+    assert.equal(formatDownloadCta(5, "original"), "Download 5 originals");
+
+    setUiLang("id");
+    assert.equal(formatDownloadCta(0, "translated"), "Unduh (0)");
+    assert.equal(formatDownloadCta(1, "translated"), "Unduh 1 chapter");
+    assert.equal(formatDownloadCta(5, "translated"), "Unduh 5 chapter");
+    assert.equal(formatDownloadCta(1, "original"), "Unduh 1 asli");
+    assert.equal(formatDownloadCta(5, "original"), "Unduh 5 asli");
+  } finally {
+    setUiLang("auto");
+  }
+}
+
+// 10. Single-tab reuse, collapsed "Koma Downloads" tab group, and clean close at batch end.
+{
+  const createdTabs = [];
+  const navigatedUrls = [];
+  const removedTabs = [];
+  const groupCalls = [];
+  const groupUpdates = [];
+  const broadcasts = [];
+  let nextTabId = 700;
+  let nextGroupId = 40;
+  const savedRecords = new Map([
+    ["https://mangafire.to/read/s/en/ch-2", { id: "https://mangafire.to/read/s/en/ch-2", status: "complete", pageCount: 3, completedPages: 3 }],
+  ]);
+
+  let manager;
+  const tabsApi = {
+    async create({ url, active, windowId }) {
+      assert.equal(active, false, "Worker tab must open in background");
+      assert.equal(windowId, 9, "Worker tab should match source tab window");
+      const id = nextTabId++;
+      createdTabs.push({ id, url, windowId });
+      return { id, url, status: "complete" };
+    },
+    async update(id, props = {}) {
+      if (props.url) navigatedUrls.push({ id, url: props.url });
+      return { id, url: props.url || "", status: "complete" };
+    },
+    async group(opts) {
+      groupCalls.push(opts);
+      if (typeof opts.groupId === "number") return opts.groupId;
+      return nextGroupId++;
+    },
+    async remove(id) {
+      removedTabs.push(id);
+    },
+    async get(id) {
+      if (id === 12) return { id: 12, windowId: 9, status: "complete" };
+      return { id, status: "complete" };
+    },
+    async query() {
+      return [];
+    },
+    onUpdated: { addListener() {}, removeListener() {} },
+    async sendMessage(tabId, msg) {
+      if (msg.type === MESSAGE.BATCH_STATE_UPDATE) {
+        broadcasts.push(msg.payload);
+        return { ok: true };
+      }
+      if (msg.type === MESSAGE.BATCH_RUN_CHAPTER) {
+        const { jobId, chapterId } = msg.payload;
+        queueMicrotask(() => {
+          manager.handleWorkerProgress(tabId, {
+            jobId,
+            chapterId,
+            final: true,
+            ok: true,
+            status: "complete",
+            completedPages: 4,
+            pageCount: 4,
+          });
+        });
+        return { ok: true, accepted: true };
+      }
+      return { ok: true };
+    },
+  };
+  const tabGroupsApi = {
+    async update(groupId, props) {
+      groupUpdates.push({ groupId, ...props });
+    },
+  };
+
+  manager = createBatchManager({
+    getChapter: async (id) => savedRecords.get(id) || null,
+    getStorageStats: async () => ({ chapterCount: 1, totalBytes: 512 }),
+    tabsApi,
+    tabGroupsApi,
+    sleepFn: async () => {},
+    interChapterDelayMs: 0,
+  });
+
+  await manager.startBatch({
+    seriesTitle: "Reuse Test",
+    seriesUrl: "https://mangafire.to/title/reuse",
+    siteHost: "mangafire.to",
+    sourceTabId: 12,
+    chapters: [
+      { id: "https://mangafire.to/read/s/en/ch-1", url: "https://mangafire.to/read/s/en/ch-1", number: 1, label: "Chapter 1" },
+      { id: "https://mangafire.to/read/s/en/ch-2", url: "https://mangafire.to/read/s/en/ch-2", number: 2, label: "Chapter 2" },
+      { id: "https://mangafire.to/read/s/en/ch-3", url: "https://mangafire.to/read/s/en/ch-3", number: 3, label: "Chapter 3" },
+    ],
+  });
+  await manager.waitForIdle();
+
+  const st = manager.getState();
+  assert.equal(st.status, "done");
+  assert.equal(st.completedCount, 2);
+  assert.equal(st.skippedCount, 1);
+  assert.equal(st.usingBackgroundTab, false);
+  assert.equal(createdTabs.length, 1, "Batch must reuse a single dedicated background tab");
+  assert.deepEqual(navigatedUrls, [{ id: 700, url: "https://mangafire.to/read/s/en/ch-3" }]);
+  assert.deepEqual(groupCalls[0], { tabIds: [700] });
+  assert.deepEqual(groupCalls[1], { tabIds: [700], groupId: 40 });
+  assert.deepEqual(groupUpdates[0], {
+    groupId: 40,
+    title: WORKER_TAB_GROUP_TITLE,
+    color: "grey",
+    collapsed: true,
+  });
+  assert.deepEqual(removedTabs, [700], "Single worker tab must be closed once at batch end");
+  assert.ok(
+    broadcasts.some((b) => b.usingBackgroundTab === true),
+    "Must broadcast usingBackgroundTab: true while running on a tab",
+  );
+  assert.equal(broadcasts[broadcasts.length - 1].usingBackgroundTab, false);
+}
+
+// 11. Orphan-tab guard: cancelling while tabsApi.create is in-flight immediately closes the late tab.
+{
+  const removedTabs = [];
+  let resolveCreate;
+  let markCreateStarted;
+  const createStarted = new Promise((resolve) => {
+    markCreateStarted = resolve;
+  });
+  const createPromise = new Promise((resolve) => {
+    resolveCreate = resolve;
+  });
+
+  const manager = createBatchManager({
+    getChapter: async () => null,
+    getStorageStats: async () => ({ chapterCount: 0, totalBytes: 0 }),
+    tabsApi: {
+      async create() {
+        markCreateStarted();
+        return createPromise;
+      },
+      async remove(id) {
+        removedTabs.push(id);
+      },
+      async get(id) {
+        return { id, status: "complete" };
+      },
+      async query() {
+        return [];
+      },
+      onUpdated: { addListener() {}, removeListener() {} },
+      async sendMessage() {
+        return { ok: true };
+      },
+    },
+    sleepFn: async () => {},
+  });
+
+  await manager.startBatch({
+    seriesTitle: "Cancel Race",
+    seriesUrl: "https://mangafire.to/title/race",
+    siteHost: "mangafire.to",
+    sourceTabId: 5,
+    chapters: [
+      { id: "https://mangafire.to/read/r/en/ch-1", url: "https://mangafire.to/read/r/en/ch-1", number: 1, label: "Chapter 1" },
+    ],
+  });
+  await createStarted;
+  await manager.cancelBatch();
+  resolveCreate({ id: 888, url: "https://mangafire.to/read/r/en/ch-1", status: "loading" });
+  await manager.waitForIdle();
+
+  assert.deepEqual(removedTabs, [888], "Late-created tab after cancel must be auto-closed");
+  assert.equal(manager.getState().usingBackgroundTab, false);
+}
+
+// 12. Closing the background tab mid-download fails immediately with actionable error code & message.
+{
+  let manager;
+  let workerTabId = null;
+  const updatedListeners = new Set();
+  const startedAt = Date.now();
+
+  const tabsApi = {
+    async create({ url }) {
+      workerTabId = 901;
+      // Trigger tab removal right after tab enters loading state.
+      setTimeout(() => manager.handleTabRemoved(workerTabId), 15);
+      return { id: workerTabId, url, status: "loading" };
+    },
+    async update(id) {
+      return { id, status: "loading" };
+    },
+    async remove() {},
+    async get(id) {
+      return { id, status: "loading" };
+    },
+    async query() {
+      return [];
+    },
+    onUpdated: {
+      addListener(fn) { updatedListeners.add(fn); },
+      removeListener(fn) { updatedListeners.delete(fn); },
+    },
+    async sendMessage() {
+      return { ok: true, accepted: true };
+    },
+  };
+
+  manager = createBatchManager({
+    getChapter: async () => null,
+    getStorageStats: async () => ({ chapterCount: 0, totalBytes: 0 }),
+    tabsApi,
+    sleepFn: async () => {},
+    tabLoadTimeoutMs: 5000,
+    interChapterDelayMs: 0,
+  });
+
+  await manager.startBatch({
+    seriesTitle: "Closed Tab Series",
+    seriesUrl: "https://mangafire.to/title/closed",
+    siteHost: "mangafire.to",
+    mode: "original",
+    chapters: [
+      { id: "https://mangafire.to/read/c/en/ch-1", url: "https://mangafire.to/read/c/en/ch-1", number: 1, label: "Chapter 1" },
+    ],
+  });
+  await manager.waitForIdle();
+  const elapsedMs = Date.now() - startedAt;
+
+  const st = manager.getState();
+  assert.ok(elapsedMs < 1500, `Closed tab must settle immediately, took ${elapsedMs}ms`);
+  assert.equal(st.status, "done");
+  assert.equal(st.mode, "original");
+  assert.equal(st.failedCount, 1);
+  assert.equal(st.usingBackgroundTab, false);
+  assert.equal(st.items[0].status, "failed");
+  assert.equal(st.items[0].errorCode, TAB_CLOSED_ERROR_CODE);
+  assert.equal(st.items[0].errorCode, BATCH_ERROR_CODE.TAB_CLOSED);
+  assert.equal(st.items[0].error, TAB_CLOSED_ERROR_MESSAGE);
+  assert.ok(!/^Background tab was closed$/i.test(st.items[0].error));
+  assert.equal(updatedListeners.size, 0, "onUpdated listener must be cleaned up");
+}
+
+// 13. UI error & retry CTA formatting helpers (EN & ID).
+{
+  try {
+    setUiLang("en");
+    assert.equal(
+      formatBatchErrorText({ errorCode: BATCH_ERROR_CODE.TAB_CLOSED, error: "raw" }),
+      t("batchErrorTabClosed"),
+    );
+    assert.equal(formatBatchErrorText({ error: "Rate limit" }), "Rate limit");
+    assert.equal(formatRetryFailedCta(1), "Retry 1 failed");
+    assert.equal(formatRetryFailedCta(3), "Retry 3 failed");
+    assert.equal(formatRetryFailedCta(0), "Retry failed");
+
+    setUiLang("id");
+    assert.equal(
+      formatBatchErrorText({ errorCode: BATCH_ERROR_CODE.TAB_CLOSED, error: "raw" }),
+      t("batchErrorTabClosed"),
+    );
+    assert.equal(formatRetryFailedCta(1), "Coba lagi 1 gagal");
+    assert.equal(formatRetryFailedCta(3), "Coba lagi 3 gagal");
+    assert.equal(formatRetryFailedCta(0), "Coba lagi yang gagal");
+  } finally {
+    setUiLang("auto");
+  }
+}
+
 console.log(
-  "PASS batch-downloader unit tests (series URL gate, range parser, DOM scanner, pagination, MANGA Plus, sequential queue)",
+  "PASS batch-downloader unit tests (series URL gate, range parser, DOM scanner, pagination, MANGA Plus, sequential queue, tab reuse/grouping, cancel race, closed-tab UX)",
 );

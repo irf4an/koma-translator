@@ -1,5 +1,6 @@
 // Pure helpers for grouping downloaded offline chapters by manga series
 // and resolving chapter order & adjacent-chapter navigation.
+import { normalizeChapterMode } from "../shared/chapter-db.js";
 
 export function parseChapterNumber(chapterLabel = "", sourceUrl = "") {
   const label = String(chapterLabel || "").trim();
@@ -48,6 +49,9 @@ export function compareChaptersAscending(a, b) {
   const timeA = Number(a?.createdAt) || Number(a?.updatedAt) || 0;
   const timeB = Number(b?.createdAt) || Number(b?.updatedAt) || 0;
   if (timeA !== timeB) return timeA - timeB;
+  const modeA = normalizeChapterMode(a?.mode);
+  const modeB = normalizeChapterMode(b?.mode);
+  if (modeA !== modeB) return modeA === "translated" ? -1 : 1;
   return String(a?.chapterLabel || "").localeCompare(String(b?.chapterLabel || ""), undefined, {
     numeric: true,
     sensitivity: "base",
@@ -118,14 +122,19 @@ export function findAdjacentChapters(chapters = [], activeChapterId = "") {
   }
   const seriesList = groupChaptersBySeries(chapters);
   for (const series of seriesList) {
-    const idx = series.chapters.findIndex((c) => c.id === activeChapterId);
-    if (idx !== -1) {
+    const activeChapter = series.chapters.find((c) => c.id === activeChapterId);
+    if (activeChapter) {
+      const activeMode = normalizeChapterMode(activeChapter.mode);
+      const sameModeChapters = series.chapters.filter(
+        (c) => normalizeChapterMode(c.mode) === activeMode,
+      );
+      const idx = sameModeChapters.findIndex((c) => c.id === activeChapterId);
       return {
         series,
-        prevChapter: idx > 0 ? series.chapters[idx - 1] : null,
-        nextChapter: idx + 1 < series.chapters.length ? series.chapters[idx + 1] : null,
+        prevChapter: idx > 0 ? sameModeChapters[idx - 1] : null,
+        nextChapter: idx + 1 < sameModeChapters.length ? sameModeChapters[idx + 1] : null,
         index: idx,
-        total: series.chapters.length,
+        total: sameModeChapters.length,
       };
     }
   }

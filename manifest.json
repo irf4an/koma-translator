@@ -12,7 +12,8 @@
     "scripting",
     "offscreen",
     "declarativeNetRequest",
-    "sidePanel"
+    "sidePanel",
+    "tabGroups"
   ],
   "side_panel": {
     "default_path": "src/sidepanel/sidepanel.html"

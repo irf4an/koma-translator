@@ -19,7 +19,7 @@ import {
   shouldTranslatePage,
 } from "./detect.js";
 import { classifyPageUrl } from "./chapter-gate.js";
-import { normalizeChapterId } from "../shared/chapter-db.js";
+import { normalizeChapterId, normalizeChapterMode } from "../shared/chapter-db.js";
 import { elementToCanvas, downscale, toDataUrl } from "./image.js";
 import {
   injectStyles,
@@ -160,6 +160,7 @@ function ensureDownloader() {
     setChapterContext: (ctx) => {
       state.chapterContext = Array.isArray(ctx) ? ctx : [];
     },
+    getViewMode: () => state.viewMode,
     buildPunchedInpaintCanvas,
     fetchCleanBaseImage,
     loadImageElement,
@@ -254,8 +255,10 @@ async function ensureReady() {
     state.drawer = createSideDrawer(state.root, state.settings, {
       onToChange: (value) => setSettings({ [PREFERENCE_KEY.TO_LANG]: value }),
       onViewChange: (mode) => {
-        state.viewMode = mode === "original" ? "original" : "translated";
+        state.viewMode = normalizeChapterMode(mode);
         applyViewMode(state.viewMode);
+        state.drawer?.sync(state.settings, state.viewMode);
+        state.downloader?.refreshStatus();
       },
       onFontSizeChange: (nextSize, { persist }) => {
         if (state.settings) state.settings[PREFERENCE_KEY.FONT_SIZE] = nextSize;
@@ -1179,6 +1182,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     const payload = message.payload || {};
     const jobId = String(payload.jobId || "");
     const chapterId = String(payload.chapterId || "");
+    const mode = normalizeChapterMode(payload.mode);
     const overrideMeta = payload.overrideMeta || null;
     sendResponse({ ok: true, accepted: true });
 
@@ -1189,6 +1193,32 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     state.badge?.hide();
     state.drawer?.hide();
     state.batchDrawer?.hide();
+
+    const chapterHint = String(overrideMeta?.chapterLabel || "").trim();
+    const titlePrefix = chapterHint ? `[Koma Downloading · ${chapterHint}] ` : "[Koma Downloading] ";
+    const applyWorkerTitle = () => {
+      if (!state.batchWorkerActive) return;
+      const raw = String(document.title || "");
+      if (raw.startsWith(titlePrefix)) return;
+      const cleanTitle = raw.replace(/^\[Koma Downloading[^\]]*\]\s*/, "").trim();
+      const nextTitle = `${titlePrefix}${cleanTitle || overrideMeta?.title || "Chapter"}`;
+      if (document.title !== nextTitle) document.title = nextTitle;
+    };
+    applyWorkerTitle();
+    let titleObserver = null;
+    try {
+      const observeTarget = document.head || document.documentElement;
+      if (observeTarget && typeof MutationObserver === "function") {
+        titleObserver = new MutationObserver(() => applyWorkerTitle());
+        titleObserver.observe(observeTarget, {
+          childList: true,
+          subtree: true,
+          characterData: true,
+        });
+      }
+    } catch {
+      titleObserver = null;
+    }
 
     const sendBatchProgress = (progressPayload) => {
       try {
@@ -1215,6 +1245,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           retryEmptyDiscovery: true,
           overrideChapterId: chapterId,
           overrideMeta,
+          mode,
           onProgress: (p) => {
             sendBatchProgress({
               phase: p?.phase || "",
@@ -1234,6 +1265,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         });
       } finally {
         state.batchWorkerActive = false;
+        titleObserver?.disconnect();
       }
     })();
     return false;

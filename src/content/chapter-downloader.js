@@ -5,7 +5,13 @@ import {
   MIN_LENGTH_OF_IMAGE,
   MIN_LENGTH_OF_IMAGE_MOBILE,
 } from "../shared/consts.js";
-import { normalizeChapterId, blobToBase64, base64ToBlob } from "../shared/chapter-db.js";
+import {
+  buildChapterStorageId,
+  normalizeChapterId,
+  normalizeChapterMode,
+  blobToBase64,
+  base64ToBlob,
+} from "../shared/chapter-db.js";
 import { buildCbzBlob, sanitizeCbzFilename } from "../shared/cbz.js";
 import { extractPageCoverUrl } from "../shared/cover-fetcher.js";
 import { normalizeSeriesKey } from "../reader/series.js";
@@ -984,6 +990,109 @@ async function fetchTargetBaseSource(target, { fetchCleanBaseImage, loadImageEle
   throw lastErr;
 }
 
+export function parseDataUrl(dataUrl) {
+  const raw = String(dataUrl || "");
+  const match = /^data:([^;,]+)?;base64,(.+)$/i.exec(raw);
+  if (!match) return null;
+  const mimeType = String(match[1] || "image/png").trim().toLowerCase() || "image/png";
+  return { mimeType, base64: match[2] };
+}
+
+function canvasToBlob(canvas, mimeType = "image/png") {
+  if (typeof canvas?.toBlob === "function") {
+    return new Promise((resolve, reject) => {
+      canvas.toBlob((blob) => {
+        if (blob) resolve(blob);
+        else reject(new Error("Canvas export produced empty Blob"));
+      }, mimeType);
+    });
+  }
+  const parsed = parseDataUrl(canvas?.toDataURL?.(mimeType));
+  if (!parsed) throw new Error("Canvas export failed");
+  return Promise.resolve(base64ToBlob(parsed.base64, parsed.mimeType));
+}
+
+async function fetchOriginalPageData(target, { fetchCleanBaseImage, loadImageElement, signal }) {
+  const connected = Boolean(target.el?.isConnected);
+  const url =
+    target.url ||
+    (target.kind === "img" && connected
+      ? extractLazyImageUrl(target.el, location.href) || target.el.currentSrc || target.el.src || ""
+      : "");
+
+  if (target.kind !== "canvas" && url && !isPlaceholderImageUrl(url)) {
+    if (/^data:/i.test(url)) {
+      const parsed = parseDataUrl(url);
+      if (parsed) {
+        return { base64: parsed.base64, mimeType: parsed.mimeType, dataUrl: url, decodedImg: null };
+      }
+    }
+    if (/^blob:/i.test(url)) {
+      try {
+        const res = await fetch(url, { signal });
+        if (res.ok) {
+          const blob = await res.blob();
+          const encoded = await blobToBase64(blob);
+          return {
+            base64: encoded.base64,
+            mimeType: encoded.mimeType,
+            dataUrl: `data:${encoded.mimeType};base64,${encoded.base64}`,
+            decodedImg: null,
+          };
+        }
+      } catch (err) {
+        if (err?.name === "AbortError" || signal?.aborted) throw err;
+      }
+    }
+    if (/^https?:/i.test(url)) {
+      const backoffDelays = [350, 900];
+      let lastErr = null;
+      for (let attempt = 0; attempt <= backoffDelays.length; attempt += 1) {
+        try {
+          const res = await sendBackgroundMessage(MESSAGE.FETCH_IMAGE, { imageUrl: url });
+          const parsed = parseDataUrl(res?.dataUrl);
+          if (parsed) {
+            return {
+              base64: parsed.base64,
+              mimeType: parsed.mimeType,
+              dataUrl: res.dataUrl,
+              decodedImg: null,
+            };
+          }
+          throw new Error("Background image fetch returned invalid data URL");
+        } catch (err) {
+          if (err?.name === "AbortError" || signal?.aborted) throw err;
+          lastErr = err;
+          if (attempt >= backoffDelays.length) break;
+          const origX = window.scrollX;
+          const origY = window.scrollY;
+          try {
+            if (connected) {
+              target.el.scrollIntoView?.({ behavior: "instant", block: "center" });
+            }
+            await sleepWithAbort(backoffDelays[attempt], signal);
+          } finally {
+            window.scrollTo(origX, origY);
+          }
+        }
+      }
+      if (!connected && lastErr) throw lastErr;
+    }
+  }
+
+  const rawSource = await fetchTargetBaseSource(target, { fetchCleanBaseImage, loadImageElement, signal });
+  if (signal?.aborted) throw abortError();
+  const baseCanvas = normalizeToCanvas(rawSource);
+  const blob = await canvasToBlob(baseCanvas, "image/png");
+  const encoded = await blobToBase64(blob);
+  return {
+    base64: encoded.base64,
+    mimeType: encoded.mimeType,
+    dataUrl: `data:${encoded.mimeType};base64,${encoded.base64}`,
+    decodedImg: baseCanvas,
+  };
+}
+
 async function createCoverThumbnailFromSource(baseSource) {
   try {
     const srcW = Math.max(1, baseSource?.naturalWidth || baseSource?.videoWidth || baseSource?.width || 0);
@@ -1025,7 +1134,7 @@ function readPageMetadataFromDom() {
   });
 }
 
-function deriveDrawerOfflineState(res, { isDownloading = false, error = "" } = {}) {
+function deriveDrawerOfflineState(res, { isDownloading = false, error = "", mode = "translated" } = {}) {
   const chapter = res?.chapter ?? null;
   const stats = {
     chapterCount: Number(res?.stats?.chapterCount) || 0,
@@ -1053,6 +1162,7 @@ function deriveDrawerOfflineState(res, { isDownloading = false, error = "" } = {
   return {
     status,
     phase: "",
+    mode: normalizeChapterMode(chapter?.mode ?? mode),
     completedPages,
     pageCount,
     totalBytes,
@@ -1068,6 +1178,7 @@ export function createChapterDownloader({
   getInFlightPromises,
   getChapterContext,
   setChapterContext,
+  getViewMode = () => "translated",
   buildPunchedInpaintCanvas,
   fetchCleanBaseImage,
   loadImageElement,
@@ -1079,25 +1190,33 @@ export function createChapterDownloader({
   let exporting = false;
   let lastError = "";
 
-  const currentChapterId = () => normalizeChapterId(location.href);
+  const resolveMode = (explicitMode) =>
+    normalizeChapterMode(explicitMode !== undefined && explicitMode !== null ? explicitMode : getViewMode());
+  const currentChapterId = (explicitMode) =>
+    buildChapterStorageId(location.href, resolveMode(explicitMode));
 
-  const emitStateFromStatus = (statusRes, { error = "" } = {}) => {
+  const emitStateFromStatus = (statusRes, { error = "", mode = "translated" } = {}) => {
     const state = deriveDrawerOfflineState(statusRes, {
       isDownloading: Boolean(activeAbort && !activeAbort.signal.aborted),
       error,
+      mode,
     });
     onStateChange(state);
     return state;
   };
 
-  async function refreshStatus({ error = "" } = {}) {
+  async function refreshStatus({ error = "", mode } = {}) {
+    if (activeAbort && !activeAbort.signal.aborted) {
+      return null;
+    }
     lastError = error || "";
-    const chapterId = currentChapterId();
+    const resolvedMode = resolveMode(mode);
+    const chapterId = buildChapterStorageId(location.href, resolvedMode);
     try {
       const res = await sendBackgroundMessage(MESSAGE.CHAPTER_DB_GET_STATUS, { chapterId });
-      return emitStateFromStatus(res, { error: lastError });
+      return emitStateFromStatus(res, { error: lastError, mode: resolvedMode });
     } catch {
-      return emitStateFromStatus(null, { error: lastError });
+      return emitStateFromStatus(null, { error: lastError, mode: resolvedMode });
     }
   }
 
@@ -1325,11 +1444,91 @@ export function createChapterDownloader({
     };
   }
 
+  async function processOriginalPage({
+    target,
+    pageIndex,
+    signal,
+    officialCoverPromise = null,
+  }) {
+    if (signal?.aborted) throw abortError();
+    const raw = await fetchOriginalPageData(target, {
+      fetchCleanBaseImage,
+      loadImageElement,
+      signal,
+    });
+    if (signal?.aborted) throw abortError();
+
+    let decodedImg = raw.decodedImg;
+    let outWidth =
+      decodedImg?.naturalWidth ||
+      decodedImg?.width ||
+      (target.kind === "img" && target.el?.complete ? target.el.naturalWidth : 0) ||
+      0;
+    let outHeight =
+      decodedImg?.naturalHeight ||
+      decodedImg?.height ||
+      (target.kind === "img" && target.el?.complete ? target.el.naturalHeight : 0) ||
+      0;
+
+    let coverBase64 = null;
+    let coverMimeType = null;
+    if (pageIndex === 0) {
+      let official = null;
+      if (officialCoverPromise) {
+        try {
+          official = await raceWithAbort(officialCoverPromise, signal);
+        } catch (err) {
+          if (err?.name === "AbortError") throw err;
+          official = null;
+        }
+      }
+      if (official?.found && official.coverBase64) {
+        coverBase64 = official.coverBase64;
+        coverMimeType = official.coverMimeType || "image/webp";
+      } else {
+        if (!decodedImg && raw.dataUrl) {
+          decodedImg = await loadImageElement(raw.dataUrl).catch(() => null);
+        }
+        if (decodedImg) {
+          if (!outWidth) outWidth = decodedImg.naturalWidth || decodedImg.width || 0;
+          if (!outHeight) outHeight = decodedImg.naturalHeight || decodedImg.height || 0;
+          const coverBlob = await createCoverThumbnailFromSource(decodedImg);
+          if (coverBlob) {
+            const encodedCover = await blobToBase64(coverBlob);
+            coverBase64 = encodedCover.base64;
+            coverMimeType = encodedCover.mimeType;
+          }
+        }
+      }
+    } else if ((!outWidth || !outHeight) && raw.dataUrl) {
+      const probe = await loadImageElement(raw.dataUrl).catch(() => null);
+      if (probe) {
+        outWidth = probe.naturalWidth || probe.width || outWidth;
+        outHeight = probe.naturalHeight || probe.height || outHeight;
+      }
+    }
+
+    return {
+      usedNetworkOcr: false,
+      pagePayload: {
+        pageIndex,
+        sourceUrl: target.url || "",
+        width: outWidth,
+        height: outHeight,
+        blobBase64: raw.base64,
+        mimeType: raw.mimeType,
+        coverBase64,
+        coverMimeType,
+      },
+    };
+  }
+
   async function startDownload({
     resume = false,
     silentUnload = false,
     overrideMeta = null,
     overrideChapterId = "",
+    mode = null,
     onProgress = null,
     retryEmptyDiscovery = false,
   } = {}) {
@@ -1354,13 +1553,13 @@ export function createChapterDownloader({
     }
 
     const run = async () => {
-      const chapterId = overrideChapterId
-        ? normalizeChapterId(overrideChapterId)
-        : currentChapterId();
-      const settings = await getSettings();
-      const fromLang = settings?.[PREFERENCE_KEY.FROM_LANG] || "auto";
-      const toLang = settings?.[PREFERENCE_KEY.TO_LANG] || "en";
-      const useLlm = (settings?.[PREFERENCE_KEY.ENGINE_MODE] || "local") === "byok";
+      const resolvedMode = resolveMode(mode);
+      const isOriginal = resolvedMode === "original";
+      const chapterId = buildChapterStorageId(overrideChapterId || location.href, resolvedMode);
+      const settings = isOriginal ? null : await getSettings();
+      const fromLang = isOriginal ? "" : settings?.[PREFERENCE_KEY.FROM_LANG] || "auto";
+      const toLang = isOriginal ? "" : settings?.[PREFERENCE_KEY.TO_LANG] || "en";
+      const useLlm = !isOriginal && (settings?.[PREFERENCE_KEY.ENGINE_MODE] || "local") === "byok";
       const domMeta = readPageMetadataFromDom();
       const meta = {
         title: String(overrideMeta?.title || domMeta.title || "Untitled").trim(),
@@ -1389,6 +1588,7 @@ export function createChapterDownloader({
         emitProgress({
           status: "downloading",
           phase: "scanning",
+          mode: resolvedMode,
           completedPages: 0,
           pageCount: 0,
           totalBytes: 0,
@@ -1403,6 +1603,7 @@ export function createChapterDownloader({
             emitProgress({
               status: "downloading",
               phase: "scanning",
+              mode: resolvedMode,
               completedPages: 0,
               pageCount: foundCount,
               totalBytes: 0,
@@ -1419,6 +1620,7 @@ export function createChapterDownloader({
             emitProgress({
               status: "downloading",
               phase: "scanning",
+              mode: resolvedMode,
               completedPages: 0,
               pageCount: 0,
               totalBytes: 0,
@@ -1433,6 +1635,7 @@ export function createChapterDownloader({
                 emitProgress({
                   status: "downloading",
                   phase: "scanning",
+                  mode: resolvedMode,
                   completedPages: 0,
                   pageCount: foundCount,
                   totalBytes: 0,
@@ -1458,6 +1661,7 @@ export function createChapterDownloader({
 
         const startRes = await sendBackgroundMessage(MESSAGE.CHAPTER_DB_SAVE_START, {
           id: chapterId,
+          mode: resolvedMode,
           title: meta.title,
           chapterLabel: meta.chapterLabel,
           siteHost: location.hostname || "",
@@ -1474,6 +1678,7 @@ export function createChapterDownloader({
         emitProgress({
           status: "downloading",
           phase: "downloading",
+          mode: resolvedMode,
           completedPages: savedCount,
           pageCount: totalPages,
           totalBytes,
@@ -1513,13 +1718,20 @@ export function createChapterDownloader({
           for (let attempt = 0; attempt <= PAGE_MAX_RETRIES; attempt += 1) {
             if (signal.aborted) throw abortError();
             try {
-              const processed = await processSinglePage({
-                target,
-                pageIndex,
-                settings,
-                signal,
-                officialCoverPromise: pageIndex === 0 ? officialCoverPromise : null,
-              });
+              const processed = isOriginal
+                ? await processOriginalPage({
+                    target,
+                    pageIndex,
+                    signal,
+                    officialCoverPromise: pageIndex === 0 ? officialCoverPromise : null,
+                  })
+                : await processSinglePage({
+                    target,
+                    pageIndex,
+                    settings,
+                    signal,
+                    officialCoverPromise: pageIndex === 0 ? officialCoverPromise : null,
+                  });
               if (signal.aborted) throw abortError();
               usedNetworkOcr = processed.usedNetworkOcr;
 
@@ -1557,6 +1769,7 @@ export function createChapterDownloader({
           emitProgress({
             status: "downloading",
             phase: "downloading",
+            mode: resolvedMode,
             completedPages: savedCount,
             pageCount: totalPages,
             totalBytes,
@@ -1565,7 +1778,7 @@ export function createChapterDownloader({
             libraryBytes: libraryStats.totalBytes,
           });
 
-          if (usedNetworkOcr && pos + 1 < missingIndices.length) {
+          if (!isOriginal && usedNetworkOcr && pos + 1 < missingIndices.length) {
             const paceMs = useLlm ? DOWNLOAD_PACE_LLM_MS : DOWNLOAD_PACE_LOCAL_MS;
             await sleepWithAbort(paceMs, signal);
           }
@@ -1605,12 +1818,13 @@ export function createChapterDownloader({
         }
         if (activeAbort === controller) activeAbort = null;
         activeRunPromise = null;
-        await refreshStatus({ error: lastError });
+        await refreshStatus({ error: lastError, mode: resolvedMode });
       }
 
       return {
         ok: finalStatus === "complete" && !lastError,
         status: finalStatus,
+        mode: resolvedMode,
         completedPages: savedCount,
         pageCount: totalPages,
         totalBytes,
@@ -1670,7 +1884,8 @@ export function createChapterDownloader({
         if (!page?.blobBase64) continue;
         pages.push({
           pageIndex: page.pageIndex,
-          blob: base64ToBlob(page.blobBase64, "image/webp"),
+          mimeType: page.mimeType || "image/webp",
+          blob: base64ToBlob(page.blobBase64, page.mimeType || "image/webp"),
         });
       }
       if (!pages.length) return;
@@ -1683,6 +1898,7 @@ export function createChapterDownloader({
       link.download = sanitizeCbzFilename(
         chapter.title || meta.title,
         chapter.chapterLabel || meta.chapterLabel,
+        { mode: normalizeChapterMode(chapter.mode) },
       );
       document.body.appendChild(link);
       link.click();

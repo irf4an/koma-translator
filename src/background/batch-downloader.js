@@ -2,10 +2,18 @@
 // Opens exactly one background tab (active: false) at a time, drives content-script chapter
 // download, closes the tab on completion/failure/cancel, waits 2.5s between chapters, and
 // auto-continues on per-chapter failures.
-import { MESSAGE } from "../shared/consts.js";
-import { normalizeChapterId } from "../shared/chapter-db.js";
+import { BATCH_ERROR_CODE, MESSAGE } from "../shared/consts.js";
+import {
+  buildChapterStorageId,
+  normalizeChapterId,
+  normalizeChapterMode,
+} from "../shared/chapter-db.js";
 
 export const INTER_CHAPTER_DELAY_MS = 2500;
+export const WORKER_TAB_GROUP_TITLE = "Koma Downloads";
+export const TAB_CLOSED_ERROR_CODE = BATCH_ERROR_CODE.TAB_CLOSED;
+export const TAB_CLOSED_ERROR_MESSAGE =
+  "Download interrupted because the temporary background tab was closed. This site needs a temporary tab to load chapter images — click Retry and leave the tab open until finished.";
 const TAB_LOAD_TIMEOUT_MS = 15000;
 const HANDSHAKE_RETRY_MS = 700;
 const HANDSHAKE_MAX_MS = 18000;
@@ -41,6 +49,7 @@ export function createBatchManager({
   getStorageStats = async () => ({ chapterCount: 0, totalBytes: 0 }),
   runHeadlessChapter = null,
   tabsApi = globalThis.chrome?.tabs,
+  tabGroupsApi = globalThis.chrome?.tabGroups,
   sleepFn = defaultSleep,
   interChapterDelayMs = INTER_CHAPTER_DELAY_MS,
   tabLoadTimeoutMs = TAB_LOAD_TIMEOUT_MS,
@@ -51,6 +60,7 @@ export function createBatchManager({
   let activeJob = null;
   let currentWaiter = null;
   let jobCounter = 0;
+  const closingTabIds = new Set();
 
   function snapshotJob(job = activeJob, stats = null) {
     if (!job) {
@@ -60,11 +70,13 @@ export function createBatchManager({
         seriesTitle: "",
         seriesUrl: "",
         siteHost: "",
+        mode: "translated",
         currentIndex: -1,
         completedCount: 0,
         failedCount: 0,
         skippedCount: 0,
         phase: "",
+        usingBackgroundTab: false,
         items: [],
         stats,
       };
@@ -75,11 +87,13 @@ export function createBatchManager({
       seriesTitle: job.seriesTitle,
       seriesUrl: job.seriesUrl,
       siteHost: job.siteHost,
+      mode: job.mode || "translated",
       currentIndex: job.currentIndex,
       completedCount: job.completedCount,
       failedCount: job.failedCount,
       skippedCount: job.skippedCount,
       phase: job.phase || "",
+      usingBackgroundTab: Boolean(job.usingBackgroundTab),
       items: job.items.map((item) => ({ ...item })),
       stats: stats || job.lastStats || null,
     };
@@ -133,6 +147,9 @@ export function createBatchManager({
     if (!tabsApi?.onUpdated?.addListener || !tabsApi?.get) {
       return Promise.resolve();
     }
+    if (signal?.aborted) {
+      return Promise.resolve();
+    }
     return new Promise((resolve) => {
       let settled = false;
       const done = () => {
@@ -162,6 +179,114 @@ export function createBatchManager({
     });
   }
 
+  async function navigateAndWaitTab(tabId, url, previousUrl, signal) {
+    if (signal?.aborted) return { ok: false, aborted: true };
+    const prevNormalized = previousUrl ? normalizeChapterId(previousUrl) : "";
+    const canListen = Boolean(tabsApi?.onUpdated?.addListener);
+
+    let sawNavigation = false;
+    let settled = false;
+    let timer = null;
+    let resolveLoad = null;
+
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      signal?.removeEventListener("abort", onAbort);
+      if (canListen) {
+        try {
+          tabsApi.onUpdated.removeListener(onUpdated);
+        } catch {}
+      }
+    };
+
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolveLoad?.();
+    };
+
+    const onAbort = () => done();
+
+    const onUpdated = (updatedTabId, info, tab) => {
+      if (updatedTabId !== tabId) return;
+      const nextUrl = tab?.url ? normalizeChapterId(tab.url) : "";
+      if (info?.status === "loading" || info?.url || (nextUrl && nextUrl !== prevNormalized)) {
+        sawNavigation = true;
+      }
+      if (
+        info?.status === "complete" &&
+        (!prevNormalized || sawNavigation || (nextUrl && nextUrl !== prevNormalized))
+      ) {
+        done();
+      }
+    };
+
+    const loadPromise = new Promise((resolve) => {
+      resolveLoad = resolve;
+      timer = setTimeout(done, tabLoadTimeoutMs);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      if (canListen) tabsApi.onUpdated.addListener(onUpdated);
+    });
+
+    let updatedTab = null;
+    try {
+      updatedTab = await tabsApi.update(tabId, { url });
+    } catch (err) {
+      done();
+      return { ok: false, error: err };
+    }
+
+    if (signal?.aborted) {
+      done();
+      return { ok: true, aborted: true };
+    }
+
+    if (!canListen) {
+      done();
+      return { ok: true };
+    }
+
+    const updatedUrl = updatedTab?.url ? normalizeChapterId(updatedTab.url) : "";
+    if (updatedTab?.status === "loading" || updatedTab?.pendingUrl) {
+      sawNavigation = true;
+    } else if (
+      updatedTab?.status === "complete" &&
+      (!prevNormalized || !updatedUrl || updatedUrl !== prevNormalized)
+    ) {
+      done();
+    }
+
+    await loadPromise;
+    return { ok: true, aborted: Boolean(signal?.aborted) };
+  }
+
+  async function groupWorkerTab(job, tabId) {
+    if (typeof tabId !== "number" || typeof tabsApi?.group !== "function") return;
+    try {
+      const groupOpts =
+        typeof job.workerGroupId === "number"
+          ? { tabIds: [tabId], groupId: job.workerGroupId }
+          : { tabIds: [tabId] };
+      const groupId = await tabsApi.group(groupOpts);
+      if (typeof groupId === "number") {
+        job.workerGroupId = groupId;
+        if (typeof tabGroupsApi?.update === "function") {
+          await tabGroupsApi.update(groupId, {
+            title: WORKER_TAB_GROUP_TITLE,
+            color: "grey",
+            collapsed: true,
+          });
+        }
+      }
+    } catch {
+      // Grouping is optional enhancement; ignore unsupported browsers/windows.
+    }
+  }
+
   async function sendRunChapterWithRetry(job, tabId, item, signal) {
     const deadline = Date.now() + handshakeMaxMs;
     const message = {
@@ -170,6 +295,7 @@ export function createBatchManager({
       payload: {
         jobId: job.jobId,
         chapterId: item.id,
+        mode: job.mode || "translated",
         overrideMeta: {
           title: job.seriesTitle,
           chapterLabel: item.label,
@@ -197,7 +323,7 @@ export function createBatchManager({
     return { ok: false, error: "Chapter tab did not respond" };
   }
 
-  function createChapterWaiter(job, tabId, item) {
+  function createChapterWaiter(job, tabId, item, tabAbortController = null) {
     let settleFn = null;
     let inactivityTimer = null;
 
@@ -228,6 +354,8 @@ export function createBatchManager({
       jobId: job.jobId,
       tabId,
       chapterId: item.id,
+      tabClosed: false,
+      onTabClosed: () => tabAbortController?.abort(),
       resetTimer,
       resolve: settleFn,
     };
@@ -236,12 +364,21 @@ export function createBatchManager({
   }
 
   async function closeWorkerTab(job, tabId) {
-    if (typeof tabId !== "number" || !tabsApi?.remove) return;
-    if (job.workerTabId === tabId) job.workerTabId = null;
+    if (typeof tabId !== "number") return;
+    if (job.workerTabId === tabId) {
+      job.workerTabId = null;
+      job.workerGroupId = null;
+      job.workerLastUrl = "";
+      job.usingBackgroundTab = false;
+    }
+    if (!tabsApi?.remove) return;
+    closingTabIds.add(tabId);
     try {
       await tabsApi.remove(tabId);
     } catch {
       // Tab may already be closed.
+    } finally {
+      closingTabIds.delete(tabId);
     }
   }
 
@@ -257,7 +394,7 @@ export function createBatchManager({
         // Auto-skip already complete chapters in IndexedDB.
         let existing = null;
         try {
-          existing = await getChapter(item.id);
+          existing = await getChapter(buildChapterStorageId(item.id, job.mode));
         } catch {
           existing = null;
         }
@@ -274,6 +411,7 @@ export function createBatchManager({
         item.status = "downloading";
         item.phase = "scanning";
         item.error = "";
+        item.errorCode = "";
         await broadcast(job);
 
         let workerTabId = null;
@@ -286,6 +424,7 @@ export function createBatchManager({
             const headlessRes = await runHeadlessChapter({
               job,
               item,
+              mode: job.mode,
               signal: job.abortController.signal,
               onProgress: (p = {}) => {
                 if (job.cancelled || job.abortController.signal.aborted) return;
@@ -310,45 +449,164 @@ export function createBatchManager({
           }
         }
 
-        // Automatic fallback: open 1 background tab for JS/canvas/XOR SPA readers (e.g. MangaFire, MANGA Plus).
-        if (!handledHeadless) {
+        // Automatic fallback: reuse 1 grouped background tab for JS/canvas/XOR SPA readers (e.g. MangaFire, MANGA Plus).
+        if (handledHeadless) {
+          job.usingBackgroundTab = false;
+        } else {
+          const canReuseTab = typeof tabsApi?.update === "function";
+          let tabAbortController = new AbortController();
+          const onParentAbort = () => tabAbortController.abort();
+          job.abortController.signal.addEventListener("abort", onParentAbort, { once: true });
+          if (job.abortController.signal.aborted) tabAbortController.abort();
+
+          let waiterPromise = null;
+          let shouldRecycleTab = !canReuseTab;
+
+          job.usingBackgroundTab = true;
           item.phase = "opening";
           await broadcast(job);
+
           try {
-            const tab = await tabsApi.create({ url: item.url, active: false });
-            workerTabId = tab?.id;
-            if (typeof workerTabId !== "number") {
-              throw new Error("Could not open background tab");
+            let reused = false;
+            if (canReuseTab && typeof job.workerTabId === "number") {
+              const candidateId = job.workerTabId;
+              const prevUrl = job.workerLastUrl;
+              waiterPromise = createChapterWaiter(job, candidateId, item, tabAbortController);
+              const nav = await navigateAndWaitTab(
+                candidateId,
+                item.url,
+                prevUrl,
+                tabAbortController.signal,
+              );
+              if (nav.ok) {
+                workerTabId = candidateId;
+                reused = true;
+                if (!nav.aborted) {
+                  job.workerLastUrl = item.url;
+                  await groupWorkerTab(job, workerTabId);
+                }
+              } else {
+                const closedByUser = Boolean(currentWaiter?.tabClosed);
+                if (closedByUser) {
+                  chapterResult = await waiterPromise;
+                  waiterPromise = null;
+                } else {
+                  if (currentWaiter?.jobId === job.jobId && currentWaiter?.chapterId === item.id) {
+                    currentWaiter.resolve({ ok: false, aborted: true });
+                  }
+                  waiterPromise = null;
+                  if (job.workerTabId === candidateId) {
+                    job.workerTabId = null;
+                    job.workerGroupId = null;
+                    job.workerLastUrl = "";
+                  }
+                }
+              }
             }
-            job.workerTabId = workerTabId;
 
-            const waiterPromise = createChapterWaiter(job, workerTabId, item);
-            await waitForTabComplete(workerTabId, job.abortController.signal);
-            if (job.abortController.signal.aborted || job.cancelled) {
-              currentWaiter?.resolve({ ok: false, aborted: true });
-              break;
+            if (!reused && !waiterPromise && chapterResult.errorCode !== TAB_CLOSED_ERROR_CODE) {
+              if (job.abortController.signal.aborted || job.cancelled) {
+                chapterResult = { ok: false, aborted: true };
+              } else {
+                let sourceWindowId = null;
+                if (typeof job.sourceTabId === "number" && typeof tabsApi?.get === "function") {
+                  try {
+                    const sourceTab = await tabsApi.get(job.sourceTabId);
+                    if (typeof sourceTab?.windowId === "number") sourceWindowId = sourceTab.windowId;
+                  } catch {
+                    // Ignore missing source tab.
+                  }
+                }
+
+                const createOpts = {
+                  url: item.url,
+                  active: false,
+                  ...(typeof sourceWindowId === "number" ? { windowId: sourceWindowId } : {}),
+                };
+                const tab = await tabsApi.create(createOpts);
+                workerTabId = tab?.id;
+                if (typeof workerTabId !== "number") {
+                  throw new Error("Could not open background tab");
+                }
+                job.workerTabId = workerTabId;
+                job.workerLastUrl = item.url;
+
+                if (job.abortController.signal.aborted || job.cancelled) {
+                  await closeWorkerTab(job, workerTabId);
+                  workerTabId = null;
+                  chapterResult = { ok: false, aborted: true };
+                } else {
+                  if (canReuseTab) {
+                    try {
+                      await tabsApi.update(workerTabId, { autoDiscardable: false });
+                    } catch {
+                      // Ignore unsupported tab update properties.
+                    }
+                  }
+                  await groupWorkerTab(job, workerTabId);
+                  waiterPromise = createChapterWaiter(job, workerTabId, item, tabAbortController);
+                  await waitForTabComplete(workerTabId, tabAbortController.signal);
+                }
+              }
             }
 
-            item.phase = "scanning";
-            await broadcast(job);
+            if (waiterPromise) {
+              const tabClosedDuringLoad = Boolean(
+                tabAbortController.signal.aborted &&
+                !job.abortController.signal.aborted &&
+                !job.cancelled,
+              );
+              if (job.abortController.signal.aborted || job.cancelled) {
+                currentWaiter?.resolve({ ok: false, aborted: true });
+                chapterResult = await waiterPromise;
+              } else if (tabClosedDuringLoad) {
+                chapterResult = await waiterPromise;
+              } else {
+                item.phase = "scanning";
+                await broadcast(job);
 
-            const ack = await sendRunChapterWithRetry(job, workerTabId, item, job.abortController.signal);
-            if (!ack.ok) {
-              currentWaiter?.resolve({ ok: false, error: ack.error, aborted: ack.aborted });
+                const ack = await sendRunChapterWithRetry(
+                  job,
+                  workerTabId,
+                  item,
+                  tabAbortController.signal,
+                );
+                if (!ack.ok && currentWaiter?.jobId === job.jobId && currentWaiter?.chapterId === item.id) {
+                  if (!currentWaiter.tabClosed) {
+                    shouldRecycleTab = true;
+                    currentWaiter.resolve({ ok: false, error: ack.error, aborted: ack.aborted });
+                  }
+                }
+
+                chapterResult = await waiterPromise;
+              }
             }
-
-            chapterResult = await waiterPromise;
           } catch (err) {
+            shouldRecycleTab = true;
             chapterResult = {
               ok: false,
               error: String(err?.message || "Failed to download chapter"),
               aborted: Boolean(job.cancelled),
             };
           } finally {
+            job.abortController.signal.removeEventListener("abort", onParentAbort);
             if (currentWaiter?.jobId === job.jobId && currentWaiter?.chapterId === item.id) {
               currentWaiter.resolve({ ok: false, aborted: true });
             }
-            await closeWorkerTab(job, workerTabId);
+            if (
+              !chapterResult.ok &&
+              !chapterResult.aborted &&
+              chapterResult.errorCode !== TAB_CLOSED_ERROR_CODE &&
+              (chapterResult.error === "Chapter timed out" || chapterResult.error === "Chapter tab did not respond")
+            ) {
+              shouldRecycleTab = true;
+            }
+            if (
+              typeof workerTabId === "number" &&
+              (shouldRecycleTab || job.cancelled || job.abortController.signal.aborted)
+            ) {
+              await closeWorkerTab(job, workerTabId);
+            }
           }
         }
 
@@ -364,6 +622,7 @@ export function createBatchManager({
           item.pageCount = Number(chapterResult.pageCount) || item.completedPages || 0;
           item.phase = "";
           item.error = "";
+          item.errorCode = "";
           job.completedCount += 1;
         } else {
           item.status = "failed";
@@ -371,6 +630,7 @@ export function createBatchManager({
           item.pageCount = Number(chapterResult.pageCount) || item.pageCount || 0;
           item.phase = "";
           item.error = String(chapterResult.error || "Download failed");
+          item.errorCode = String(chapterResult.errorCode || "");
           job.failedCount += 1;
         }
 
@@ -401,8 +661,13 @@ export function createBatchManager({
       }
       job.phase = "";
       job.currentIndex = -1;
+      job.usingBackgroundTab = false;
+      if (job.workerTabId !== null) {
+        await closeWorkerTab(job, job.workerTabId);
+      }
       await broadcast(job, { includeStats: true });
     } finally {
+      job.usingBackgroundTab = false;
       if (job.workerTabId !== null) {
         await closeWorkerTab(job, job.workerTabId);
       }
@@ -417,6 +682,7 @@ export function createBatchManager({
     job.cancelled = true;
     job.status = "cancelled";
     job.phase = "";
+    job.usingBackgroundTab = false;
     job.abortController.abort();
 
     if (typeof job.workerTabId === "number" && tabsApi?.sendMessage) {
@@ -441,11 +707,8 @@ export function createBatchManager({
     }
 
     const tabToClose = job.workerTabId;
-    job.workerTabId = null;
-    if (typeof tabToClose === "number" && tabsApi?.remove) {
-      try {
-        await tabsApi.remove(tabToClose);
-      } catch {}
+    if (typeof tabToClose === "number") {
+      await closeWorkerTab(job, tabToClose);
     }
 
     await broadcast(job, { includeStats: true });
@@ -458,6 +721,7 @@ export function createBatchManager({
     seriesCoverUrl = "",
     siteHost = "",
     chapters = [],
+    mode = "translated",
     sourceTabId = null,
   } = {}) {
     if (activeJob && activeJob.status === "running") {
@@ -477,6 +741,7 @@ export function createBatchManager({
             completedPages: 0,
             pageCount: 0,
             error: "",
+            errorCode: "",
           }))
       : [];
 
@@ -492,6 +757,7 @@ export function createBatchManager({
       seriesUrl: normalizeChapterId(seriesUrl),
       seriesCoverUrl: String(seriesCoverUrl || ""),
       siteHost: String(siteHost || ""),
+      mode: normalizeChapterMode(mode),
       sourceTabId,
       currentIndex: -1,
       completedCount: 0,
@@ -500,6 +766,9 @@ export function createBatchManager({
       phase: "starting",
       items: normalizedChapters,
       workerTabId: null,
+      workerGroupId: null,
+      workerLastUrl: "",
+      usingBackgroundTab: false,
       cancelled: false,
       abortController: new AbortController(),
       lastStats: null,
@@ -548,12 +817,22 @@ export function createBatchManager({
   }
 
   function handleTabRemoved(tabId) {
+    if (closingTabIds.has(tabId)) return;
     if (!activeJob || activeJob.status !== "running") return;
+    if (activeJob.workerTabId === tabId) {
+      activeJob.workerTabId = null;
+      activeJob.workerGroupId = null;
+      activeJob.workerLastUrl = "";
+      activeJob.usingBackgroundTab = false;
+    }
     if (currentWaiter && currentWaiter.tabId === tabId) {
+      currentWaiter.tabClosed = true;
+      currentWaiter.onTabClosed?.();
       currentWaiter.resolve({
         ok: false,
         status: "failed",
-        error: "Background tab was closed",
+        errorCode: TAB_CLOSED_ERROR_CODE,
+        error: TAB_CLOSED_ERROR_MESSAGE,
       });
     }
   }

@@ -239,6 +239,10 @@ export const MESSAGE = {
   CLEAR_MISSING_PERMISSION: "clear_missing_permission",
 };
 
+export const BATCH_ERROR_CODE = {
+  TAB_CLOSED: "worker_tab_closed",
+};
+
 export const STATUS = {
   IDLE: "idle",
   LOADING: "loading",

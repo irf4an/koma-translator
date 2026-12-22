@@ -169,6 +169,18 @@ function parseZipStoreArchive(bytes) {
   assert.equal(sanitizeCbzFilename("", ""), "Koma Chapter.cbz");
   assert.equal(sanitizeCbzFilename('///:**?"<>|..--   ', "   "), "Koma Chapter.cbz");
   assert.equal(sanitizeCbzFilename("", "Chapter 7"), "Chapter 7.cbz");
+  assert.equal(
+    sanitizeCbzFilename("Solo Leveling", "Chapter 12", { mode: "original" }),
+    "Solo Leveling - Chapter 12 (Original).cbz",
+  );
+  assert.equal(
+    sanitizeCbzFilename("Solo Leveling (Original)", "", { mode: "original" }),
+    "Solo Leveling (Original).cbz",
+  );
+  assert.equal(
+    sanitizeCbzFilename("Solo Leveling", "Chapter 12", { mode: "translated" }),
+    "Solo Leveling - Chapter 12.cbz",
+  );
 
   const longTitle = "A".repeat(200);
   const capped = sanitizeCbzFilename(longTitle, "Chapter 99");
@@ -242,6 +254,18 @@ function parseZipStoreArchive(bytes) {
   for (let i = 0; i < pageBytes.length; i += 1) {
     assert.deepEqual(parsed.entries[i].payload, pageBytes[i]);
   }
+
+  // MIME-based extensions for original chapters (jpg, png, webp).
+  const mixedMimeBlob = await buildCbzBlob([
+    { blob: new Blob([pageBytes[0]], { type: "image/jpeg" }) },
+    { blob: new Blob([pageBytes[1]], { type: "image/png" }) },
+    { blob: new Blob([pageBytes[2]], { type: "image/webp" }) },
+  ]);
+  const parsedMixed = parseZipStoreArchive(new Uint8Array(await mixedMimeBlob.arrayBuffer()));
+  assert.deepEqual(
+    parsedMixed.entries.map((e) => e.name),
+    ["001.jpg", "002.png", "003.webp"],
+  );
 
   // Custom entry name override is honored.
   const customNamedBlob = await buildCbzBlob([

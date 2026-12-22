@@ -11,6 +11,7 @@ import {
   getStorageStats,
   listChapters,
   normalizeChapterId,
+  normalizeChapterMode,
   renameChapter,
   saveSeriesMeta,
 } from "../shared/chapter-db.js";
@@ -329,7 +330,9 @@ async function triggerCbzExport(chapterId, buttonEl) {
     const record = await getChapterWithPages(chapterId);
     if (!record || !record.pages || record.pages.length === 0) return;
     const blob = await buildCbzBlob(record.pages);
-    const filename = sanitizeCbzFilename(record.chapter?.title, record.chapter?.chapterLabel);
+    const filename = sanitizeCbzFilename(record.chapter?.title, record.chapter?.chapterLabel, {
+      mode: normalizeChapterMode(record.chapter?.mode),
+    });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
@@ -703,6 +706,8 @@ function buildChapterListRow(chapter, series) {
   const dateStr = formatDate(chapter.updatedAt || chapter.createdAt);
   if (dateStr) metaParts.push(dateStr);
 
+  const mode = normalizeChapterMode(chapter.mode);
+  const modeLabel = mode === "original" ? t("readerBadgeOriginal") : t("readerBadgeTranslated");
   return el("div", { className: "chapter-row" }, [
     el("div", { className: "chapter-row-info" }, [
       el("div", { className: "chapter-row-title-line" }, [
@@ -715,6 +720,7 @@ function buildChapterListRow(chapter, series) {
           },
           chapterDisplay,
         ),
+        el("span", { className: `chapter-mode-tag chapter-mode-tag--${mode}` }, modeLabel),
         !complete
           ? el("span", { className: "chapter-partial-tag" }, t("readerBadgePartial"))
           : null,
@@ -1766,9 +1772,20 @@ function mountReaderShell({ preserveScroll = false } = {}) {
         ),
         el("div", { className: "reader-chapter-meta", title: fullTitle }, [
           el("span", { className: "reader-chapter-title" }, chapter.title || "Untitled"),
-          chapter.chapterLabel
-            ? el("span", { className: "reader-chapter-sub" }, chapter.chapterLabel)
-            : null,
+          el("div", { className: "reader-chapter-sub-row" }, [
+            chapter.chapterLabel
+              ? el("span", { className: "reader-chapter-sub" }, chapter.chapterLabel)
+              : null,
+            el(
+              "span",
+              {
+                className: `chapter-mode-tag chapter-mode-tag--${normalizeChapterMode(chapter.mode)}`,
+              },
+              normalizeChapterMode(chapter.mode) === "original"
+                ? t("readerBadgeOriginal")
+                : t("readerBadgeTranslated"),
+            ),
+          ]),
         ]),
       ]),
       counterEl,

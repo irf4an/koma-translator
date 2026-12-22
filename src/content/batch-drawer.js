@@ -1,9 +1,9 @@
 // Adaptive left MANGA drawer for Series main pages: scan chapters, select ranges, and launch
 // sequential background batch downloads into Offline Library.
-import { MESSAGE, PREFERENCE_KEY } from "../shared/consts.js";
+import { BATCH_ERROR_CODE, MESSAGE, PREFERENCE_KEY } from "../shared/consts.js";
 import { t, uiLang } from "../shared/i18n.js";
 import { normalizeUiTheme } from "../shared/ui-theme.js";
-import { normalizeChapterId } from "../shared/chapter-db.js";
+import { normalizeChapterId, normalizeChapterMode } from "../shared/chapter-db.js";
 import {
   extractSeriesTitleFromDocument,
   parseChapterRangeSelection,
@@ -46,13 +46,33 @@ function formatDrawerMb(bytes) {
   return value < 10 ? `${value.toFixed(1)} MB` : `${Math.round(value)} MB`;
 }
 
-function formatDownloadCta(count) {
+export function formatDownloadCta(count, mode = "translated") {
   const isId = uiLang() === "id";
   if (count <= 0) {
     return isId ? `${t("batchDownloadSelected")} (0)` : "Select chapters";
   }
+  if (normalizeChapterMode(mode) === "original") {
+    if (isId) return `${t("batchDownloadSelected")} ${count} asli`;
+    return count === 1
+      ? `${t("batchDownloadSelected")} 1 original`
+      : `${t("batchDownloadSelected")} ${count} originals`;
+  }
   if (isId) return `${t("batchDownloadSelected")} ${count} chapter`;
   return count === 1 ? `${t("batchDownloadSelected")} 1 chapter` : `${t("batchDownloadSelected")} ${count} chapters`;
+}
+
+export function formatBatchErrorText(item) {
+  if (item?.errorCode === BATCH_ERROR_CODE.TAB_CLOSED) {
+    return t("batchErrorTabClosed");
+  }
+  return String(item?.error || "");
+}
+
+export function formatRetryFailedCta(count) {
+  const n = Math.max(0, Math.floor(Number(count) || 0));
+  if (n <= 0) return t("batchRetryFailed");
+  if (uiLang() === "id") return `Coba lagi ${n} gagal`;
+  return `Retry ${n} failed`;
 }
 
 function formatSelectionSummary(selCount, totalCount) {
@@ -163,11 +183,35 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
   selectLeft.append(masterBtn, selectedWrap);
   selectRow.append(selectLeft, linkGroup);
 
+  const modeSeg = document.createElement("div");
+  modeSeg.className = "mt-batch-mode-seg";
+  modeSeg.setAttribute("role", "group");
+  modeSeg.setAttribute("aria-label", "Download mode");
+
+  const makeModeBtn = (mode, labelKey) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "mt-batch-mode-btn";
+    btn.dataset.batchMode = mode;
+    btn.textContent = t(labelKey);
+    btn.setAttribute("aria-pressed", "false");
+    btn.addEventListener("click", () => {
+      if (downloadMode === mode || (isRunning() && matchesCurrentSeries())) return;
+      downloadMode = mode;
+      renderHeaderAndFooter();
+      void refreshSavedBadges();
+    });
+    return btn;
+  };
+  const modeTranslatedBtn = makeModeBtn("translated", "viewTranslated");
+  const modeOriginalBtn = makeModeBtn("original", "viewOriginal");
+  modeSeg.append(modeTranslatedBtn, modeOriginalBtn);
+
   const rangeInput = document.createElement("input");
   rangeInput.type = "text";
   rangeInput.className = "mt-batch-range";
   rangeInput.setAttribute("aria-label", t("batchRangePlaceholder"));
-  toolbar.append(selectRow, rangeInput);
+  toolbar.append(modeSeg, selectRow, rangeInput);
 
   // Scrollable checklist
   const listEl = document.createElement("div");
@@ -187,9 +231,21 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
   const statusEl = document.createElement("div");
   statusEl.className = "mt-batch-status";
   statusEl.hidden = true;
+  const bgTabNoticeEl = document.createElement("p");
+  bgTabNoticeEl.className = "mt-batch-tab-notice";
+  bgTabNoticeEl.hidden = true;
+  const errorBoxEl = document.createElement("div");
+  errorBoxEl.className = "mt-batch-error-box";
+  errorBoxEl.hidden = true;
   const errorDetailEl = document.createElement("p");
   errorDetailEl.className = "mt-batch-error-detail";
-  errorDetailEl.hidden = true;
+  const retryFailedBtn = document.createElement("button");
+  retryFailedBtn.type = "button";
+  retryFailedBtn.className = "mt-batch-retry-btn";
+  const retryFailedLabel = document.createElement("span");
+  retryFailedBtn.append(makeSvg(ICON_PATH.refresh, 12), retryFailedLabel);
+  retryFailedBtn.hidden = true;
+  errorBoxEl.append(errorDetailEl, retryFailedBtn);
   const progressBar = document.createElement("div");
   progressBar.className = "mt-drawer-progress";
   progressBar.hidden = true;
@@ -212,7 +268,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
     onOpenLibrary?.();
   });
 
-  footer.append(hintEl, statusEl, errorDetailEl, progressBar, primaryBtn, libraryBtn);
+  footer.append(hintEl, statusEl, bgTabNoticeEl, errorBoxEl, progressBar, primaryBtn, libraryBtn);
   card.append(head, emptyWrap, toolbar, listEl, appNoteEl, footer);
 
   // Left-edge MANGA tab
@@ -249,13 +305,28 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
   let selectedIds = new Set();
   let lastClickedIndex = -1;
   let libraryStats = { chapterCount: 0, totalBytes: 0 };
-  let batchState = { status: "idle", items: [] };
+  let batchState = { status: "idle", mode: "translated", items: [] };
+  let downloadMode = "translated";
+  let checkSeq = 0;
 
   const isRunning = () => batchState?.status === "running";
   const matchesCurrentSeries = () => {
     if (!batchState?.seriesUrl) return false;
     return batchState.seriesUrl === normalizeChapterId(location.href);
   };
+
+  function updateModeToggle() {
+    const locked = isRunning() && matchesCurrentSeries();
+    modeTranslatedBtn.textContent = t("viewTranslated");
+    modeOriginalBtn.textContent = t("viewOriginal");
+    const isOrig = downloadMode === "original";
+    modeTranslatedBtn.classList.toggle("is-active", !isOrig);
+    modeTranslatedBtn.setAttribute("aria-pressed", String(!isOrig));
+    modeTranslatedBtn.disabled = locked;
+    modeOriginalBtn.classList.toggle("is-active", isOrig);
+    modeOriginalBtn.setAttribute("aria-pressed", String(isOrig));
+    modeOriginalBtn.disabled = locked;
+  }
 
   function getSelectableChapters() {
     if (!scanned?.chapters?.length) return [];
@@ -265,7 +336,11 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
 
   function getItemStatusMap() {
     const map = new Map();
-    if (matchesCurrentSeries() && Array.isArray(batchState?.items)) {
+    if (
+      matchesCurrentSeries() &&
+      normalizeChapterMode(batchState?.mode) === downloadMode &&
+      Array.isArray(batchState?.items)
+    ) {
       for (const item of batchState.items) {
         if (item?.id) map.set(item.id, item);
       }
@@ -329,6 +404,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
     rangeInput.setAttribute("aria-label", t("batchRangePlaceholder"));
     libraryLabel.textContent = `${t("offlineLibraryShort")} · ${libraryStats.chapterCount} · ${formatDrawerMb(libraryStats.totalBytes)}`;
 
+    updateModeToggle();
     updateMasterCheckbox();
 
     const running = isRunning() && matchesCurrentSeries();
@@ -352,9 +428,11 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
         const pageStr =
           activeItem.pageCount > 0
             ? ` · ${activeItem.completedPages}/${activeItem.pageCount}p`
-            : activeItem.phase === "scanning"
-              ? ` · ${t("offlineScanning")}`
-              : "";
+            : activeItem.phase === "opening"
+              ? ` · ${t("batchOpeningTab")}`
+              : activeItem.phase === "scanning"
+                ? ` · ${t("offlineScanning")}`
+                : "";
         statusLine = `${doneAll + 1}/${total} · ${activeItem.label}${pageStr}`;
       } else {
         statusLine = `${doneAll}/${total}`;
@@ -362,8 +440,16 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
 
       statusEl.textContent = statusLine;
       statusEl.hidden = false;
-      errorDetailEl.hidden = true;
+      if (batchState.usingBackgroundTab) {
+        bgTabNoticeEl.textContent = t("batchBgTabNotice");
+        bgTabNoticeEl.hidden = false;
+      } else {
+        bgTabNoticeEl.hidden = true;
+        bgTabNoticeEl.textContent = "";
+      }
+      errorBoxEl.hidden = true;
       errorDetailEl.textContent = "";
+      retryFailedBtn.hidden = true;
       progressBar.hidden = false;
       const activeFrac =
         activeItem && activeItem.pageCount > 0
@@ -377,7 +463,15 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
       primaryBtn.className = "mt-batch-primary-btn is-cancel";
       primaryBtn.textContent = t("offlineCancel");
     } else {
-      if (matchesCurrentSeries() && batchState.status === "done") {
+      bgTabNoticeEl.hidden = true;
+      bgTabNoticeEl.textContent = "";
+      const modeMatches = normalizeChapterMode(batchState.mode) === downloadMode;
+      const failedItems =
+        matchesCurrentSeries() && modeMatches && Array.isArray(batchState.items)
+          ? batchState.items.filter((it) => it?.status === "failed")
+          : [];
+
+      if (matchesCurrentSeries() && modeMatches && batchState.status === "done") {
         const okCount = Number(batchState.completedCount) || 0;
         const failCount = Number(batchState.failedCount) || 0;
         const skipCount = Number(batchState.skippedCount) || 0;
@@ -385,26 +479,31 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
           (skipCount ? ` · ${skipCount} ${t("batchSkipped").toLowerCase()}` : "") +
           (failCount ? ` · ${failCount} ${t("batchFailed").toLowerCase()}` : "");
         statusEl.hidden = false;
-        const firstFailed = failCount > 0
-          ? (batchState.items || []).find((it) => it?.status === "failed" && it.error)
-          : null;
-        if (firstFailed?.error) {
-          errorDetailEl.textContent = firstFailed.error;
-          errorDetailEl.title = firstFailed.error;
-          errorDetailEl.hidden = false;
-        } else {
-          errorDetailEl.hidden = true;
-          errorDetailEl.textContent = "";
-        }
-      } else if (matchesCurrentSeries() && batchState.status === "cancelled") {
+      } else if (matchesCurrentSeries() && modeMatches && batchState.status === "cancelled") {
         statusEl.textContent = t("batchCancelled");
         statusEl.hidden = false;
-        errorDetailEl.hidden = true;
-        errorDetailEl.textContent = "";
       } else {
         statusEl.hidden = true;
-        errorDetailEl.hidden = true;
+      }
+
+      if (
+        matchesCurrentSeries() &&
+        modeMatches &&
+        (batchState.status === "done" || batchState.status === "cancelled") &&
+        failedItems.length > 0
+      ) {
+        const firstFailed = failedItems.find((it) => it.errorCode || it.error) || failedItems[0];
+        const errMsg = formatBatchErrorText(firstFailed);
+        errorDetailEl.textContent = errMsg;
+        errorDetailEl.title = errMsg;
+        retryFailedLabel.textContent = formatRetryFailedCta(failedItems.length);
+        retryFailedBtn.disabled = false;
+        retryFailedBtn.hidden = false;
+        errorBoxEl.hidden = false;
+      } else {
+        errorBoxEl.hidden = true;
         errorDetailEl.textContent = "";
+        retryFailedBtn.hidden = true;
       }
       progressBar.hidden = true;
 
@@ -422,7 +521,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
           primaryBtn.appendChild(makeSvg(ICON_PATH.download, 14));
         }
         const label = document.createElement("span");
-        label.textContent = formatDownloadCta(count);
+        label.textContent = formatDownloadCta(count, downloadMode);
         primaryBtn.appendChild(label);
       } else {
         hintEl.hidden = true;
@@ -583,8 +682,11 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
   }
 
   async function refreshSavedBadges() {
+    const seq = ++checkSeq;
+    const requestedMode = downloadMode;
     if (!scanned?.chapters?.length) {
       const statsRes = await sendBg(MESSAGE.CHAPTER_DB_STATS);
+      if (seq !== checkSeq) return;
       if (statsRes?.stats) {
         libraryStats = {
           chapterCount: Number(statsRes.stats.chapterCount) || 0,
@@ -597,7 +699,9 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
 
     const res = await sendBg(MESSAGE.CHAPTER_DB_CHECK_SAVED, {
       chapterIds: scanned.chapters.map((c) => c.id),
+      mode: requestedMode,
     });
+    if (seq !== checkSeq || requestedMode !== downloadMode) return;
     if (res?.ok) {
       savedIds = new Set(Array.isArray(res.savedIds) ? res.savedIds : []);
       partialIds = new Set(Array.isArray(res.partialIds) ? res.partialIds : []);
@@ -631,6 +735,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
       const checkRes = result.chapters.length
         ? await sendBg(MESSAGE.CHAPTER_DB_CHECK_SAVED, {
             chapterIds: result.chapters.map((c) => c.id),
+            mode: downloadMode,
           })
         : await sendBg(MESSAGE.CHAPTER_DB_STATS);
 
@@ -709,12 +814,42 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
     }
   });
 
+  retryFailedBtn.addEventListener("click", async (event) => {
+    event.preventDefault();
+    if (isRunning() && matchesCurrentSeries()) return;
+    const failedItems = Array.isArray(batchState?.items)
+      ? batchState.items.filter((it) => it?.status === "failed" && it.id && it.url)
+      : [];
+    if (!failedItems.length) return;
+    const byId = new Map((scanned?.chapters || []).map((ch) => [ch.id, ch]));
+    const retryChapters = failedItems.map((it) => byId.get(it.id) || {
+      id: it.id,
+      url: it.url,
+      number: it.number ?? null,
+      label: it.label || "Chapter",
+    });
+    const retryMode = normalizeChapterMode(batchState?.mode);
+    downloadMode = retryMode;
+    retryFailedBtn.disabled = true;
+    const res = await sendBg(MESSAGE.BATCH_START, {
+      seriesTitle: scanned?.seriesTitle || batchState.seriesTitle || "",
+      seriesUrl: scanned?.seriesUrl || batchState.seriesUrl || "",
+      seriesCoverUrl: scanned?.pageCoverUrl || "",
+      siteHost: scanned?.siteHost || batchState.siteHost || "",
+      mode: retryMode,
+      chapters: retryChapters,
+    });
+    if (res?.state) syncBatchState(res.state);
+    else renderHeaderAndFooter();
+  });
+
   primaryBtn.addEventListener("click", async (event) => {
     event.preventDefault();
     if (isRunning() && matchesCurrentSeries()) {
       primaryBtn.disabled = true;
       const res = await sendBg(MESSAGE.BATCH_CANCEL);
       if (res?.state) syncBatchState(res.state);
+      else renderHeaderAndFooter();
       return;
     }
 
@@ -726,9 +861,11 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
       seriesUrl: scanned.seriesUrl,
       seriesCoverUrl: scanned.pageCoverUrl || "",
       siteHost: scanned.siteHost,
+      mode: downloadMode,
       chapters: chosen,
     });
     if (res?.state) syncBatchState(res.state);
+    else renderHeaderAndFooter();
   });
 
   function syncBatchState(nextState) {
@@ -740,7 +877,14 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
         totalBytes: Number(nextState.stats.totalBytes) || libraryStats.totalBytes,
       };
     }
-    if (Array.isArray(nextState.items) && matchesCurrentSeries()) {
+    if (matchesCurrentSeries() && nextState.status === "running" && nextState.mode) {
+      downloadMode = normalizeChapterMode(nextState.mode);
+    }
+    if (
+      Array.isArray(nextState.items) &&
+      matchesCurrentSeries() &&
+      normalizeChapterMode(nextState.mode) === downloadMode
+    ) {
       for (const item of nextState.items) {
         if (item.status === "done" || item.status === "skipped") {
           savedIds.add(item.id);
@@ -775,6 +919,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
     isScanning: () => scanning,
     refreshLabels() {
       tab.title = t("batchTitle");
+      updateModeToggle();
       renderList();
     },
     show() {

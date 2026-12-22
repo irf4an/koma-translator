@@ -1009,6 +1009,28 @@ button:disabled {
   font-weight: 700;
 }
 
+.chapter-mode-tag {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1.3;
+  letter-spacing: 0.01em;
+}
+
+.chapter-mode-tag--translated {
+  border: 1px solid color-mix(in srgb, var(--mt-ui-accent) 45%, transparent);
+  background: color-mix(in srgb, var(--mt-ui-accent) 12%, transparent);
+  color: var(--mt-ui-accent);
+}
+
+.chapter-mode-tag--original {
+  border: 1px solid color-mix(in srgb, var(--mt-ui-ink) 28%, transparent);
+  background: color-mix(in srgb, var(--mt-ui-ink) 8%, transparent);
+  color: var(--mt-ui-muted);
+}
+
 .chapter-row-meta {
   font-size: 12px;
   font-weight: 500;
@@ -1260,6 +1282,13 @@ button:disabled {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.reader-chapter-sub-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
 }
 
 .reader-page-counter {

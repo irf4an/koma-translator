@@ -3,7 +3,11 @@
 // the Offscreen Document (OCR + Translate + Inpaint + WebP render), saves directly into
 // IndexedDB, and signals fallbackToTab when a site requires live JS/canvas/DRM rendering.
 import { PREFERENCE_KEY } from "../shared/consts.js";
-import { base64ToBlob, normalizeChapterId } from "../shared/chapter-db.js";
+import {
+  base64ToBlob,
+  buildChapterStorageId,
+  normalizeChapterMode,
+} from "../shared/chapter-db.js";
 import { normalizeSeriesKey } from "../reader/series.js";
 import {
   extractMangaDexImageUrls,
@@ -61,6 +65,43 @@ function raceWithAbort(promise, signal) {
       },
     );
   });
+}
+
+function parseDataUrl(dataUrl) {
+  const raw = String(dataUrl || "");
+  const match = /^data:([^;,]+)?;base64,(.+)$/i.exec(raw);
+  if (!match) return null;
+  const mimeType = String(match[1] || "image/png").trim().toLowerCase() || "image/png";
+  return { mimeType, base64: match[2] };
+}
+
+async function extractOriginalMetaAndCover(pageBlob, needCover = false) {
+  if (typeof createImageBitmap !== "function") {
+    return { width: 0, height: 0, coverBlob: null };
+  }
+  let bitmap = null;
+  try {
+    bitmap = await createImageBitmap(pageBlob);
+    const width = bitmap.width || 0;
+    const height = bitmap.height || 0;
+    let coverBlob = null;
+    if (needCover && width > 1 && height > 1 && typeof OffscreenCanvas === "function") {
+      const outW = Math.min(360, width);
+      const cropH = height > width * 2.2 ? Math.round(width * 1.5) : height;
+      const outH = Math.max(1, Math.round(cropH * (outW / width)));
+      const canvas = new OffscreenCanvas(outW, outH);
+      const ctx = canvas.getContext("2d");
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(bitmap, 0, 0, width, cropH, 0, 0, outW, outH);
+      coverBlob = await canvas.convertToBlob({ type: "image/webp", quality: 0.85 });
+    }
+    return { width, height, coverBlob };
+  } catch {
+    return { width: 0, height: 0, coverBlob: null };
+  } finally {
+    bitmap?.close?.();
+  }
 }
 
 export function createHeadlessChapterRunner({
@@ -158,7 +199,7 @@ export function createHeadlessChapterRunner({
     return { ok: false, fallbackToTab: true };
   }
 
-  async function runChapter({ job, item, signal, onProgress = () => {} }) {
+  async function runChapter({ job, item, mode, signal, onProgress = () => {} }) {
     if (signal?.aborted) return { ok: false, aborted: true };
 
     const discovery = await discoverPageUrls(item.url, signal);
@@ -166,13 +207,15 @@ export function createHeadlessChapterRunner({
       return { ok: false, fallbackToTab: true };
     }
 
+    const resolvedMode = normalizeChapterMode(mode ?? job?.mode);
+    const isOriginal = resolvedMode === "original";
     const pageUrls = discovery.pageUrls;
     const totalPages = pageUrls.length;
-    const chapterId = normalizeChapterId(item.id || item.url);
-    const settings = await getSettings();
-    const fromLang = settings?.[PREFERENCE_KEY.FROM_LANG] || "auto";
-    const toLang = settings?.[PREFERENCE_KEY.TO_LANG] || "en";
-    const useLlm = (settings?.[PREFERENCE_KEY.ENGINE_MODE] || "local") === "byok";
+    const chapterId = buildChapterStorageId(item.id || item.url, resolvedMode);
+    const settings = isOriginal ? null : await getSettings();
+    const fromLang = isOriginal ? "" : settings?.[PREFERENCE_KEY.FROM_LANG] || "auto";
+    const toLang = isOriginal ? "" : settings?.[PREFERENCE_KEY.TO_LANG] || "en";
+    const useLlm = !isOriginal && (settings?.[PREFERENCE_KEY.ENGINE_MODE] || "local") === "byok";
     const siteHost = job.siteHost || (() => {
       try {
         return new URL(item.url).hostname.toLowerCase();
@@ -196,6 +239,7 @@ export function createHeadlessChapterRunner({
     let savedCount = savedSet.size;
     await saveChapterStart({
       id: chapterId,
+      mode: resolvedMode,
       title: job.seriesTitle || "Untitled",
       chapterLabel: item.label || "",
       siteHost,
@@ -269,6 +313,10 @@ export function createHeadlessChapterRunner({
       queuePrefetch(pos + 1);
 
       let pageResult = null;
+      let pageBlob = null;
+      let pageWidth = 0;
+      let pageHeight = 0;
+      let fallbackCoverBlob = null;
       let pageErr = null;
       const pageStartedAt = Date.now();
       for (let attempt = 0; attempt <= PAGE_MAX_RETRIES; attempt += 1) {
@@ -277,20 +325,43 @@ export function createHeadlessChapterRunner({
           const dataUrl = await fetchPageDataUrl(pageIndex, pageUrl, attempt > 0);
           if (runSignal.aborted) throw abortError();
 
-          const processed = await raceWithAbort(
-            processOffscreenPage({
-              dataUrl,
-              pageIndex,
-              needFallbackCover: pageIndex === 0,
-              settings,
-              previousContext: useLlm ? chapterContext : [],
-            }),
-            runSignal,
-          );
-          if (!processed?.ok || !processed.blobBase64) {
-            throw new Error(processed?.error || "Headless page render failed");
+          if (isOriginal) {
+            const parsed = parseDataUrl(dataUrl);
+            if (!parsed) {
+              throw new Error("Original image fetch returned invalid data URL");
+            }
+            pageBlob = base64ToBlob(parsed.base64, parsed.mimeType);
+            const meta = await extractOriginalMetaAndCover(pageBlob, pageIndex === 0);
+            pageWidth = meta.width;
+            pageHeight = meta.height;
+            fallbackCoverBlob = meta.coverBlob;
+            pageResult = { usedTranslate: false, nextContext: [] };
+          } else {
+            const processed = await raceWithAbort(
+              processOffscreenPage({
+                dataUrl,
+                pageIndex,
+                needFallbackCover: pageIndex === 0,
+                settings,
+                previousContext: useLlm ? chapterContext : [],
+                mode: resolvedMode,
+              }),
+              runSignal,
+            );
+            if (!processed?.ok || !processed.blobBase64) {
+              throw new Error(processed?.error || "Headless page render failed");
+            }
+            pageResult = processed;
+            pageBlob = base64ToBlob(processed.blobBase64, processed.mimeType || "image/webp");
+            pageWidth = processed.width;
+            pageHeight = processed.height;
+            if (pageIndex === 0 && processed.coverBase64) {
+              fallbackCoverBlob = base64ToBlob(
+                processed.coverBase64,
+                processed.coverMimeType || "image/webp",
+              );
+            }
           }
-          pageResult = processed;
           pageErr = null;
           break;
         } catch (err) {
@@ -304,7 +375,7 @@ export function createHeadlessChapterRunner({
         }
       }
 
-      if (pageErr || !pageResult) {
+      if (pageErr || !pageResult || !pageBlob) {
         throw new Error(
           `Page ${pageIndex + 1}/${totalPages}: ${String(pageErr?.message || pageErr || "Failed")}`,
         );
@@ -324,18 +395,17 @@ export function createHeadlessChapterRunner({
           : null;
         if (officialBlob) {
           coverBlob = officialBlob;
-        } else if (pageResult.coverBase64) {
-          coverBlob = base64ToBlob(pageResult.coverBase64, pageResult.coverMimeType || "image/webp");
+        } else if (fallbackCoverBlob) {
+          coverBlob = fallbackCoverBlob;
         }
       }
 
-      const pageBlob = base64ToBlob(pageResult.blobBase64, pageResult.mimeType || "image/webp");
       const chapterRec = await saveChapterPage({
         chapterId,
         pageIndex,
         sourceUrl: pageUrl,
-        width: pageResult.width,
-        height: pageResult.height,
+        width: pageWidth,
+        height: pageHeight,
         blob: pageBlob,
         coverBlob,
       });
@@ -349,7 +419,7 @@ export function createHeadlessChapterRunner({
       });
 
       return {
-        usedTranslate: pageResult.usedTranslate !== false,
+        usedTranslate: !isOriginal && pageResult.usedTranslate !== false,
         elapsedMs: Date.now() - pageStartedAt,
       };
     };
@@ -397,6 +467,7 @@ export function createHeadlessChapterRunner({
       return {
         ok: true,
         status: "complete",
+        mode: resolvedMode,
         completedPages: totalPages,
         pageCount: totalPages,
         headless: true,
@@ -416,6 +487,7 @@ export function createHeadlessChapterRunner({
         ok: false,
         aborted: isAbort,
         status: savedCount >= 1 ? "partial" : "failed",
+        mode: resolvedMode,
         completedPages: savedCount,
         pageCount: totalPages,
         error: isAbort ? "" : String(err?.message || err || "Headless download failed"),

@@ -59,7 +59,17 @@ export function formatCbzEntryName(pageIndex, totalPages, ext = "webp") {
   return `${String(idx).padStart(width, "0")}.${cleanExt}`;
 }
 
-export function sanitizeCbzFilename(title, chapterLabel = "") {
+function extensionFromMimeType(mimeType) {
+  const clean = String(mimeType || "").split(";")[0].trim().toLowerCase();
+  if (clean === "image/jpeg" || clean === "image/jpg") return "jpg";
+  if (clean === "image/png") return "png";
+  if (clean === "image/webp") return "webp";
+  if (clean === "image/avif") return "avif";
+  if (clean === "image/gif") return "gif";
+  return "webp";
+}
+
+export function sanitizeCbzFilename(title, chapterLabel = "", { mode } = {}) {
   const cleanTitle = cleanFilenamePart(title);
   const cleanChapter = cleanFilenamePart(chapterLabel);
 
@@ -74,11 +84,13 @@ export function sanitizeCbzFilename(title, chapterLabel = "") {
     base = cleanTitle || cleanChapter || "Koma Chapter";
   }
 
-  if (base.length > 160) {
-    base = base.slice(0, 160).replace(/[.\s-]+$/g, "") || "Koma Chapter";
+  const suffix = mode === "original" && !/\(original\)\s*$/i.test(base) ? " (Original)" : "";
+  const maxBaseLen = 160 - suffix.length;
+  if (base.length > maxBaseLen) {
+    base = base.slice(0, maxBaseLen).replace(/[.\s-]+$/g, "") || "Koma Chapter";
   }
 
-  return `${base}.cbz`;
+  return `${base}${suffix}.cbz`;
 }
 
 export function buildCbzBytes(entries) {
@@ -190,7 +202,8 @@ export async function buildCbzBlob(pages) {
       throw new Error(`Page at index ${i} is missing binary data or Blob`);
     }
 
-    const name = page?.name || formatCbzEntryName(i, pages.length, "webp");
+    const ext = extensionFromMimeType(page?.mimeType || page?.blob?.type);
+    const name = page?.name || formatCbzEntryName(i, pages.length, ext);
     entries.push({ name, data, mtime: page?.mtime });
   }
 

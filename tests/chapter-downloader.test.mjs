@@ -6,10 +6,12 @@ import { fileURLToPath } from "node:url";
 import {
   computeBackoffDelayMs,
   computeMissingPageIndices,
+  createChapterDownloader,
   extractChapterMetadata,
   extractLazyImageUrl,
   formatBytesMb,
   mergeDiscoveredTargets,
+  parseDataUrl,
   partitionTargetsForGridFilter,
 } from "../src/content/chapter-downloader.js";
 import { filterCardGridItems } from "../src/content/chapter-gate.js";
@@ -28,13 +30,19 @@ import {
   pickBestMetadataCandidate,
 } from "../src/shared/cover-fetcher.js";
 import {
+  buildChapterStorageId,
   deleteSeriesMeta,
   finalizeChapter,
+  getChapter,
+  getChapterWithPages,
   getSeriesMeta,
+  listChapters,
   normalizeChapterId,
+  normalizeChapterMode,
   saveChapterPage,
   saveChapterStart,
   saveSeriesMeta,
+  stripChapterModeSuffix,
 } from "../src/shared/chapter-db.js";
 import { MESSAGE } from "../src/shared/consts.js";
 import { setUiLang, t } from "../src/shared/i18n.js";
@@ -322,6 +330,7 @@ const readText = (relPath) => fs.readFileSync(path.join(ROOT, relPath), "utf8");
     const requiredKeys = [
       "offlineChapter",
       "offlineDownload",
+      "offlineDownloadOriginal",
       "offlineScanning",
       "offlineDownloading",
       "offlineCancel",
@@ -344,6 +353,8 @@ const readText = (relPath) => fs.readFileSync(path.join(ROOT, relPath), "utf8");
       "readerEmptyHint",
       "readerBadgeComplete",
       "readerBadgePartial",
+      "readerBadgeOriginal",
+      "readerBadgeTranslated",
       "readerRename",
       "readerSave",
       "readerDelete",
@@ -945,6 +956,322 @@ const readText = (relPath) => fs.readFileSync(path.join(ROOT, relPath), "utf8");
   );
   clearAllReadingProgress(mockStorage);
   assert.equal(getChapterReadingProgress("ch2", mockStorage), null);
+}
+
+// 10. VIEW-aware Original vs Translated chapter mode: ID keying, IDB coexistence, legacy default,
+// adjacent navigation, parseDataUrl, and downloader zero-OCR/translate raw-byte path.
+{
+  assert.equal(normalizeChapterMode("original"), "original");
+  assert.equal(normalizeChapterMode("translated"), "translated");
+  assert.equal(normalizeChapterMode(undefined), "translated");
+  assert.equal(normalizeChapterMode("other"), "translated");
+
+  const rawUrl = "https://EXAMPLE.com/manga/solo/ch-1/#page=3";
+  const transId = buildChapterStorageId(rawUrl, "translated");
+  const origId = buildChapterStorageId(rawUrl, "original");
+  assert.equal(transId, "https://example.com/manga/solo/ch-1");
+  assert.equal(origId, "https://example.com/manga/solo/ch-1::original");
+  assert.equal(normalizeChapterId("https://EXAMPLE.com/manga/solo/ch-1/::original"), origId);
+  assert.equal(buildChapterStorageId(origId, "original"), origId);
+  assert.equal(buildChapterStorageId(origId, "translated"), transId);
+  assert.equal(stripChapterModeSuffix(origId), transId);
+
+  const parsedData = parseDataUrl("data:image/jpeg;base64,aGVsbG8=");
+  assert.deepEqual(parsedData, { mimeType: "image/jpeg", base64: "aGVsbG8=" });
+  assert.equal(parseDataUrl("https://cdn.example/page.jpg"), null);
+
+  // Coexistence in IndexedDB + legacy record without mode defaults to "translated".
+  const prevIndexedDb = globalThis.indexedDB;
+  try {
+    const dbs = new Map();
+    const makeReq = () => ({ result: undefined, error: null, onsuccess: null, onerror: null, onupgradeneeded: null, onblocked: null });
+    const fire = (fn, ev) => { if (typeof fn === "function") fn(ev); };
+    globalThis.indexedDB = {
+      open(name, version) {
+        const req = makeReq();
+        queueMicrotask(() => {
+          let dbState = dbs.get(name);
+          const isNew = !dbState;
+          if (!dbState) {
+            dbState = { version, stores: new Map() };
+            dbs.set(name, dbState);
+          }
+          const db = {
+            name,
+            version,
+            onclose: null,
+            onversionchange: null,
+            objectStoreNames: { contains: (s) => dbState.stores.has(s) },
+            createObjectStore(sName, opts) {
+              const storeState = { keyPath: opts.keyPath, data: new Map(), indexes: new Map() };
+              dbState.stores.set(sName, storeState);
+              return {
+                createIndex(idxName, keyPath, idxOpts) {
+                  storeState.indexes.set(idxName, { keyPath, opts: idxOpts });
+                },
+              };
+            },
+            transaction(_storeNames, mode) {
+              const tx = { mode, error: null, oncomplete: null, onerror: null, onabort: null, _pending: 0, _doneScheduled: false };
+              const maybeComplete = () => {
+                if (tx._pending === 0 && !tx._doneScheduled) {
+                  tx._doneScheduled = true;
+                  queueMicrotask(() => fire(tx.oncomplete, {}));
+                }
+              };
+              const wrapOp = (fn) => {
+                const opReq = makeReq();
+                tx._pending += 1;
+                queueMicrotask(() => {
+                  try {
+                    opReq.result = fn();
+                    fire(opReq.onsuccess, { target: opReq });
+                  } catch (err) {
+                    opReq.error = err;
+                    tx.error = err;
+                    fire(opReq.onerror, { target: opReq });
+                  } finally {
+                    tx._pending -= 1;
+                    maybeComplete();
+                  }
+                });
+                return opReq;
+              };
+              tx.objectStore = (sName) => {
+                const storeState = dbState.stores.get(sName);
+                return {
+                  get: (k) => wrapOp(() => storeState.data.get(k)),
+                  put: (val) => wrapOp(() => {
+                    const k = val[storeState.keyPath];
+                    storeState.data.set(k, val);
+                    return k;
+                  }),
+                  delete: (k) => wrapOp(() => { storeState.data.delete(k); }),
+                  clear: () => wrapOp(() => { storeState.data.clear(); }),
+                  getAll: () => wrapOp(() => Array.from(storeState.data.values())),
+                  index: (idxName) => {
+                    const idx = storeState.indexes.get(idxName);
+                    return {
+                      getAll: (key) => wrapOp(() => Array.from(storeState.data.values()).filter((v) => v[idx.keyPath] === key)),
+                      getAllKeys: (key) => wrapOp(() => Array.from(storeState.data.values()).filter((v) => v[idx.keyPath] === key).map((v) => v[storeState.keyPath])),
+                    };
+                  },
+                };
+              };
+              queueMicrotask(maybeComplete);
+              return tx;
+            },
+            close() { fire(db.onclose, {}); },
+          };
+          req.result = db;
+          if (isNew) fire(req.onupgradeneeded, { target: req });
+          fire(req.onsuccess, { target: req });
+        });
+        return req;
+      },
+    };
+
+    const transRec = await saveChapterStart({
+      id: transId,
+      mode: "translated",
+      title: "Solo Leveling",
+      chapterLabel: "Chapter 1",
+      sourceUrl: transId,
+      fromLang: "ko",
+      toLang: "en",
+      pageCount: 1,
+    });
+    const transBytes = new Uint8Array([1, 2, 3, 4]);
+    await saveChapterPage({
+      chapterId: transId,
+      pageIndex: 0,
+      blob: new Blob([transBytes], { type: "image/webp" }),
+    });
+    await finalizeChapter(transId, { status: "complete", pageCount: 1 });
+
+    const origRec = await saveChapterStart({
+      id: transId,
+      mode: "original",
+      title: "Solo Leveling",
+      chapterLabel: "Chapter 1",
+      sourceUrl: transId,
+      pageCount: 1,
+    });
+    const origBytes = new Uint8Array([9, 8, 7, 6, 5]);
+    await saveChapterPage({
+      chapterId: origRec.id,
+      pageIndex: 0,
+      blob: new Blob([origBytes], { type: "image/jpeg" }),
+    });
+    await finalizeChapter(origRec.id, { status: "complete", pageCount: 1 });
+
+    assert.equal(transRec.id, transId);
+    assert.equal(origRec.id, origId);
+    assert.equal(origRec.sourceUrl, transId);
+    assert.equal(origRec.fromLang, "");
+    assert.equal(origRec.toLang, "");
+
+    // Simulate legacy record without mode field.
+    const legacyDb = dbs.get("koma-offline-chapters");
+    legacyDb.stores.get("chapters").data.set("https://example.com/manga/solo/ch-2", {
+      id: "https://example.com/manga/solo/ch-2",
+      title: "Solo Leveling",
+      chapterLabel: "Chapter 2",
+      siteHost: "example.com",
+      status: "complete",
+      pageCount: 1,
+      completedPages: 1,
+      totalBytes: 100,
+      updatedAt: Date.now(),
+    });
+
+    const loadedTrans = await getChapterWithPages(transId);
+    const loadedOrig = await getChapterWithPages(origId);
+    const loadedLegacy = await getChapter("https://example.com/manga/solo/ch-2");
+    assert.equal(loadedTrans.chapter.mode, "translated");
+    assert.equal(loadedOrig.chapter.mode, "original");
+    assert.equal(loadedLegacy.mode, "translated");
+    assert.deepEqual(new Uint8Array(await loadedTrans.pages[0].blob.arrayBuffer()), transBytes);
+    assert.deepEqual(new Uint8Array(await loadedOrig.pages[0].blob.arrayBuffer()), origBytes);
+
+    const all = await listChapters();
+    assert.equal(all.length, 3);
+    const adjTrans = findAdjacentChapters(all, transId);
+    assert.equal(adjTrans.prevChapter, null);
+    assert.equal(adjTrans.nextChapter?.id, "https://example.com/manga/solo/ch-2");
+    const adjOrig = findAdjacentChapters(all, origId);
+    assert.equal(adjOrig.prevChapter, null);
+    assert.equal(adjOrig.nextChapter, null);
+  } finally {
+    globalThis.indexedDB = prevIndexedDb;
+  }
+
+  // Verify createChapterDownloader in "original" mode skips OCR/translate/inpaint and preserves raw bytes.
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevLocation = globalThis.location;
+  const prevChrome = globalThis.chrome;
+  const prevGetComputedStyle = globalThis.getComputedStyle;
+  const prevNode = globalThis.Node;
+  try {
+    const rawBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+    const rawBase64 = Buffer.from(rawBytes).toString("base64");
+    const sentMessages = [];
+    const mockImg = {
+      tagName: "IMG",
+      isConnected: true,
+      complete: true,
+      naturalWidth: 900,
+      naturalHeight: 1300,
+      currentSrc: "https://cdn.example/raw-p1.jpg",
+      src: "https://cdn.example/raw-p1.jpg",
+      classList: { contains: () => false },
+      parentElement: null,
+      offsetParent: {},
+      getBoundingClientRect: () => ({ top: 0, left: 0, width: 900, height: 1300 }),
+      getAttribute: (name) => (name === "src" ? "https://cdn.example/raw-p1.jpg" : ""),
+      hasAttribute: (name) => name === "src",
+      compareDocumentPosition: () => 0,
+      closest: () => null,
+    };
+
+    const qsa = (sel) => (sel === "img" ? [mockImg] : []);
+    globalThis.location = new URL("https://example.com/manga/raw-test/chapter-5");
+    const mockGetComputedStyle = () => ({ display: "block", visibility: "visible", opacity: "1", overflowY: "visible" });
+    globalThis.getComputedStyle = mockGetComputedStyle;
+    globalThis.Node = { DOCUMENT_POSITION_FOLLOWING: 4, DOCUMENT_POSITION_PRECEDING: 2 };
+    globalThis.window = {
+      innerWidth: 1280,
+      innerHeight: 900,
+      scrollX: 0,
+      scrollY: 0,
+      scrollTo: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      getComputedStyle: mockGetComputedStyle,
+    };
+    globalThis.document = {
+      title: "Raw Test Chapter 5",
+      body: { scrollHeight: 1300, querySelector: () => null, querySelectorAll: qsa },
+      scrollingElement: { scrollHeight: 1300 },
+      documentElement: { scrollHeight: 1300, querySelector: () => null, querySelectorAll: qsa },
+      querySelector: () => null,
+      querySelectorAll: qsa,
+      fonts: { ready: Promise.resolve() },
+    };
+    globalThis.chrome = {
+      runtime: {
+        lastError: null,
+        sendMessage(msg, cb) {
+          sentMessages.push(msg);
+          if (msg.type === MESSAGE.FETCH_IMAGE) {
+            cb({ ok: true, dataUrl: `data:image/jpeg;base64,${rawBase64}` });
+          } else if (msg.type === MESSAGE.CHAPTER_DB_SAVE_START) {
+            cb({ ok: true, chapter: { ...msg.payload, completedPages: 0, totalBytes: 0 } });
+          } else if (msg.type === MESSAGE.CHAPTER_DB_SAVE_PAGE) {
+            cb({ ok: true, chapter: { completedPages: 1, totalBytes: rawBytes.length }, stats: { chapterCount: 1, totalBytes: rawBytes.length } });
+          } else if (msg.type === MESSAGE.CHAPTER_DB_GET_STATUS) {
+            cb({
+              ok: true,
+              chapter: { id: msg.payload.chapterId, mode: "original", status: "complete", pageCount: 1, completedPages: 1, totalBytes: rawBytes.length },
+              savedIndices: [0],
+              stats: { chapterCount: 1, totalBytes: rawBytes.length },
+            });
+          } else if (msg.type === MESSAGE.FETCH_MANGA_COVER) {
+            cb({ ok: true, found: false });
+          } else {
+            cb({ ok: true });
+          }
+        },
+      },
+    };
+
+    const states = [];
+    const downloader = createChapterDownloader({
+      getSettings: async () => {
+        throw new Error("Original mode should not read translation settings");
+      },
+      getOverlays: () => new Map(),
+      getInFlightPromises: () => new Map(),
+      getChapterContext: () => [],
+      setChapterContext: () => {},
+      getViewMode: () => "original",
+      buildPunchedInpaintCanvas: () => { throw new Error("Original mode must not build inpaint canvas"); },
+      fetchCleanBaseImage: async () => { throw new Error("Original mode must prefer raw FETCH_IMAGE bytes"); },
+      loadImageElement: async () => { throw new Error("Original mode does not require image decoding when dims are known"); },
+      isRateLimitError: () => false,
+      onStateChange: (st) => states.push(st),
+    });
+
+    const result = await downloader.startDownload({ resume: false, silentUnload: true });
+    assert.equal(result.ok, true, result.error);
+    assert.equal(result.mode, "original");
+    assert.equal(result.completedPages, 1);
+
+    const msgTypes = sentMessages.map((m) => m.type);
+    assert.equal(msgTypes.includes(MESSAGE.OFFSCREEN_OCR), false, "Must skip OCR");
+    assert.equal(msgTypes.includes(MESSAGE.OFFSCREEN_INPAINT_REFINE), false, "Must skip inpaint refine");
+    assert.equal(msgTypes.includes(MESSAGE.BYOK_TRANSLATE), false, "Must skip BYOK translate");
+    assert.equal(msgTypes.includes(MESSAGE.TRANSLATE_FETCH), false, "Must skip translate fetch");
+
+    const startMsg = sentMessages.find((m) => m.type === MESSAGE.CHAPTER_DB_SAVE_START);
+    assert.equal(startMsg.payload.id, "https://example.com/manga/raw-test/chapter-5::original");
+    assert.equal(startMsg.payload.mode, "original");
+    const savePageMsg = sentMessages.find((m) => m.type === MESSAGE.CHAPTER_DB_SAVE_PAGE);
+    assert.equal(savePageMsg.payload.chapterId, "https://example.com/manga/raw-test/chapter-5::original");
+    assert.equal(savePageMsg.payload.mimeType, "image/jpeg");
+    assert.equal(savePageMsg.payload.blobBase64, rawBase64);
+    assert.equal(savePageMsg.payload.width, 900);
+    assert.equal(savePageMsg.payload.height, 1300);
+    assert.equal(states.at(-1)?.mode, "original");
+  } finally {
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+    globalThis.location = prevLocation;
+    globalThis.chrome = prevChrome;
+    globalThis.getComputedStyle = prevGetComputedStyle;
+    globalThis.Node = prevNode;
+  }
 }
 
 console.log(

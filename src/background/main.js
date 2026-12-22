@@ -10,6 +10,7 @@ import {
 import {
   base64ToBlob,
   blobToBase64,
+  buildChapterStorageId,
   deleteChapter,
   finalizeChapter,
   getChapter,
@@ -18,6 +19,7 @@ import {
   getStorageStats,
   listChapters,
   normalizeChapterId,
+  normalizeChapterMode,
   saveChapterPage,
   saveChapterStart,
   saveSeriesMeta,
@@ -694,12 +696,15 @@ async function handleChapterDbSavePage(payload = {}) {
   if (!payload.blobBase64) {
     throw new Error("Missing blobBase64");
   }
+  const chapterId = payload.mode
+    ? buildChapterStorageId(payload.chapterId, payload.mode)
+    : payload.chapterId;
   const blob = base64ToBlob(payload.blobBase64, payload.mimeType || "image/webp");
   const coverBlob = payload.coverBase64
     ? base64ToBlob(payload.coverBase64, payload.coverMimeType || "image/webp")
     : null;
   const chapter = await saveChapterPage({
-    chapterId: payload.chapterId,
+    chapterId,
     pageIndex: payload.pageIndex,
     sourceUrl: payload.sourceUrl,
     width: payload.width,
@@ -712,7 +717,10 @@ async function handleChapterDbSavePage(payload = {}) {
 }
 
 async function handleChapterDbFinalize(payload = {}) {
-  const chapter = await finalizeChapter(payload.chapterId, {
+  const chapterId = payload.mode
+    ? buildChapterStorageId(payload.chapterId, payload.mode)
+    : payload.chapterId;
+  const chapter = await finalizeChapter(chapterId, {
     status: payload.status,
     pageCount: payload.pageCount,
   });
@@ -721,7 +729,9 @@ async function handleChapterDbFinalize(payload = {}) {
 }
 
 async function handleChapterDbGetStatus(payload = {}) {
-  const chapterId = payload.chapterId;
+  const chapterId = payload.mode
+    ? buildChapterStorageId(payload.chapterId, payload.mode)
+    : payload.chapterId;
   const [chapter, savedIndices, stats] = await Promise.all([
     getChapter(chapterId),
     getSavedPageIndices(chapterId),
@@ -736,7 +746,10 @@ async function handleChapterDbGetStatus(payload = {}) {
 }
 
 async function handleChapterDbGetPage(payload = {}) {
-  const page = await getChapterPage(payload.chapterId, payload.pageIndex);
+  const chapterId = payload.mode
+    ? buildChapterStorageId(payload.chapterId, payload.mode)
+    : payload.chapterId;
+  const page = await getChapterPage(chapterId, payload.pageIndex);
   if (!page) {
     return { ok: true, page: null };
   }
@@ -756,7 +769,10 @@ async function handleChapterDbGetPage(payload = {}) {
 }
 
 async function handleChapterDbDelete(payload = {}) {
-  await deleteChapter(payload.chapterId);
+  const chapterId = payload.mode
+    ? buildChapterStorageId(payload.chapterId, payload.mode)
+    : payload.chapterId;
+  await deleteChapter(chapterId);
   const stats = await getStorageStats();
   return { ok: true, stats };
 }
@@ -768,6 +784,7 @@ async function handleChapterDbStats() {
 
 async function handleChapterDbCheckSaved(payload = {}) {
   const ids = Array.isArray(payload.chapterIds) ? payload.chapterIds : [];
+  const hasMode = payload.mode !== undefined && payload.mode !== null && payload.mode !== "";
   const [chapters, stats] = await Promise.all([listChapters().catch(() => []), getStorageStats()]);
   const byId = new Map();
   for (const ch of chapters) {
@@ -777,7 +794,8 @@ async function handleChapterDbCheckSaved(payload = {}) {
   const partialIds = [];
   for (const rawId of ids) {
     const id = normalizeChapterId(rawId);
-    const ch = byId.get(id);
+    const lookupId = hasMode ? buildChapterStorageId(rawId, payload.mode) : id;
+    const ch = byId.get(lookupId);
     if (!ch) continue;
     const total = Number(ch.pageCount) || 0;
     const done = Number(ch.completedPages) || 0;
@@ -896,6 +914,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         seriesCoverUrl: payload.seriesCoverUrl,
         siteHost: payload.siteHost,
         chapters: payload.chapters,
+        mode: normalizeChapterMode(payload.mode),
         sourceTabId: sender?.tab?.id ?? null,
       })
       .then((state) => sendResponse({ ok: true, state }))

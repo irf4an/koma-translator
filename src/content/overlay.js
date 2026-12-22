@@ -1,5 +1,6 @@
 // Overlay bubbles drawn on top of each detected image, plus the status badge.
 import { PREFERENCE_KEY, STATUS, TARGET_LANGS } from "../shared/consts.js";
+import { normalizeChapterMode } from "../shared/chapter-db.js";
 import { t } from "../shared/i18n.js";
 import { normalizeUiTheme, UI_THEME_CSS } from "../shared/ui-theme.js";
 import { resolveBubbleOverlaps } from "./layout.js";
@@ -501,6 +502,44 @@ const CSS = `${UI_THEME_CSS}
   flex-direction: column;
   gap: 8px;
 }
+.mt-batch-mode-seg {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--mt-ui-ink) 16%, transparent);
+  background: var(--mt-ui-wash);
+}
+.mt-batch-mode-btn {
+  all: unset;
+  box-sizing: border-box;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+  font: 650 11.5px/1 system-ui, -apple-system, "Segoe UI", sans-serif;
+  color: var(--mt-ui-muted);
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 120ms ease-out, color 120ms ease-out;
+}
+.mt-batch-mode-btn:hover:not(:disabled):not(.is-active) {
+  color: var(--mt-ui-ink);
+}
+.mt-batch-mode-btn.is-active {
+  background: var(--mt-ui-accent);
+  color: var(--mt-ui-surface);
+}
+.mt-batch-mode-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.mt-batch-mode-btn:focus-visible {
+  outline: 2px solid var(--mt-ui-accent);
+  outline-offset: 1px;
+}
 .mt-batch-select-row {
   display: flex;
   align-items: center;
@@ -718,16 +757,57 @@ const CSS = `${UI_THEME_CSS}
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.mt-batch-error-detail {
-  margin: -3px 0 0;
+.mt-batch-tab-notice {
+  margin: 0;
+  padding: 6px 9px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--mt-ui-accent) 28%, transparent);
+  background: color-mix(in srgb, var(--mt-ui-accent) 8%, var(--mt-ui-surface));
+  color: var(--mt-ui-ink);
   font: 500 10.5px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif;
-  color: #b91c1c;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  word-break: break-word;
+  text-wrap: pretty;
 }
+.mt-batch-error-box {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 8px 9px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, #b91c1c 30%, transparent);
+  background: #fef2f2;
+}
+.mt-batch-error-detail {
+  margin: 0;
+  font: 500 10.5px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+  color: #b91c1c;
+  word-break: break-word;
+  text-wrap: pretty;
+}
+.mt-batch-retry-btn {
+  all: unset;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font: 700 11px/1 system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-variant-numeric: tabular-nums;
+  border: 1px solid color-mix(in srgb, #b91c1c 45%, transparent);
+  background: var(--mt-ui-surface);
+  color: #b91c1c;
+  cursor: pointer;
+  transition: background-color 120ms ease-out, border-color 120ms ease-out;
+}
+.mt-batch-retry-btn:hover:not(:disabled) {
+  background: #fee2e2;
+  border-color: color-mix(in srgb, #b91c1c 65%, transparent);
+}
+.mt-batch-retry-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.mt-batch-retry-btn:focus-visible { outline: 2px solid #b91c1c; outline-offset: 2px; }
 .mt-batch-primary-btn {
   all: unset;
   box-sizing: border-box;
@@ -797,7 +877,7 @@ const CSS = `${UI_THEME_CSS}
 }
 .mt-batch-library-btn:focus-visible { outline: 2px solid var(--mt-ui-accent); outline-offset: 2px; }
 @media (prefers-reduced-motion: reduce) {
-  .mt-drawer, .mt-drawer-tab, .mt-drawer-progress-fill, .mt-batch-check-box, .mt-batch-row, .mt-batch-primary-btn, .mt-batch-rescan, .mt-batch-library-btn, .mt-batch-link, .mt-batch-range { transition: none; }
+  .mt-drawer, .mt-drawer-tab, .mt-drawer-progress-fill, .mt-batch-check-box, .mt-batch-row, .mt-batch-primary-btn, .mt-batch-retry-btn, .mt-batch-rescan, .mt-batch-library-btn, .mt-batch-link, .mt-batch-range { transition: none; }
 }
 `;
 
@@ -1679,6 +1759,7 @@ export function createSideDrawer(
     settings[PREFERENCE_KEY.TO_LANG],
     onToChange,
   );
+  let currentViewMode = "translated";
   const viewField = makeSelectField(
     "drawerView",
     [
@@ -1686,7 +1767,11 @@ export function createSideDrawer(
       ["original", t("viewOriginal")],
     ],
     "translated",
-    onViewChange,
+    (mode) => {
+      currentViewMode = normalizeChapterMode(mode);
+      renderOffline();
+      onViewChange?.(currentViewMode);
+    },
   );
 
   // Font size slider: value 7 means Auto; 8..24 means exact max pixel size.
@@ -1763,6 +1848,7 @@ export function createSideDrawer(
   let offlineState = {
     status: "idle",
     phase: "",
+    mode: "translated",
     completedPages: 0,
     pageCount: 0,
     totalBytes: 0,
@@ -1771,11 +1857,12 @@ export function createSideDrawer(
     libraryBytes: 0,
   };
 
-  const makeOfflineButton = (label, { primary = false, action = "", onClick } = {}) => {
+  const makeOfflineButton = (label, { primary = false, action = "", mode = "", onClick } = {}) => {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = primary ? "mt-drawer-btn mt-drawer-btn--primary" : "mt-drawer-btn";
     if (action) btn.dataset.offlineAction = action;
+    if (mode) btn.dataset.offlineMode = mode;
     btn.textContent = label;
     btn.addEventListener("click", (event) => {
       event.preventDefault();
@@ -1786,6 +1873,9 @@ export function createSideDrawer(
 
   const renderOffline = () => {
     const st = offlineState;
+    const activeMode =
+      st.status === "idle" ? currentViewMode : normalizeChapterMode(st.mode || currentViewMode);
+    const modeLabel = activeMode === "original" ? t("viewOriginal") : t("viewTranslated");
     offlineTitle.textContent = t("offlineChapter");
     offlineActions.textContent = "";
     offlineStatus.dataset.error = st.error ? "1" : "0";
@@ -1793,11 +1883,12 @@ export function createSideDrawer(
 
     if (st.status === "downloading") {
       if (st.phase === "scanning" || st.pageCount === 0) {
-        offlineStatus.textContent =
+        const baseScan =
           st.pageCount > 0 ? `${t("offlineScanning")} (${st.pageCount})` : t("offlineScanning");
+        offlineStatus.textContent = `${baseScan} · ${modeLabel}`;
         offlineProgressFill.style.width = "12%";
       } else {
-        offlineStatus.textContent = `${t("offlineDownloading")} ${st.completedPages} / ${st.pageCount}`;
+        offlineStatus.textContent = `${t("offlineDownloading")} ${st.completedPages} / ${st.pageCount} · ${modeLabel}`;
         const pct = Math.min(100, Math.round((st.completedPages / st.pageCount) * 100));
         offlineProgressFill.style.width = `${pct}%`;
       }
@@ -1808,7 +1899,7 @@ export function createSideDrawer(
       );
     } else if (st.status === "partial") {
       offlineProgress.hidden = true;
-      const baseText = `${st.completedPages} / ${st.pageCount} ${t("offlineSavedShort")}`;
+      const baseText = `${st.completedPages} / ${st.pageCount} ${t("offlineSavedShort")} · ${modeLabel}`;
       offlineStatus.textContent = st.error ? `${baseText} · ${st.error}` : baseText;
       offlineStatus.hidden = false;
       offlineActions.append(
@@ -1819,7 +1910,7 @@ export function createSideDrawer(
     } else if (st.status === "complete") {
       offlineProgress.hidden = true;
       const pageTotal = st.pageCount || st.completedPages;
-      offlineStatus.textContent = `${t("offlineSavedBadge")} · ${pageTotal}p · ${formatDrawerMb(st.totalBytes)}`;
+      offlineStatus.textContent = `${t("offlineSavedBadge")} · ${modeLabel} · ${pageTotal}p · ${formatDrawerMb(st.totalBytes)}`;
       offlineStatus.hidden = false;
       offlineActions.append(
         makeOfflineButton(t("offlineRead"), { primary: true, action: "read", onClick: onOfflineRead }),
@@ -1835,8 +1926,15 @@ export function createSideDrawer(
         offlineStatus.textContent = "";
         offlineStatus.hidden = true;
       }
+      const downloadLabel =
+        currentViewMode === "original" ? t("offlineDownloadOriginal") : t("offlineDownload");
       offlineActions.append(
-        makeOfflineButton(t("offlineDownload"), { primary: true, action: "download", onClick: onOfflineDownload }),
+        makeOfflineButton(downloadLabel, {
+          primary: true,
+          action: "download",
+          mode: currentViewMode,
+          onClick: onOfflineDownload,
+        }),
       );
     }
 
@@ -1852,6 +1950,7 @@ export function createSideDrawer(
     offlineState = {
       status,
       phase: nextState?.phase ? String(nextState.phase) : "",
+      mode: nextState?.mode ? normalizeChapterMode(nextState.mode) : currentViewMode,
       completedPages: Math.max(0, Number(nextState?.completedPages) || 0),
       pageCount: Math.max(0, Number(nextState?.pageCount) || 0),
       totalBytes: Math.max(0, Number(nextState?.totalBytes) || 0),
@@ -1897,7 +1996,11 @@ export function createSideDrawer(
         syncSliderDisplay(nextSettings[PREFERENCE_KEY.FONT_SIZE]);
         setTheme(nextSettings[PREFERENCE_KEY.UI_THEME]);
       }
-      if (viewMode) viewField.select.value = viewMode;
+      if (viewMode) {
+        currentViewMode = normalizeChapterMode(viewMode);
+        viewField.select.value = currentViewMode;
+        renderOffline();
+      }
     },
     refreshLabels() {
       toField.title.textContent = t("drawerTo");

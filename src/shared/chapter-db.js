@@ -4,6 +4,7 @@ const CHAPTERS_STORE = "chapters";
 const PAGES_STORE = "pages";
 const SERIES_META_STORE = "seriesMeta";
 const BASE64_CHUNK_SIZE = 0x8000;
+const ORIGINAL_ID_SUFFIX = "::original";
 
 let cachedDbPromise = null;
 let cachedIndexedDbRef = null;
@@ -23,9 +24,31 @@ function txDone(tx) {
   });
 }
 
+export function normalizeChapterMode(mode) {
+  return mode === "original" ? "original" : "translated";
+}
+
+export function stripChapterModeSuffix(chapterId) {
+  const raw = String(chapterId || "").trim();
+  if (raw.endsWith(ORIGINAL_ID_SUFFIX)) {
+    return raw.slice(0, -ORIGINAL_ID_SUFFIX.length);
+  }
+  return raw;
+}
+
+function inferModeFromId(chapterId) {
+  return String(chapterId || "").trim().endsWith(ORIGINAL_ID_SUFFIX) ? "original" : "translated";
+}
+
+function withNormalizedMode(record) {
+  if (!record) return null;
+  const mode = record.mode ? normalizeChapterMode(record.mode) : inferModeFromId(record.id);
+  return { ...record, mode };
+}
+
 function safeHostOf(urlString) {
   try {
-    const parsed = new URL(urlString);
+    const parsed = new URL(stripChapterModeSuffix(urlString));
     return parsed.hostname.toLowerCase();
   } catch {
     return "";
@@ -35,20 +58,33 @@ function safeHostOf(urlString) {
 export function normalizeChapterId(urlString) {
   const raw = String(urlString || "").trim();
   if (!raw) return "";
+  const isOriginal = raw.endsWith(ORIGINAL_ID_SUFFIX);
+  const baseRaw = isOriginal ? raw.slice(0, -ORIGINAL_ID_SUFFIX.length) : raw;
+  if (!baseRaw) return "";
+  let normalized;
   try {
-    const parsed = new URL(raw);
+    const parsed = new URL(baseRaw);
     parsed.hash = "";
     if (parsed.pathname.length > 1) {
       parsed.pathname = parsed.pathname.replace(/\/+$/, "") || "/";
     }
-    return parsed.toString();
+    normalized = parsed.toString();
   } catch {
-    const withoutHash = raw.split("#")[0];
+    const withoutHash = baseRaw.split("#")[0];
     if (withoutHash.length > 1) {
-      return withoutHash.replace(/\/+$/, "") || "/";
+      normalized = withoutHash.replace(/\/+$/, "") || "/";
+    } else {
+      normalized = withoutHash;
     }
-    return withoutHash;
   }
+  if (!normalized) return "";
+  return isOriginal ? `${normalized}${ORIGINAL_ID_SUFFIX}` : normalized;
+}
+
+export function buildChapterStorageId(urlOrId, mode = "translated") {
+  const base = normalizeChapterId(stripChapterModeSuffix(urlOrId));
+  if (!base) return "";
+  return normalizeChapterMode(mode) === "original" ? `${base}${ORIGINAL_ID_SUFFIX}` : base;
 }
 
 export function openChapterDb() {
@@ -116,8 +152,13 @@ export async function saveChapterStart({
   fromLang,
   toLang,
   pageCount = 0,
+  mode,
 } = {}) {
-  const chapterId = normalizeChapterId(id || sourceUrl || "");
+  const requestedMode =
+    mode !== undefined && mode !== null
+      ? normalizeChapterMode(mode)
+      : inferModeFromId(id);
+  const chapterId = buildChapterStorageId(id || sourceUrl || "", requestedMode);
   if (!chapterId) {
     throw new Error("saveChapterStart requires a valid id or sourceUrl");
   }
@@ -129,7 +170,13 @@ export async function saveChapterStart({
 
   const existing = await reqToPromise(store.get(chapterId));
   const now = Date.now();
-  const resolvedSourceUrl = String(sourceUrl || existing?.sourceUrl || chapterId);
+  const finalMode =
+    mode !== undefined && mode !== null
+      ? normalizeChapterMode(mode)
+      : normalizeChapterMode(existing?.mode ?? requestedMode);
+  const resolvedSourceUrl = stripChapterModeSuffix(
+    String(sourceUrl || existing?.sourceUrl || chapterId),
+  );
   const resolvedTitle = String(title ?? existing?.title ?? "").trim() || "Untitled";
   const resolvedLabel =
     chapterLabel !== undefined
@@ -138,17 +185,30 @@ export async function saveChapterStart({
   const resolvedHost =
     String(siteHost || "").trim() || existing?.siteHost || safeHostOf(resolvedSourceUrl);
   const resolvedPageCount = Math.max(0, Number(pageCount) || 0);
+  const resolvedFromLang =
+    finalMode === "original"
+      ? fromLang !== undefined
+        ? String(fromLang)
+        : String(existing?.fromLang ?? "")
+      : String(fromLang || existing?.fromLang || "auto");
+  const resolvedToLang =
+    finalMode === "original"
+      ? toLang !== undefined
+        ? String(toLang)
+        : String(existing?.toLang ?? "")
+      : String(toLang || existing?.toLang || "en");
 
   const record = existing
     ? {
         ...existing,
         id: chapterId,
+        mode: finalMode,
         title: resolvedTitle,
         chapterLabel: resolvedLabel,
         siteHost: resolvedHost,
         sourceUrl: resolvedSourceUrl,
-        fromLang: String(fromLang || existing.fromLang || "auto"),
-        toLang: String(toLang || existing.toLang || "en"),
+        fromLang: resolvedFromLang,
+        toLang: resolvedToLang,
         pageCount: resolvedPageCount,
         completedPages: Number(existing.completedPages) || 0,
         status: "downloading",
@@ -159,12 +219,13 @@ export async function saveChapterStart({
       }
     : {
         id: chapterId,
+        mode: finalMode,
         title: resolvedTitle,
         chapterLabel: resolvedLabel,
         siteHost: resolvedHost,
         sourceUrl: resolvedSourceUrl,
-        fromLang: String(fromLang || "auto"),
-        toLang: String(toLang || "en"),
+        fromLang: resolvedFromLang,
+        toLang: resolvedToLang,
         pageCount: resolvedPageCount,
         completedPages: 0,
         status: "downloading",
@@ -227,9 +288,11 @@ export async function saveChapterPage({
 
   const existingChapter = await reqToPromise(chaptersStore.get(cid));
   const now = Date.now();
+  const fallbackMode = inferModeFromId(cid);
   const nextChapter = existingChapter
     ? {
         ...existingChapter,
+        mode: normalizeChapterMode(existingChapter.mode ?? fallbackMode),
         completedPages,
         totalBytes,
         coverBlob: pageIndex === 0 && coverBlob ? coverBlob : existingChapter.coverBlob ?? null,
@@ -237,12 +300,13 @@ export async function saveChapterPage({
       }
     : {
         id: cid,
+        mode: fallbackMode,
         title: "Untitled",
         chapterLabel: "",
         siteHost: safeHostOf(cid),
-        sourceUrl: cid,
-        fromLang: "auto",
-        toLang: "en",
+        sourceUrl: stripChapterModeSuffix(cid),
+        fromLang: fallbackMode === "original" ? "" : "auto",
+        toLang: fallbackMode === "original" ? "" : "en",
         pageCount: Math.max(completedPages, pageIndex + 1),
         completedPages,
         status: "downloading",
@@ -275,7 +339,7 @@ export async function finalizeChapter(chapterId, { status, pageCount } = {}) {
     return null;
   }
 
-  const updated = {
+  const updated = withNormalizedMode({
     ...existing,
     status,
     pageCount:
@@ -283,7 +347,7 @@ export async function finalizeChapter(chapterId, { status, pageCount } = {}) {
         ? Math.max(0, Number(pageCount) || 0)
         : existing.pageCount,
     updatedAt: Date.now(),
-  };
+  });
 
   await reqToPromise(store.put(updated));
   await done;
@@ -299,7 +363,7 @@ export async function getChapter(chapterId) {
   const done = txDone(tx);
   const result = await reqToPromise(tx.objectStore(CHAPTERS_STORE).get(cid));
   await done;
-  return result || null;
+  return withNormalizedMode(result);
 }
 
 export async function getChapterPage(chapterId, pageIndex) {
@@ -334,7 +398,7 @@ export async function getChapterWithPages(chapterId) {
   await done;
 
   pages.sort((a, b) => (a.pageIndex || 0) - (b.pageIndex || 0));
-  return { chapter, pages };
+  return { chapter: withNormalizedMode(chapter), pages };
 }
 
 export async function getSavedPageIndices(chapterId) {
@@ -360,7 +424,9 @@ export async function listChapters() {
   const chapters = await reqToPromise(tx.objectStore(CHAPTERS_STORE).getAll());
   await done;
 
-  return chapters.sort((a, b) => (Number(b?.updatedAt) || 0) - (Number(a?.updatedAt) || 0));
+  return chapters
+    .map(withNormalizedMode)
+    .sort((a, b) => (Number(b?.updatedAt) || 0) - (Number(a?.updatedAt) || 0));
 }
 
 export async function renameChapter(chapterId, { title, chapterLabel } = {}) {
@@ -378,13 +444,13 @@ export async function renameChapter(chapterId, { title, chapterLabel } = {}) {
     return null;
   }
 
-  const updated = {
+  const updated = withNormalizedMode({
     ...existing,
     title: title !== undefined ? String(title || "").trim() || "Untitled" : existing.title,
     chapterLabel:
       chapterLabel !== undefined ? String(chapterLabel || "").trim() : existing.chapterLabel,
     updatedAt: Date.now(),
-  };
+  });
 
   await reqToPromise(store.put(updated));
   await done;
@@ -406,11 +472,11 @@ export async function updateChapterCover(chapterId, coverBlob) {
     return null;
   }
 
-  const updated = {
+  const updated = withNormalizedMode({
     ...existing,
     coverBlob,
     updatedAt: Date.now(),
-  };
+  });
 
   await reqToPromise(store.put(updated));
   await done;

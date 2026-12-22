@@ -307,4 +307,144 @@ import { MESSAGE } from "../src/shared/consts.js";
   );
 }
 
+// 8. Original mode in headless runner + batch manager: bypasses processOffscreenPage, preserves raw bytes,
+// and does not overwrite or skip based on an existing translated chapter.
+{
+  const savedChapters = new Map([
+    [
+      "https://weebcentral.com/chapters/01ORIG",
+      { id: "https://weebcentral.com/chapters/01ORIG", mode: "translated", status: "complete", pageCount: 2, completedPages: 2 },
+    ],
+  ]);
+  const savedBlobs = new Map();
+  let offscreenCalls = 0;
+
+  const runner = createHeadlessChapterRunner({
+    fetchHtml: async () =>
+      `<section><img src="https://cdn.ex/o1.jpg"><img src="https://cdn.ex/o2.png"></section>`,
+    fetchJson: async () => null,
+    fetchImageAsDataUrl: async (url) => {
+      const mime = url.endsWith(".png") ? "image/png" : "image/jpeg";
+      return `data:${mime};base64,${Buffer.from(`raw:${url}`).toString("base64")}`;
+    },
+    parseChapterHtml: async (html) => {
+      const matches = [...html.matchAll(/src="([^"]+)"/g)].map((m) => m[1]);
+      return { pageUrls: matches, htmxUrls: [], fromReaderContainer: true };
+    },
+    processOffscreenPage: async () => {
+      offscreenCalls += 1;
+      throw new Error("Original mode must never invoke processOffscreenPage");
+    },
+    getSettings: async () => {
+      throw new Error("Original mode must not read translation settings");
+    },
+    getSavedPageIndices: async () => [],
+    saveChapterStart: async (rec) => {
+      savedChapters.set(rec.id, { ...rec, completedPages: 0 });
+    },
+    saveChapterPage: async ({ chapterId, pageIndex, blob }) => {
+      savedBlobs.set(`${chapterId}#${pageIndex}`, blob);
+      const cur = savedChapters.get(chapterId) || {};
+      const nextCount = (cur.completedPages || 0) + 1;
+      savedChapters.set(chapterId, { ...cur, completedPages: nextCount });
+      return { completedPages: nextCount };
+    },
+    finalizeChapter: async (chapterId, { status, pageCount }) => {
+      const cur = savedChapters.get(chapterId) || {};
+      savedChapters.set(chapterId, { ...cur, status, pageCount });
+    },
+    deleteChapter: async (chapterId) => {
+      savedChapters.delete(chapterId);
+    },
+    saveSeriesMeta: async () => {},
+    fetchOfficialMangaCoverBlob: async () => null,
+    sleepFn: async () => {},
+  });
+
+  const manager = createBatchManager({
+    getChapter: async (id) => savedChapters.get(id) || null,
+    getStorageStats: async () => ({ chapterCount: savedChapters.size, totalBytes: 100 }),
+    runHeadlessChapter: runner.runChapter,
+    tabsApi: {
+      async create() { throw new Error("Must not open fallback tab"); },
+      async sendMessage() { return { ok: true }; },
+      async query() { return []; },
+    },
+    sleepFn: async () => {},
+    interChapterDelayMs: 0,
+  });
+
+  await manager.startBatch({
+    seriesTitle: "Orig Series",
+    seriesUrl: "https://weebcentral.com/series/orig",
+    siteHost: "weebcentral.com",
+    mode: "original",
+    chapters: [
+      { id: "https://weebcentral.com/chapters/01ORIG", url: "https://weebcentral.com/chapters/01ORIG", number: 1, label: "Chapter 1" },
+    ],
+  });
+  await manager.waitForIdle();
+
+  const st = manager.getState();
+  assert.equal(st.mode, "original");
+  assert.equal(st.completedCount, 1);
+  assert.equal(st.skippedCount, 0, "Existing translated chapter must not skip original download");
+  assert.equal(offscreenCalls, 0);
+  assert.equal(savedChapters.get("https://weebcentral.com/chapters/01ORIG")?.mode, "translated");
+  assert.equal(savedChapters.get("https://weebcentral.com/chapters/01ORIG::original")?.mode, "original");
+  const blob0 = savedBlobs.get("https://weebcentral.com/chapters/01ORIG::original#0");
+  const blob1 = savedBlobs.get("https://weebcentral.com/chapters/01ORIG::original#1");
+  assert.equal(blob0.type, "image/jpeg");
+  assert.equal(blob1.type, "image/png");
+  assert.equal(Buffer.from(await blob0.arrayBuffer()).toString(), "raw:https://cdn.ex/o1.jpg");
+  assert.equal(Buffer.from(await blob1.arrayBuffer()).toString(), "raw:https://cdn.ex/o2.png");
+}
+
+// 9. Static/SSR reader containers for Naver Webtoon (.wt_viewer) and Tapas (.viewer__body).
+{
+  const makeContainerDoc = (selector, urls) => {
+    const imgs = urls.map((src) => ({
+      nodeType: 1,
+      tagName: "IMG",
+      className: "",
+      hidden: false,
+      attributes: { src },
+      parentElement: null,
+      getAttribute: (n) => (n === "src" ? src : ""),
+    }));
+    const container = {
+      nodeType: 1,
+      tagName: "DIV",
+      className: selector.slice(1),
+      hidden: false,
+      attributes: {},
+      parentElement: null,
+      getAttribute: () => "",
+      querySelectorAll: (s) => (s === "img" ? imgs : []),
+    };
+    return {
+      querySelectorAll: (s) => (s === selector ? [container] : []),
+      querySelector: () => null,
+    };
+  };
+
+  const naverDoc = makeContainerDoc(".wt_viewer", [
+    "https://image-comic.pstatic.net/webtoon/1/1/001.jpg",
+    "https://image-comic.pstatic.net/webtoon/1/1/002.jpg",
+  ]);
+  const naverRes = extractChapterImagesFromDocument(naverDoc, "https://comic.naver.com/webtoon/detail?titleId=1&no=1");
+  assert.equal(naverRes.source, "reader_dom");
+  assert.equal(naverRes.fromReaderContainer, true);
+  assert.equal(naverRes.pageUrls.length, 2);
+
+  const tapasDoc = makeContainerDoc(".viewer__body", [
+    "https://us-a.tapas.io/sa/1/p1.png",
+    "https://us-a.tapas.io/sa/1/p2.png",
+  ]);
+  const tapasRes = extractChapterImagesFromDocument(tapasDoc, "https://tapas.io/episode/123");
+  assert.equal(tapasRes.source, "reader_dom");
+  assert.equal(tapasRes.fromReaderContainer, true);
+  assert.equal(tapasRes.pageUrls.length, 2);
+}
+
 console.log("PASS headless-downloader unit tests (API plans, script/DOM parser, zero-tab runner, SPA tab fallback, pipeline)");

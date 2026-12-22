@@ -2396,9 +2396,35 @@ async function processHeadlessPage({
   needFallbackCover = false,
   settings = {},
   previousContext = [],
+  mode = "translated",
 } = {}) {
   if (!dataUrl) throw new Error("Missing image dataUrl");
   const baseImg = await loadImageElementOffscreen(dataUrl);
+  if (mode === "original") {
+    const match = /^data:([^;,]+)?;base64,(.+)$/i.exec(String(dataUrl));
+    if (!match) throw new Error("Invalid image dataUrl");
+    const mimeType = String(match[1] || "image/png").trim().toLowerCase() || "image/png";
+    let coverBase64 = null;
+    let coverMimeType = null;
+    if (needFallbackCover) {
+      const coverBlob = await createOffscreenCoverThumbnail(baseImg);
+      if (coverBlob) {
+        const enc = await blobToBase64(coverBlob);
+        coverBase64 = enc.base64;
+        coverMimeType = enc.mimeType;
+      }
+    }
+    return {
+      blobBase64: match[2],
+      mimeType,
+      width: baseImg.naturalWidth || baseImg.width || 0,
+      height: baseImg.naturalHeight || baseImg.height || 0,
+      coverBase64,
+      coverMimeType,
+      nextContext: [],
+      usedTranslate: false,
+    };
+  }
   const from = settings?.[PREFERENCE_KEY.FROM_LANG] || "auto";
   const to = settings?.[PREFERENCE_KEY.TO_LANG] || "en";
   const useLlm = (settings?.[PREFERENCE_KEY.ENGINE_MODE] || "local") === "byok";
