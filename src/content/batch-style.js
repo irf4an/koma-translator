@@ -11,13 +11,6 @@ export const BATCH_STYLE = `
   border: 0;
   direction: ltr;
 }
-.mt-batch-drawer .mt-drawer-tab {
-  background: var(--batch-sun);
-  color: #111;
-  border-color: black;
-  border-radius: 0 9px 9px 0;
-  box-shadow: var(--batch-shadow);
-}
 .mt-batch-card {
   width: min(404px, 100vw - 36px);
   max-height: calc(100dvh - 16px);
@@ -73,7 +66,6 @@ export const BATCH_STYLE = `
 .mt-batch-head { border-bottom: var(--batch-line); }
 .mt-batch-head > svg { width: 37px; height: 32px; flex: none; }
 .mt-batch-head strong { font-size: 20px; letter-spacing: -.8px; font-weight: 900; }
-.mt-batch-head .mt-batch-close { margin-left: auto; width: 40px; flex: none; padding: 0; }
 .mt-batch-body {
   display: flex;
   flex-direction: column;

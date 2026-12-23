@@ -9,7 +9,6 @@ const VISIBLE_FILTERS = ["all", ...SITE_CATEGORIES];
 const ICON = {
   search: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7.5"/><line x1="20.5" y1="20.5" x2="16.4" y2="16.4"/></svg>`,
   plus: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>`,
-  close: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`,
   trash: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`,
   manga: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5.5A2.5 2.5 0 0 1 4.5 3H12v17.5H4.5A2.5 2.5 0 0 0 2 22z"/><path d="M22 5.5A2.5 2.5 0 0 0 19.5 3H12v17.5h7.5A2.5 2.5 0 0 1 22 22z"/></svg>`,
   open: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 18 18 6M6 6h12v12"/></svg>`,
@@ -89,7 +88,7 @@ export function currentComicSite(sites, host) {
   return best;
 }
 
-export function createSitesHub({ root, settings, getCurrentTab, openSite, requestAccess, close, host = "" }) {
+export function createSitesHub({ root, settings, getCurrentTab, openSite, requestAccess, host = "" }) {
   const state = {
     settings,
     host,
@@ -327,7 +326,6 @@ export function createSitesHub({ root, settings, getCurrentTab, openSite, reques
       svgIcon(KOMA_EMBLEM, "brand"),
       el("h1", {}, t("sitesHubTitle")),
       addToggleBtn,
-      close ? el("button", { type: "button", className: "close-btn", "aria-label": t("sitesClose"), onclick: close }, svgIcon(ICON.close)) : null,
     ]);
     dom.currentArt = null;
     dom.currentName = el("strong");

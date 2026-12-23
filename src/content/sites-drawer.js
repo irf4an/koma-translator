@@ -85,7 +85,6 @@ export function createSitesDrawer(initialSettings = {}) {
       hub = createSitesHub({
         root: card,
         settings,
-        close,
         host: location.hostname,
         getCurrentTab: () => ({ url: location.href, title: document.title }),
         openSite,
@@ -94,6 +93,7 @@ export function createSitesDrawer(initialSettings = {}) {
     drawer.dataset.open = open ? "1" : "0";
     card.inert = !open;
     tab.setAttribute("aria-expanded", String(open));
+    updateLabels();
   }
 
   function close() {
@@ -103,7 +103,7 @@ export function createSitesDrawer(initialSettings = {}) {
 
   function updateLabels() {
     drawer.setAttribute("aria-label", t("sitesHubTitle"));
-    tab.title = t("openSitesSidebar");
+    tab.title = t(drawer.dataset.open === "1" ? "sitesClose" : "openSitesSidebar");
   }
 
   async function openSite(site, event) {
@@ -115,7 +115,6 @@ export function createSitesDrawer(initialSettings = {}) {
     const { url } = await prepareSiteOpen(site);
     window.location.assign(url);
   }
-  updateLabels();
   setOpen(false);
   tab.onclick = () => setOpen(drawer.dataset.open !== "1");
   // Keep reader shortcuts on the host page from consuming input in this drawer.

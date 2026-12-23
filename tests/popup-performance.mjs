@@ -8,7 +8,7 @@ const context = await chromium.launchPersistentContext("", {
   executablePath: process.env.CHROME_PATH || "C:/Program Files/Google/Chrome/Application/chrome.exe",
   headless: true,
   args: ["--enable-unsafe-extension-debugging"],
-  ignoreDefaultArgs: ["--disable-extensions"],
+  ignoreDefaultArgs: ["--disable-extensions", "--hide-scrollbars"],
 });
 try {
   const session = await context.browser().newBrowserCDPSession();
@@ -96,6 +96,69 @@ try {
   await driver.evaluate(() => chrome.storage.sync.set({ toLang: "de" }));
   await page.waitForFunction(() => document.querySelector('[data-setting="toLang"]').value === "de");
   console.log("PASS native popup, lazy Settings, display cache and preference sync");
+
+  // Missing credentials must not add a row or push the sidebar out of view.
+  const layout = () => page.evaluate(() => {
+    const panel = document.querySelector(".translate-panel");
+    return {
+      overflow: panel.scrollHeight - panel.clientHeight,
+      cards: [...panel.querySelectorAll(".languages, .library-row, .site-row")].map(node => {
+        const { x, y, width, height } = node.getBoundingClientRect();
+        return [x, y, width, height];
+      }),
+    };
+  });
+  const engine = page.locator('[data-setting="engineMode"]');
+  const addKey = page.locator(".engine-key");
+  await driver.evaluate(() => chrome.storage.sync.set({ byokProvider: "groq", byokApiKey: "" }));
+  for (const height of [592, 561, 510]) {
+    await page.setViewportSize({ width: 364, height });
+    await engine.selectOption("local");
+    await addKey.waitFor({ state: "hidden" });
+    const google = await layout();
+    assert.equal(google.overflow, 0);
+    await engine.selectOption("byok");
+    await addKey.waitFor();
+    assert.deepEqual(await layout(), google, `LLM layout at ${height}px`);
+  }
+  await driver.evaluate(() => chrome.storage.sync.set({ byokApiKey: "test-only" }));
+  await addKey.waitFor({ state: "hidden" });
+  await driver.evaluate(() => chrome.storage.sync.set({ byokApiKey: "" }));
+  await addKey.click();
+  await page.waitForSelector('#engine input[type="password"]:focus');
+  await page.click('[data-tab="translate"]');
+  await driver.evaluate(() => chrome.storage.sync.set({ byokProvider: "ollama" }));
+  await addKey.waitFor({ state: "hidden" });
+  console.log("PASS stable engine layout and missing API key shortcut");
+
+  await page.click('[data-tab="settings"]');
+  await page.click('[aria-controls="engine"]');
+  const panel = page.locator(".settings-panel");
+  const cardWidth = () => page.locator(".appearance").evaluate(node => node.offsetWidth);
+  for (const height of [592, 510]) {
+    await page.setViewportSize({ width: 364, height });
+    const width = await cardWidth();
+    assert.equal(await panel.evaluate(node => node.scrollHeight - node.clientHeight), 0);
+    await page.click('[aria-controls="tools"]');
+    assert.equal(await cardWidth(), width);
+    assert.ok(await panel.evaluate(node => {
+      const tools = node.querySelector("#tools");
+      return !tools.hidden && node.scrollTop === 0 &&
+        tools.getBoundingClientRect().bottom <= node.getBoundingClientRect().bottom;
+    }), "Reader Tools fits without moving Appearance");
+    await page.click('[data-tab="translate"]');
+    await page.click('[data-tab="settings"]');
+    await page.waitForSelector("#tools");
+    assert.equal(await panel.evaluate(node => node.scrollTop), 0, "Returning to Settings keeps Appearance visible");
+    await page.click('[aria-controls="tools"]');
+  }
+  const closedWidth = await cardWidth();
+  await page.click('[aria-controls="engine"]');
+  assert.equal(await cardWidth(), closedWidth);
+  await page.locator("#engine textarea").focus();
+  await page.waitForFunction(() => document.querySelector("#engine textarea").getBoundingClientRect().bottom <=
+    document.querySelector(".settings-panel").getBoundingClientRect().bottom);
+  console.log("PASS stable Settings width and keyboard access to the glossary");
 } finally {
   await context.close();
 }

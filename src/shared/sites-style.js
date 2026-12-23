@@ -27,7 +27,7 @@ h1, h2, p { margin: 0; }
 button { justify-content: center; gap: 5px; }
 .ico, .site-arrow, .brand, .search-ico { display: flex; flex: none; }
 .ico svg, .site-arrow svg, .search-ico svg { width: 18px; height: 18px; }
-.brand { width: 36px; }
+.brand { width: 36px; min-height: 40px; align-items: center; }
 .brand svg { width: 100%; }
 .head { gap: 9px; padding: 12px 11px 12px 14px; border-bottom: var(--line); flex: none; }
 h1 { font-size: 20px; font-weight: 850; letter-spacing: -.8px; }
@@ -42,7 +42,6 @@ h1 { font-size: 20px; font-weight: 850; letter-spacing: -.8px; }
 }
 .add-toggle-btn { margin-left: auto; white-space: nowrap; }
 .add-toggle-btn svg { width: 16px; }
-.close-btn { width: 32px; height: 40px; flex: none; border-radius: 8px; }
 .browse { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: auto; }
 .toolbar { padding: 14px 15px 0 13px; flex: none; }
 .current-site {
@@ -160,16 +159,16 @@ footer { padding: 12px 14px 14px; border-top: var(--line); flex: none; }
   .brand { width: 30px; }
   .site-row { gap: 7px; padding: 9px; }
   .monogram { width: 32px; height: 32px; font-size: 13px; }
-  .close-btn { width: 27px; }
   .add-toggle-btn { padding-inline: 7px; }
 }
-@container (max-width: 325px) {
-  .head:has(.close-btn) .add-toggle-btn { width: 40px; }
-  .head:has(.close-btn) .add-toggle-btn span:not(.ico) { display: none; }
-}
 @container (max-width: 300px) {
+  .head { padding-inline: 9px 11px; }
   .filter-tab { font-size: 11px; padding-inline: 2px; }
   .site-format { max-width: 72px; }
+}
+@container (max-width: 279px) {
+  .add-toggle-btn { width: 40px; }
+  .add-toggle-btn span:not(.ico) { display: none; }
 }
 @media (max-height: 590px) {
   .current-site { display: flex; align-items: center; gap: 10px; padding: 8px 48px 8px 10px; margin-bottom: 10px; min-height: 44px; }
@@ -186,7 +185,7 @@ footer { padding: 12px 14px 14px; border-top: var(--line); flex: none; }
 }
 @media (hover: hover) and (pointer: fine) {
   .site-row:hover, .filter-tab:not(.is-active):hover { background: var(--mt-ui-hover); }
-  .close-btn:hover, .custom-del-btn:hover { background: var(--mt-ui-wash); }
+  .custom-del-btn:hover { background: var(--mt-ui-wash); }
 }
 @media (prefers-reduced-motion: no-preference) {
   :is(.add-toggle-btn, .open-library, .form-actions button, .empty-reset-btn) {

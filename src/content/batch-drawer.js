@@ -7,43 +7,12 @@ import { KOMA_EMBLEM } from "../shared/koma-emblem.js";
 import { createDrawerSumi } from "../shared/sumi.js";
 import { setSettings } from "../shared/storage.js";
 import { normalizeChapterId, normalizeChapterMode } from "../shared/chapter-db.js";
+import { drawerIcon } from "./drawer-icons.js";
 import {
   extractSeriesTitleFromDocument,
   parseChapterRangeSelection,
   scanAllSeriesChapters,
 } from "./series-scanner.js";
-
-const SVG_NS = "http://www.w3.org/2000/svg";
-const ICON_PATH = {
-  check: ["M3.5 8.5 L6.5 11.5 L12.5 4.5"],
-  close: ["M3 3L13 13M3 13L13 3"],
-  translated: ["M1 3H9M5 1V3M3 6Q4 9 8 11M8 3Q7 9 2 11M8 14L11 6L15 14M10 11H13"],
-  original: ["M8 4Q5 2 1 3V13Q5 12 8 14Q11 12 15 13V3Q11 2 8 4V14"],
-  download: ["M8 2.5 V10.5", "M5 7.5 L8 10.5 L11 7.5", "M3 13 H13"],
-  refresh: ["M13 8 A5 5 0 1 1 11.4 4.4", "M13 2.5 V5.5 H10"],
-  library: ["M3 3.5 H7.2 A1.8 1.8 0 0 1 9 5.3 V12.8 H3 Z", "M13 3.5 H10.2 A1.8 1.8 0 0 0 9 4.9 V12.8 H13 Z"],
-};
-
-function makeSvg(paths, size = 14) {
-  const svg = document.createElementNS(SVG_NS, "svg");
-  svg.setAttribute("viewBox", "0 0 16 16");
-  svg.setAttribute("width", String(size));
-  svg.setAttribute("height", String(size));
-  svg.setAttribute("fill", "none");
-  svg.setAttribute("stroke", "currentColor");
-  svg.setAttribute("stroke-width", size <= 12 ? "2.2" : "1.75");
-  svg.setAttribute("stroke-linecap", "round");
-  svg.setAttribute("stroke-linejoin", "round");
-  svg.setAttribute("aria-hidden", "true");
-  svg.style.display = "block";
-  svg.style.flex = "none";
-  for (const d of paths) {
-    const p = document.createElementNS(SVG_NS, "path");
-    p.setAttribute("d", d);
-    svg.appendChild(p);
-  }
-  return svg;
-}
 
 function formatDrawerMb(bytes) {
   const value = Math.max(0, Number(bytes) || 0) / (1024 * 1024);
@@ -133,11 +102,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
   head.innerHTML = KOMA_EMBLEM;
   head.firstElementChild.setAttribute("aria-hidden", "true");
   const heading = document.createElement("strong");
-  const closeBtn = document.createElement("button");
-  closeBtn.type = "button";
-  closeBtn.className = "mt-batch-close";
-  closeBtn.append(makeSvg(ICON_PATH.close, 18));
-  head.append(heading, closeBtn);
+  head.append(heading);
 
   const headInfo = document.createElement("div");
   headInfo.className = "mt-batch-head-info";
@@ -152,7 +117,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
   const rescanBtn = document.createElement("button");
   rescanBtn.type = "button";
   rescanBtn.className = "mt-batch-rescan";
-  rescanBtn.append(makeSvg(ICON_PATH.refresh, 20));
+  rescanBtn.append(drawerIcon("refresh", 20));
 
   // Empty / pre-scan state
   const emptyWrap = document.createElement("div");
@@ -164,7 +129,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
   scanBtn.type = "button";
   scanBtn.className = "mt-batch-primary-btn is-ready";
   const scanLabel = document.createElement("span");
-  scanBtn.append(makeSvg(ICON_PATH.refresh, 14), scanLabel);
+  scanBtn.append(drawerIcon("refresh", 14), scanLabel);
   emptyWrap.append(emptyNote, scanBtn);
 
   // Edition settings and chapter selection
@@ -203,7 +168,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
     btn.type = "button";
     btn.className = "mt-batch-mode-btn";
     btn.dataset.batchMode = mode;
-    btn.append(makeSvg(ICON_PATH[mode], 18), document.createTextNode(t(labelKey)));
+    btn.append(drawerIcon(mode, 18), document.createTextNode(t(labelKey)));
     btn.setAttribute("aria-pressed", "false");
     btn.addEventListener("click", () => {
       if (downloadMode === mode || (isRunning() && matchesCurrentSeries())) return;
@@ -277,7 +242,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
   retryFailedBtn.type = "button";
   retryFailedBtn.className = "mt-batch-retry-btn";
   const retryFailedLabel = document.createElement("span");
-  retryFailedBtn.append(makeSvg(ICON_PATH.refresh, 12), retryFailedLabel);
+  retryFailedBtn.append(drawerIcon("refresh", 12), retryFailedLabel);
   retryFailedBtn.hidden = true;
   errorBoxEl.append(errorDetailEl, retryFailedBtn);
   const progressBar = document.createElement("div");
@@ -297,7 +262,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
   libraryBtn.type = "button";
   libraryBtn.className = "mt-batch-library-btn";
   const libraryLabel = document.createElement("span");
-  libraryBtn.append(makeSvg(ICON_PATH.library, 21), libraryLabel);
+  libraryBtn.append(drawerIcon("library", 21), libraryLabel);
   libraryBtn.addEventListener("click", (event) => {
     event.preventDefault();
     onOpenLibrary?.(downloadMode);
@@ -327,10 +292,6 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
     card.inert = !open;
     tab.setAttribute("aria-expanded", String(open));
   };
-  closeBtn.addEventListener("click", () => {
-    setOpen(false);
-    tab.focus();
-  });
   tab.addEventListener("click", () => setOpen(drawer.dataset.open !== "1"));
   drawer.addEventListener("keydown", (event) => {
     if (event.key !== "Escape" || drawer.dataset.open !== "1") return;
@@ -435,8 +396,6 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
     heading.textContent = t("batchTitle");
     tab.title = heading.textContent;
     drawer.setAttribute("aria-label", heading.textContent);
-    closeBtn.title = t("sitesClose");
-    closeBtn.setAttribute("aria-label", closeBtn.title);
     seriesTitleEl.textContent = scanned?.seriesTitle || fallbackTitle;
     seriesTitleEl.title = seriesTitleEl.textContent;
     const host = scanned?.siteHost || location.hostname || "";
@@ -590,7 +549,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
         primaryBtn.className = count > 0 ? "mt-batch-primary-btn is-ready" : "mt-batch-primary-btn";
         primaryBtn.textContent = "";
         if (count > 0) {
-          primaryBtn.appendChild(makeSvg(ICON_PATH.download, 19));
+          primaryBtn.appendChild(drawerIcon("download", 19));
         }
         const label = document.createElement("span");
         const partialCount = [...selectedIds].filter((id) => partialIds.has(id)).length;
@@ -619,7 +578,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
     rowEl.setAttribute("aria-checked", String(isSelected));
     boxEl.textContent = "";
     if (isSelected) {
-      boxEl.appendChild(makeSvg(ICON_PATH.check, 11));
+      boxEl.appendChild(drawerIcon("check", 11));
     }
   }
 

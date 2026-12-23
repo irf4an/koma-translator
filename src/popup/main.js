@@ -85,9 +85,9 @@ function refreshLabels() {
 }
 
 function updateEngineNote() {
-  find(".note-warn").hidden = !needsKey;
+  shortcut.querySelector(".engine-key").hidden = !needsKey;
   shortcut.title = t(needsKey ? "byokMissingKey" : "sectionByok");
-  shortcut.setAttribute("aria-label", t("sectionByok"));
+  shortcut.setAttribute("aria-label", t(needsKey ? "byokAddKey" : "sectionByok"));
 }
 
 async function checkKey() {
@@ -231,9 +231,11 @@ async function showSettings(openEngine = false) {
   setTab("settings");
   tabs.before(panel);
   const section = panel.querySelector(".acc-head.is-open");
-  section?.scrollIntoView({ block: "start" });
-  if (openEngine) section?.focus();
-  else if (label) {
+  section?.parentElement.scrollIntoView({ block: "nearest" });
+  if (openEngine) {
+    const keyInput = needsKey && panel.querySelector('#engine input[type="password"]');
+    (keyInput || section)?.focus();
+  } else if (label) {
     const match = [...panel.querySelectorAll("select")].find(node => node.getAttribute("aria-label") === label);
     (match || panel.querySelector(".sys-row select"))?.focus();
   }

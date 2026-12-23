@@ -261,9 +261,9 @@ async function ensureReady() {
         state.downloader?.refreshStatus();
       },
       onFontSizeChange: (nextSize, { persist }) => {
+        if (persist) return setSettings({ [PREFERENCE_KEY.FONT_SIZE]: nextSize });
         if (state.settings) state.settings[PREFERENCE_KEY.FONT_SIZE] = nextSize;
         if (state.root) applyFontSettings(state.root, state.settings);
-        if (persist) setSettings({ [PREFERENCE_KEY.FONT_SIZE]: nextSize });
       },
       onOfflineDownload: () => downloader.startDownload({ resume: false }),
       onOfflineCancel: () => downloader.cancelDownload(),
