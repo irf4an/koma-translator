@@ -2,7 +2,7 @@ import { MESSAGE, PREFERENCE_KEY } from "./consts.js";
 import { setSettings, hostOf } from "./storage.js";
 import { SITE_CATEGORIES, SITE_LANG_OPTIONS, buildCustomSite, filterAndSortSites, mergeSites, normalizeHostKey } from "./sites.js";
 import { t, uiLang } from "./i18n.js";
-import { READING_CAT } from "./reading-cat.js";
+import { createDrawerSumi } from "./sumi.js";
 import { KOMA_EMBLEM } from "./koma-emblem.js";
 
 const VISIBLE_FILTERS = ["all", ...SITE_CATEGORIES];
@@ -89,10 +89,10 @@ export function currentComicSite(sites, host) {
   return best;
 }
 
-export function createSitesHub({ root, settings, getCurrentTab, openSite, requestAccess, close }) {
+export function createSitesHub({ root, settings, getCurrentTab, openSite, requestAccess, close, host = "" }) {
   const state = {
     settings,
-    host: "",
+    host,
     filter: "all",
     query: "",
     addFormOpen: false,
@@ -263,6 +263,10 @@ export function createSitesHub({ root, settings, getCurrentTab, openSite, reques
 
     const current = currentComicSite(sites, state.host);
     dom.current.hidden = !current;
+    if (current && !dom.currentArt) {
+      dom.currentArt = createDrawerSumi("sidebar");
+      dom.current.append(dom.currentArt);
+    }
     dom.currentName.textContent = current?.name || "";
     dom.currentHost.textContent = current?.host || "";
     dom.heading.textContent = state.query.trim() ? t("sitesResults")
@@ -325,11 +329,12 @@ export function createSitesHub({ root, settings, getCurrentTab, openSite, reques
       addToggleBtn,
       close ? el("button", { type: "button", className: "close-btn", "aria-label": t("sitesClose"), onclick: close }, svgIcon(ICON.close)) : null,
     ]);
+    dom.currentArt = null;
     dom.currentName = el("strong");
     dom.currentHost = el("span");
     dom.current = el("div", { className: "current-site" }, [
       el("div", { className: "current-label" }, t("sitesCurrent")),
-      dom.currentName, dom.currentHost, svgIcon(READING_CAT, "reading-cat"),
+      dom.currentName, dom.currentHost,
     ]);
     dom.heading = el("h2");
     dom.count = el("output", { "aria-live": "polite" });

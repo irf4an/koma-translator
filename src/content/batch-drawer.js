@@ -4,7 +4,7 @@ import { BATCH_ERROR_CODE, MESSAGE, PREFERENCE_KEY, TARGET_LANGS } from "../shar
 import { t, uiLang } from "../shared/i18n.js";
 import { normalizeUiTheme } from "../shared/ui-theme.js";
 import { KOMA_EMBLEM } from "../shared/koma-emblem.js";
-import { READING_CAT } from "../shared/reading-cat.js";
+import { createDrawerSumi } from "../shared/sumi.js";
 import { setSettings } from "../shared/storage.js";
 import { normalizeChapterId, normalizeChapterMode } from "../shared/chapter-db.js";
 import {
@@ -147,11 +147,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
   metaEl.className = "mt-batch-meta";
   const site = document.createElement("div");
   site.className = "mt-batch-host";
-  const cat = document.createElement("span");
-  cat.className = "mt-batch-cat";
-  cat.setAttribute("aria-hidden", "true");
-  cat.innerHTML = READING_CAT;
-  headInfo.append(site, seriesTitleEl, metaEl, cat);
+  headInfo.append(site, seriesTitleEl, metaEl);
 
   const rescanBtn = document.createElement("button");
   rescanBtn.type = "button";
@@ -323,6 +319,10 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
   tab.setAttribute("aria-expanded", "false");
 
   const setOpen = (open) => {
+    if (open && drawer.dataset.open !== "1") {
+      if (!headInfo.querySelector(".mt-sumi-batch-art")) headInfo.append(createDrawerSumi("batch"));
+      void refreshSavedBadges();
+    }
     drawer.dataset.open = open ? "1" : "0";
     card.inert = !open;
     tab.setAttribute("aria-expanded", String(open));
@@ -773,6 +773,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
   }
 
   async function refreshSavedBadges() {
+    if (!hasScanned && drawer.dataset.open !== "1") return;
     const seq = ++checkSeq;
     const requestedMode = downloadMode;
     if (!scanned?.chapters?.length) {
@@ -992,7 +993,6 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
   }
 
   renderList();
-  void refreshSavedBadges();
 
   return {
     setTheme,

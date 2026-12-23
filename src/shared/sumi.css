@@ -1,0 +1,17 @@
+.sumi {
+  display: block;
+  overflow: hidden;
+  pointer-events: none;
+  flex: none;
+}
+
+.sumi img {
+  display: block;
+  width: 100%;
+  filter: url(#sumi-main);
+}
+
+/* The magnifier and sidebar poses share a two-column sprite. */
+.sumi-scan img, .sumi-sidebar img { width: 200%; }
+.sumi-sidebar img { transform: translateX(-50%); }
+.sumi-scan img { filter: url(#sumi-contrast); }

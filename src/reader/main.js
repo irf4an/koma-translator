@@ -1,4 +1,5 @@
-import { READING_CAT } from "../shared/reading-cat.js";
+import { createSumi } from "../shared/sumi.js";
+import { TENTACLE } from "./tentacle.js";
 import { PREFERENCE_KEY, TARGET_LANGS } from "../shared/consts.js";
 import { getSettings } from "../shared/storage.js";
 import { setUiLang, t, uiLang } from "../shared/i18n.js";
@@ -9,7 +10,6 @@ import {
   deleteSeriesMeta,
   getChapterWithPages,
   getSeriesMeta,
-  getStorageStats,
   listChapters,
   normalizeChapterId,
   normalizeChapterMode,
@@ -213,8 +213,9 @@ const state = {
   routeChapterId: "",
   routeSeriesKey: "",
   chapters: [],
-  stats: { chapterCount: 0, totalBytes: 0 },
   searchQuery: "",
+  libraryPage: 1,
+  librarySort: "recent",
   chapterSearch: "",
   chapterSort: readStoredChoice(CHAPTER_SORT_STORAGE_KEY, ["asc", "desc"], "asc"),
   editingSeriesTitle: false,
@@ -440,7 +441,8 @@ function updateLibraryStatsDisplay(seriesList = null) {
   const groups = seriesList || groupChaptersBySeries(state.chapters);
   if (dom.libStats) {
     const titleLabel = localizedExtra("titlesCount", groups.length);
-    dom.libStats.textContent = `${groups.length} ${titleLabel} · ${chapterCountLabel(state.stats.chapterCount)} · ${formatBytesMb(state.stats.totalBytes)}`;
+    const totalBytes = groups.reduce((sum, series) => sum + series.totalBytes, 0);
+    dom.libStats.textContent = `${groups.length} ${titleLabel} · ${chapterCountLabel(state.chapters.length)} · ${formatBytesMb(totalBytes)}`;
   }
 }
 
@@ -519,7 +521,7 @@ function createLibraryWelcome() {
       el("h2", { id: "welcome-title" }, t("readerEmptyLibrary")),
       el("p", {}, t("readerEmptyHint")),
       createBrowseLink(),
-      svgIcon(READING_CAT, "welcome-art"),
+      createSumi("scan"),
     ]),
     el("ol", {}, [
       step("01", "readerPickChapter", "readerPickHint"),
@@ -596,18 +598,75 @@ function createLibraryFeature(series) {
   ]);
   return el("div", { className: "library-feature" }, [
     el("article", { className: "feature-series" }, [
-      el("button", { type: "button", className: "feature-cover", onclick: openSeries,
-        "aria-label": `${t("readerViewChapters")} · ${series.title}` }, cover),
+      el("div", { className: "feature-art" }, [
+        el("button", { type: "button", className: "feature-cover", onclick: openSeries,
+          "aria-label": t("readerViewChapters") + " · " + series.title }, cover),
+      ]),
       el("div", { className: "feature-copy" }, [
         el("span", { className: "feature-label" }, t("readerLatestSeries")),
         el("h2", {}, series.title),
         details,
         actions,
       ]),
+      createSumi("library"),
     ]),
-    el("aside", { className: "welcome-hero" }, [
-      el("h2", {}, t("readerFindMore")), createBrowseLink(), svgIcon(READING_CAT, "welcome-art"),
+  ]);
+}
+
+const SERIES_PER_PAGE = 10;
+
+function createLibraryPager(pageCount) {
+  const page = state.libraryPage;
+  const buttons = el("div", { className: "page-buttons" });
+  function addButton(target, label, text, current = false) {
+    buttons.append(el("button", {
+      type: "button",
+      disabled: target < 1 || target > pageCount,
+      "aria-label": label,
+      "aria-current": current ? "page" : null,
+      onclick: () => {
+        if (target === page) return;
+        state.libraryPage = target;
+        renderLibraryCards();
+        const heading = dom.libGrid.querySelector(".shelf-title");
+        heading.focus({ preventScroll: true });
+        heading.scrollIntoView({ block: "start" });
+      },
+    }, text));
+  }
+  addButton(page - 1, t("readerPrevPage"), "←");
+  const first = Math.max(1, Math.min(page - 1, pageCount - 2));
+  for (let n = first; n <= Math.min(first + 2, pageCount); n++) {
+    addButton(n, t("readerPageNumber") + " " + n, String(n), n === page);
+  }
+  addButton(page + 1, t("readerNextPage"), "→");
+  return el("nav", { className: "library-pager", "aria-label": t("readerPageNumber") }, [
+    svgIcon(TENTACLE, "pager-arm"), buttons, svgIcon(TENTACLE, "pager-arm"),
+  ]);
+}
+
+function createShelfHeading(count) {
+  const options = [
+    ["recent", "readerLatestSeries"],
+    ["title", "readerSortTitle"],
+    ["chapters", "readerSortChapters"],
+  ];
+  const sort = el("select", {
+    "aria-label": t("readerSortSeries"),
+    onchange: (event) => {
+      state.librarySort = event.target.value;
+      state.libraryPage = 1;
+      renderLibraryCards();
+      dom.libGrid.querySelector(".shelf-heading select").focus({ preventScroll: true });
+    },
+  }, options.map(([value, label]) => el("option", {
+    value, selected: value === state.librarySort,
+  }, t(label))));
+  return el("div", { className: "shelf-heading" }, [
+    el("h2", { className: "shelf-title", tabIndex: -1 }, [
+      t("readerAllSeries"), el("span", {}, String(count)),
     ]),
+    sort,
   ]);
 }
 
@@ -650,12 +709,25 @@ function renderLibraryCards() {
   const shelf = el("div", { className: "library-shelf" });
   const searching = Boolean(state.searchQuery.trim());
   if (!searching) shelf.append(createLibraryFeature(visible[0]));
-  const remaining = searching ? visible : visible.slice(1);
-  if (remaining.length) {
-    if (!searching) shelf.append(el("h2", { className: "shelf-title" }, t("readerMoreSeries")));
-    shelf.append(el("div", { className: "lib-grid" }, remaining.map(buildSeriesCard)));
+  if (state.librarySort === "title") {
+    visible.sort((a, b) => a.title.localeCompare(b.title, uiLang(), { numeric: true, sensitivity: "base" }));
+  } else if (state.librarySort === "chapters") {
+    visible.sort((a, b) => b.chapterCount - a.chapterCount);
   }
+
+  const pageCount = Math.ceil(visible.length / SERIES_PER_PAGE);
+  state.libraryPage = Math.min(state.libraryPage, pageCount);
+  const offset = (state.libraryPage - 1) * SERIES_PER_PAGE;
+  const pageSeries = visible.slice(offset, offset + SERIES_PER_PAGE);
+  const grid = el("div", { className: "lib-grid" }, pageSeries.map(buildSeriesCard));
+  shelf.append(createShelfHeading(visible.length), grid);
+  if (pageCount > 1) shelf.append(createLibraryPager(pageCount));
   if (!searching) {
+    const browse = el("aside", { className: "welcome-hero browse-series" }, [
+      el("h2", {}, t("readerFindMore")), createBrowseLink(), createSumi("scan"),
+    ]);
+    if (visible.length <= 2) grid.append(browse);
+    else shelf.append(browse);
     shelf.append(el("details", { className: "library-management" }, [
       el("summary", {}, t("readerManageLibrary")),
       el("div", { className: "library-delete-row" }, [
@@ -686,10 +758,9 @@ function openClearAllConfirm() {
 
 async function refreshLibraryData() {
   const seq = state.routeSeq;
-  const [chapters, stats] = await Promise.all([listChapters(), getStorageStats()]);
+  const chapters = await listChapters();
   if (seq !== state.routeSeq) return;
   state.chapters = chapters;
-  state.stats = stats;
   if (state.routeView === "series") {
     mountSeriesDetailShell();
   } else {
@@ -715,6 +786,7 @@ function mountLibraryShell() {
     value: state.searchQuery,
     oninput: (event) => {
       state.searchQuery = event.target.value;
+      state.libraryPage = 1;
       renderLibraryCards();
     },
   });
@@ -969,9 +1041,8 @@ function mountSeriesDetailShell() {
             state.metaFetchedKeys.delete(nextKey);
           }
           state.routeSeriesKey = nextKey;
-          const [chapters, stats] = await Promise.all([listChapters(), getStorageStats()]);
+          const chapters = await listChapters();
           state.chapters = chapters;
-          state.stats = stats;
           history.replaceState(null, "", `#series=${encodeURIComponent(nextKey)}`);
           mountSeriesDetailShell();
         },
@@ -2156,12 +2227,11 @@ async function renderRoute() {
     return;
   }
 
-  const [chapters, stats] = await Promise.all([listChapters(), getStorageStats()]);
+  const chapters = await listChapters();
   if (loadSeq !== state.routeSeq) return;
 
   migrateLanguageProgress(chapters);
   state.chapters = chapters;
-  state.stats = stats;
 
   if (route.view === "series" && route.seriesKey) {
     state.altTitlesExpanded = false;

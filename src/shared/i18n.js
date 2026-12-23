@@ -71,6 +71,8 @@ const STRINGS = {
     quotaNote: "Runs locally & free: ONNX AI Bubble Detector + PaddleOCR + 1-page context",
     popupTitle: "Koma Translator",
     themeDefault: "Default",
+    popupClose: "Close popup",
+    popupStorageError: "Could not sync your preferences. Try again.",
     popupAppearance: "Appearance",
     popupActive: "Active",
     popupAccess: "Access needed",
@@ -162,7 +164,10 @@ const STRINGS = {
     readerBrowseSites: "Browse sites",
     readerLatestSeries: "Recently updated",
     readerStoryAndArt: "Story & art",
-    readerMoreSeries: "More series",
+    readerAllSeries: "All series",
+    readerSortSeries: "Sort series",
+    readerSortTitle: "Title A–Z",
+    readerSortChapters: "Most chapters",
     readerFindMore: "Find your next read",
     readerViewChapters: "View chapters",
     readerIncomplete: "Incomplete",
@@ -299,6 +304,8 @@ const STRINGS = {
     quotaNote: "Gratis 100% lokal: Model AI ONNX Detektor Balon + PaddleOCR + konteks 1 halaman",
     popupTitle: "Koma Translator",
     themeDefault: "Bawaan",
+    popupClose: "Tutup popup",
+    popupStorageError: "Pengaturan gagal disinkronkan. Coba lagi.",
     popupAppearance: "Tampilan",
     popupActive: "Aktif",
     popupAccess: "Perlu akses",
@@ -390,7 +397,10 @@ const STRINGS = {
     readerBrowseSites: "Jelajahi situs",
     readerLatestSeries: "Baru diperbarui",
     readerStoryAndArt: "Cerita & ilustrasi",
-    readerMoreSeries: "Seri lainnya",
+    readerAllSeries: "Semua seri",
+    readerSortSeries: "Urutkan seri",
+    readerSortTitle: "Judul A–Z",
+    readerSortChapters: "Chapter terbanyak",
     readerFindMore: "Cari bacaan baru",
     readerViewChapters: "Lihat chapter",
     readerIncomplete: "Sebagian",
@@ -458,6 +468,7 @@ const STRINGS = {
 };
 
 let overrideLang = "auto";
+let browserLang;
 
 export function setUiLang(lang) {
   overrideLang = lang === "en" || lang === "id" ? lang : "auto";
@@ -465,9 +476,11 @@ export function setUiLang(lang) {
 
 export function uiLang() {
   if (overrideLang === "en" || overrideLang === "id") return overrideLang;
-  const lang = (chrome.i18n.getUILanguage?.() || navigator.language || "en").toLowerCase();
-  if (lang.startsWith("id")) return "id";
-  return "en";
+  if (!browserLang) {
+    const lang = chrome.i18n.getUILanguage?.() || navigator.language || "en";
+    browserLang = lang.toLowerCase().startsWith("id") ? "id" : "en";
+  }
+  return browserLang;
 }
 
 export function t(key) {

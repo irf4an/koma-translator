@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import assert from "node:assert/strict";
 import { chromium } from "playwright-core";
 
@@ -19,7 +20,8 @@ try {
     });
   });
   await page.goto("https://example.test/title/example");
-  await page.evaluate(async () => {
+  const popupHtml = await readFile("src/popup/popup.html", "utf8");
+  await page.evaluate(async (html) => {
     window.chrome.i18n = { getUILanguage: () => "en" };
     window.chrome.runtime = { sendMessage: (_, cb) => cb({ ok: true, savedIds: [] }) };
     window.chrome.tabs = { query: async () => [{ url: location.href }] };
@@ -38,8 +40,7 @@ try {
         },
       },
     };
-    const root = document.createElement("div");
-    root.id = "root";
+    const root = new DOMParser().parseFromString(html, "text/html").getElementById("root");
     root.hidden = true;
     document.body.append(root);
     await import("/src/popup/main.js");
@@ -49,7 +50,7 @@ try {
     window.drawer = createBatchDrawer(ensureRoot(), { toLang: "id" });
     chrome.storage.onChanged.addListener(({ toLang }) => window.drawer.setTargetLanguage(toLang.newValue));
     window.drawer.open();
-  });
+  }, popupHtml);
   await page.locator(".mt-batch-empty button").click();
   const target = page.locator(".mt-batch-target select");
   const popup = page.locator("#root select[data-setting='toLang']");

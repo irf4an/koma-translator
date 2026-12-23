@@ -25,10 +25,10 @@ h1, h2, p { margin: 0; }
   align-items: center;
 }
 button { justify-content: center; gap: 5px; }
-.ico, .site-arrow, .brand, .reading-cat, .search-ico { display: flex; flex: none; }
+.ico, .site-arrow, .brand, .search-ico { display: flex; flex: none; }
 .ico svg, .site-arrow svg, .search-ico svg { width: 18px; height: 18px; }
 .brand { width: 36px; }
-.brand svg, .reading-cat svg { width: 100%; }
+.brand svg { width: 100%; }
 .head { gap: 9px; padding: 12px 11px 12px 14px; border-bottom: var(--line); flex: none; }
 h1 { font-size: 20px; font-weight: 850; letter-spacing: -.8px; }
 .add-toggle-btn, .open-library, .form-actions button, .empty-reset-btn {
@@ -46,6 +46,7 @@ h1 { font-size: 20px; font-weight: 850; letter-spacing: -.8px; }
 .browse { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: auto; }
 .toolbar { padding: 14px 15px 0 13px; flex: none; }
 .current-site {
+  min-height: 113px;
   border: var(--line);
   border-radius: 12px;
   box-shadow: var(--lift);
@@ -64,15 +65,22 @@ h1 { font-size: 20px; font-weight: 850; letter-spacing: -.8px; }
   border: 1.5px solid black;
   background: var(--mt-ui-highlight);
 }
-.current-site strong, .current-site > span:not(.reading-cat), .site-text > * {
+.current-site strong, .current-site > span, .site-text > * {
   display: block;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .current-site strong { margin-top: 6px; font-size: 25px; letter-spacing: -.9px; font-weight: 850; line-height: 1.15; max-width: 63%; }
-.current-site > span:not(.reading-cat) { max-width: 63%; margin-top: 3px; font-size: 13px; font-weight: 550; }
-.reading-cat { position: absolute; width: min(38%, 144px); bottom: -1px; right: 3px; }
+.current-site > span { max-width: 63%; margin-top: 3px; font-size: 13px; font-weight: 550; }
+.mt-sumi-sidebar-art {
+  position: absolute;
+  width: min(40%, 117px);
+  bottom: -9px;
+  right: 5px;
+  overflow: hidden;
+  pointer-events: none;
+}
 .search-wrap { position: relative; }
 .search-ico { position: absolute; top: 14px; left: 13px; pointer-events: none; }
 .input, .select {
@@ -164,10 +172,11 @@ footer { padding: 12px 14px 14px; border-top: var(--line); flex: none; }
   .site-format { max-width: 72px; }
 }
 @media (max-height: 590px) {
-  .current-site { display: flex; align-items: center; gap: 10px; padding: 8px 10px; margin-bottom: 10px; }
+  .current-site { display: flex; align-items: center; gap: 10px; padding: 8px 48px 8px 10px; margin-bottom: 10px; min-height: 44px; }
   .current-site strong { font-size: 15px; margin: 0; }
   .current-label { flex: none; font-size: 10px; letter-spacing: .5px; }
-  .current-site > span:not(.reading-cat), .reading-cat { display: none; }
+  .current-site > span { display: none; }
+  .mt-sumi-sidebar-art { width: 42px; bottom: -3px; }
   .head, footer { padding-block: 8px; }
   .toolbar { padding-top: 10px; }
   .list-heading, .filter-tabs { margin-top: 8px; }

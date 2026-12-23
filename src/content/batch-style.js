@@ -92,7 +92,8 @@ export const BATCH_STYLE = `
 }
 .mt-batch-head-info {
   background: var(--batch-sun);
-  padding: 14px 36% 14px 14px;
+  padding: 14px 42% 14px 14px;
+  min-height: 113px;
   position: relative;
   overflow: hidden;
 }
@@ -116,8 +117,14 @@ export const BATCH_STYLE = `
   letter-spacing: -1px;
 }
 .mt-batch-head-info .mt-batch-meta { font-size: 13px; font-weight: 600; }
-.mt-batch-cat { position: absolute; right: 2px; bottom: -1px; width: 35%; }
-.mt-batch-cat svg { display: block; width: 100%; height: auto; }
+.mt-batch-head-info .mt-sumi-batch-art {
+  position: absolute;
+  right: 0;
+  bottom: -2px;
+  width: min(46%, 139px);
+  height: auto;
+  pointer-events: none;
+}
 .mt-batch-empty, .mt-batch-toolbar { display: grid; gap: 10px; }
 .mt-batch-toolbar { padding: 10px; }
 .mt-batch-mode-seg, .mt-batch-target {
@@ -243,7 +250,8 @@ export const BATCH_STYLE = `
 .mt-batch-primary-btn[hidden] + .mt-batch-library-btn { grid-column: 1/-1; }
 @media (max-height: 720px) {
   .mt-batch-body { gap: 10px; padding-block: 10px 14px; }
-  .mt-batch-head-info { padding-block: 8px; }
+  .mt-batch-head-info { padding-block: 8px; min-height: 88px; }
+  .mt-batch-head-info .mt-sumi-batch-art { max-width: 112px; }
   .mt-batch-head-info .mt-batch-series-title { font-size: 22px; }
   .mt-batch-head, .mt-batch-footer { padding-block: 8px 11px; }
   .mt-batch-footer .mt-batch-hint { display: none; }

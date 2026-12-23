@@ -79,7 +79,18 @@ export function createSitesDrawer(initialSettings = {}) {
   drawer.append(tab, card);
   shadow.append(style, drawer);
 
+  let hub;
   function setOpen(open) {
+    if (open && !hub) {
+      hub = createSitesHub({
+        root: card,
+        settings,
+        close,
+        host: location.hostname,
+        getCurrentTab: () => ({ url: location.href, title: document.title }),
+        openSite,
+      });
+    }
     drawer.dataset.open = open ? "1" : "0";
     card.inert = !open;
     tab.setAttribute("aria-expanded", String(open));
@@ -95,22 +106,15 @@ export function createSitesDrawer(initialSettings = {}) {
     tab.title = t("openSitesSidebar");
   }
 
-  const hub = createSitesHub({
-    root: card,
-    settings,
-    close,
-    getCurrentTab: () => ({ url: location.href, title: document.title }),
-    async openSite(site, event) {
-      if (event.metaKey || event.ctrlKey || event.shiftKey || event.button === 1) {
-        await prepareSiteOpen(site);
-        return;
-      }
-      event.preventDefault();
-      const { url } = await prepareSiteOpen(site);
-      window.location.assign(url);
-    },
-  });
-  hub.setHost(location.hostname);
+  async function openSite(site, event) {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.button === 1) {
+      await prepareSiteOpen(site);
+      return;
+    }
+    event.preventDefault();
+    const { url } = await prepareSiteOpen(site);
+    window.location.assign(url);
+  }
   updateLabels();
   setOpen(false);
   tab.onclick = () => setOpen(drawer.dataset.open !== "1");
@@ -144,11 +148,11 @@ export function createSitesDrawer(initialSettings = {}) {
         Object.assign(settings, next);
         drawer.dataset.mtTheme = normalizeUiTheme(settings[PREFERENCE_KEY.UI_THEME]);
       }
-      hub.refresh();
+      hub?.refresh();
     },
     refreshLabels() {
       updateLabels();
-      hub.mountShell();
+      hub?.mountShell();
     },
     destroy() { host.remove(); },
   };
