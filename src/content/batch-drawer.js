@@ -3,6 +3,8 @@
 import { BATCH_ERROR_CODE, MESSAGE, PREFERENCE_KEY, TARGET_LANGS } from "../shared/consts.js";
 import { t, uiLang } from "../shared/i18n.js";
 import { normalizeUiTheme } from "../shared/ui-theme.js";
+import { KOMA_EMBLEM } from "../shared/koma-emblem.js";
+import { READING_CAT } from "../shared/reading-cat.js";
 import { setSettings } from "../shared/storage.js";
 import { normalizeChapterId, normalizeChapterMode } from "../shared/chapter-db.js";
 import {
@@ -14,7 +16,9 @@ import {
 const SVG_NS = "http://www.w3.org/2000/svg";
 const ICON_PATH = {
   check: ["M3.5 8.5 L6.5 11.5 L12.5 4.5"],
-  minus: ["M4 8 H12"],
+  close: ["M3 3L13 13M3 13L13 3"],
+  translated: ["M1 3H9M5 1V3M3 6Q4 9 8 11M8 3Q7 9 2 11M8 14L11 6L15 14M10 11H13"],
+  original: ["M8 4Q5 2 1 3V13Q5 12 8 14Q11 12 15 13V3Q11 2 8 4V14"],
   download: ["M8 2.5 V10.5", "M5 7.5 L8 10.5 L11 7.5", "M3 13 H13"],
   refresh: ["M13 8 A5 5 0 1 1 11.4 4.4", "M13 2.5 V5.5 H10"],
   library: ["M3 3.5 H7.2 A1.8 1.8 0 0 1 9 5.3 V12.8 H3 Z", "M13 3.5 H10.2 A1.8 1.8 0 0 0 9 4.9 V12.8 H13 Z"],
@@ -126,22 +130,33 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
   // Header
   const head = document.createElement("div");
   head.className = "mt-batch-head";
+  head.innerHTML = KOMA_EMBLEM;
+  head.firstElementChild.setAttribute("aria-hidden", "true");
+  const heading = document.createElement("strong");
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.className = "mt-batch-close";
+  closeBtn.append(makeSvg(ICON_PATH.close, 18));
+  head.append(heading, closeBtn);
+
   const headInfo = document.createElement("div");
   headInfo.className = "mt-batch-head-info";
   const seriesTitleEl = document.createElement("h2");
   seriesTitleEl.className = "mt-batch-series-title";
   const metaEl = document.createElement("p");
   metaEl.className = "mt-batch-meta";
-  headInfo.append(seriesTitleEl, metaEl);
+  const site = document.createElement("div");
+  site.className = "mt-batch-host";
+  const cat = document.createElement("span");
+  cat.className = "mt-batch-cat";
+  cat.setAttribute("aria-hidden", "true");
+  cat.innerHTML = READING_CAT;
+  headInfo.append(site, seriesTitleEl, metaEl, cat);
 
   const rescanBtn = document.createElement("button");
   rescanBtn.type = "button";
   rescanBtn.className = "mt-batch-rescan";
-  const rescanIcon = makeSvg(ICON_PATH.refresh, 12);
-  const rescanLabel = document.createElement("span");
-  rescanBtn.append(rescanIcon, rescanLabel);
-  rescanBtn.hidden = true;
-  head.append(headInfo, rescanBtn);
+  rescanBtn.append(makeSvg(ICON_PATH.refresh, 20));
 
   // Empty / pre-scan state
   const emptyWrap = document.createElement("div");
@@ -156,7 +171,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
   scanBtn.append(makeSvg(ICON_PATH.refresh, 14), scanLabel);
   emptyWrap.append(emptyNote, scanBtn);
 
-  // Toolbar (Master tri-state checkbox + summary + All/None + Range input)
+  // Edition settings and chapter selection
   const toolbar = document.createElement("div");
   toolbar.className = "mt-batch-toolbar";
   toolbar.hidden = true;
@@ -164,17 +179,8 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
   const selectRow = document.createElement("div");
   selectRow.className = "mt-batch-select-row";
 
-  const masterBtn = document.createElement("button");
-  masterBtn.type = "button";
-  masterBtn.className = "mt-batch-master-btn";
-  masterBtn.setAttribute("role", "checkbox");
-  masterBtn.setAttribute("aria-checked", "false");
-  masterBtn.setAttribute("aria-label", "Toggle select all chapters");
-  const masterBox = document.createElement("span");
-  masterBox.className = "mt-batch-check-box";
-  masterBtn.append(masterBox);
-
   const selectedWrap = document.createElement("span");
+  selectedWrap.setAttribute("aria-live", "polite");
   selectedWrap.className = "mt-batch-sel-summary";
   const selectedStrong = document.createElement("strong");
   selectedStrong.className = "mt-batch-sel-num";
@@ -189,24 +195,19 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
   const noneBtn = document.createElement("button");
   noneBtn.type = "button";
   noneBtn.className = "mt-batch-link";
-  linkGroup.append(allBtn, noneBtn);
-
-  const selectLeft = document.createElement("span");
-  selectLeft.className = "mt-batch-select-left";
-  selectLeft.append(masterBtn, selectedWrap);
-  selectRow.append(selectLeft, linkGroup);
+  linkGroup.append(allBtn, noneBtn, rescanBtn);
+  selectRow.append(selectedWrap, linkGroup);
 
   const modeSeg = document.createElement("div");
   modeSeg.className = "mt-batch-mode-seg";
   modeSeg.setAttribute("role", "group");
-  modeSeg.setAttribute("aria-label", "Download mode");
 
   const makeModeBtn = (mode, labelKey) => {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "mt-batch-mode-btn";
     btn.dataset.batchMode = mode;
-    btn.textContent = t(labelKey);
+    btn.append(makeSvg(ICON_PATH[mode], 18), document.createTextNode(t(labelKey)));
     btn.setAttribute("aria-pressed", "false");
     btn.addEventListener("click", () => {
       if (downloadMode === mode || (isRunning() && matchesCurrentSeries())) return;
@@ -237,12 +238,14 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
   rangeInput.type = "text";
   rangeInput.className = "mt-batch-range";
   rangeInput.setAttribute("aria-label", t("batchRangePlaceholder"));
-  toolbar.append(modeSeg, targetRow, selectRow, rangeInput);
+  toolbar.append(modeSeg, targetRow);
+  const chaptersPanel = document.createElement("div");
+  chaptersPanel.className = "mt-batch-chapters";
 
   // Scrollable checklist
   const listEl = document.createElement("div");
   listEl.className = "mt-batch-list";
-  listEl.hidden = true;
+  chaptersPanel.append(selectRow, rangeInput, listEl);
 
   const appNoteEl = document.createElement("p");
   appNoteEl.className = "mt-batch-note";
@@ -256,6 +259,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
   hintEl.hidden = true;
   const statusEl = document.createElement("div");
   statusEl.className = "mt-batch-status";
+  statusEl.setAttribute("role", "status");
   statusEl.hidden = true;
   const timerRow = document.createElement("div");
   timerRow.className = "mt-batch-timer";
@@ -282,6 +286,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
   errorBoxEl.append(errorDetailEl, retryFailedBtn);
   const progressBar = document.createElement("div");
   progressBar.className = "mt-drawer-progress";
+  progressBar.setAttribute("role", "progressbar");
   progressBar.hidden = true;
   const progressFill = document.createElement("div");
   progressFill.className = "mt-drawer-progress-fill";
@@ -296,14 +301,17 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
   libraryBtn.type = "button";
   libraryBtn.className = "mt-batch-library-btn";
   const libraryLabel = document.createElement("span");
-  libraryBtn.append(makeSvg(ICON_PATH.library, 13), libraryLabel);
+  libraryBtn.append(makeSvg(ICON_PATH.library, 21), libraryLabel);
   libraryBtn.addEventListener("click", (event) => {
     event.preventDefault();
     onOpenLibrary?.(downloadMode);
   });
 
   footer.append(hintEl, statusEl, timerRow, bgTabNoticeEl, errorBoxEl, progressBar, primaryBtn, libraryBtn);
-  card.append(head, emptyWrap, toolbar, listEl, appNoteEl, footer);
+  const body = document.createElement("div");
+  body.className = "mt-batch-body";
+  body.append(headInfo, emptyWrap, toolbar, chaptersPanel, appNoteEl);
+  card.append(head, body, footer);
 
   // Left-edge MANGA tab
   const tab = document.createElement("button");
@@ -319,6 +327,10 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
     card.inert = !open;
     tab.setAttribute("aria-expanded", String(open));
   };
+  closeBtn.addEventListener("click", () => {
+    setOpen(false);
+    tab.focus();
+  });
   tab.addEventListener("click", () => setOpen(drawer.dataset.open !== "1"));
   drawer.addEventListener("keydown", (event) => {
     if (event.key !== "Escape" || drawer.dataset.open !== "1") return;
@@ -375,11 +387,12 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
     const locked = isRunning() && matchesCurrentSeries();
     const code = locked && batchState.toLang ? batchState.toLang : pendingTarget || targetLang;
     targetRow.hidden = downloadMode !== "translated" || !code;
-    if (targetLabel.textContent !== t("to")) targetLabel.textContent = t("to");
+    targetLabel.textContent = t("batchTranslateTo");
+    modeSeg.setAttribute("aria-label", t("batchMode"));
     targetSelect.disabled = locked || Boolean(pendingTarget);
     if (code && targetSelect.value !== code) targetSelect.value = code;
-    modeTranslatedBtn.textContent = t("viewTranslated");
-    modeOriginalBtn.textContent = t("viewOriginal");
+    modeTranslatedBtn.lastChild.nodeValue = t("viewTranslated");
+    modeOriginalBtn.lastChild.nodeValue = t("viewOriginal");
     const isOrig = downloadMode === "original";
     modeTranslatedBtn.classList.toggle("is-active", !isOrig);
     modeTranslatedBtn.setAttribute("aria-pressed", String(!isOrig));
@@ -409,32 +422,6 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
     return map;
   }
 
-  function updateMasterCheckbox() {
-    const chapters = scanned?.chapters || [];
-    const selectable = getSelectableChapters();
-    const selCount = selectedIds.size;
-
-    let stateAttr = "unchecked";
-    let ariaChecked = "false";
-    masterBox.textContent = "";
-    if (selCount > 0 && selectable.length > 0 && selectable.every((ch) => selectedIds.has(ch.id))) {
-      stateAttr = "checked";
-      ariaChecked = "true";
-      masterBox.appendChild(makeSvg(ICON_PATH.check, 11));
-    } else if (selCount > 0) {
-      stateAttr = "mixed";
-      ariaChecked = "mixed";
-      masterBox.appendChild(makeSvg(ICON_PATH.minus, 11));
-    }
-
-    masterBtn.dataset.state = stateAttr;
-    masterBtn.setAttribute("aria-checked", ariaChecked);
-    masterBtn.disabled = !chapters.length || (isRunning() && matchesCurrentSeries());
-
-    selectedStrong.textContent = String(selCount);
-    selectedTail.textContent = formatSelectionSummary(selCount, chapters.length);
-  }
-
   function updateElapsedTime() {
     const elapsed = Math.max(0, (batchState.finishedAt ?? Date.now()) - batchState.startedAt);
     const seconds = Math.floor(elapsed / 1000);
@@ -445,8 +432,15 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
 
   function renderHeaderAndFooter() {
     const fallbackTitle = extractSeriesTitleFromDocument(document, location.href) || t("batchTitle");
+    heading.textContent = t("batchTitle");
+    tab.title = heading.textContent;
+    drawer.setAttribute("aria-label", heading.textContent);
+    closeBtn.title = t("sitesClose");
+    closeBtn.setAttribute("aria-label", closeBtn.title);
     seriesTitleEl.textContent = scanned?.seriesTitle || fallbackTitle;
+    seriesTitleEl.title = seriesTitleEl.textContent;
     const host = scanned?.siteHost || location.hostname || "";
+    site.textContent = host;
     const chCount = scanned?.chapters?.length || 0;
     if (scanning && scanProgress.page > 0) {
       const scanText = uiLang() === "id"
@@ -456,12 +450,13 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
       scanLabel.textContent = scanText;
     } else {
       metaEl.textContent = hasScanned
-        ? `${host ? `${host} · ` : ""}${chCount} ${t("readerChaptersCount")}`
-        : t("batchTitle");
+        ? `${chCount} ${uiLang() === "en" && chCount === 1 ? "chapter" : t("readerChaptersCount")}`
+        : "";
       scanLabel.textContent = scanning ? t("batchScanning") : t("batchScanBtn");
     }
 
-    rescanLabel.textContent = scanning ? t("batchScanning") : t("batchRescanBtn");
+    rescanBtn.title = scanning ? t("batchScanning") : t("batchRescanBtn");
+    rescanBtn.setAttribute("aria-label", rescanBtn.title);
     rescanBtn.disabled = scanning || (isRunning() && matchesCurrentSeries());
     rescanBtn.hidden = !hasScanned;
 
@@ -473,10 +468,14 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
     rangeInput.setAttribute("aria-label", t("batchRangePlaceholder"));
     libraryLabel.textContent = `${t("offlineLibraryShort")} · ${libraryStats.chapterCount} · ${formatDrawerMb(libraryStats.totalBytes)}`;
 
+    libraryBtn.title = libraryLabel.textContent;
+    libraryBtn.setAttribute("aria-label", libraryLabel.textContent);
     updateModeToggle();
-    updateMasterCheckbox();
-
     const running = isRunning() && matchesCurrentSeries();
+    allBtn.disabled = noneBtn.disabled = rangeInput.disabled = running;
+    const summary = formatSelectionSummary(selectedIds.size, chCount);
+    if (selectedStrong.textContent !== String(selectedIds.size)) selectedStrong.textContent = String(selectedIds.size);
+    if (selectedTail.textContent !== summary) selectedTail.textContent = summary;
     if (running) {
       hintEl.hidden = true;
       const items = batchState.items || [];
@@ -527,6 +526,8 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
           ? Math.min(1, Math.max(0, (Number(activeItem.completedPages) || 0) / activeItem.pageCount))
           : 0;
       const pct = total > 0 ? Math.min(100, Math.round(((doneAll + activeFrac) / total) * 100)) : 4;
+      progressBar.setAttribute("aria-label", t("batchTitle"));
+      progressBar.setAttribute("aria-valuenow", String(pct));
       progressFill.style.width = `${Math.max(4, pct)}%`;
 
       primaryBtn.hidden = false;
@@ -579,7 +580,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
       progressBar.hidden = true;
 
       if (hasScanned && chCount > 0) {
-        hintEl.hidden = chCount <= 1;
+        hintEl.hidden = chCount <= 1 || !statusEl.hidden;
         hintEl.textContent = uiLang() === "id"
           ? "Shift+klik untuk pilih rentang chapter"
           : "Shift+click selects a chapter range";
@@ -589,7 +590,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
         primaryBtn.className = count > 0 ? "mt-batch-primary-btn is-ready" : "mt-batch-primary-btn";
         primaryBtn.textContent = "";
         if (count > 0) {
-          primaryBtn.appendChild(makeSvg(ICON_PATH.download, 14));
+          primaryBtn.appendChild(makeSvg(ICON_PATH.download, 19));
         }
         const label = document.createElement("span");
         const partialCount = [...selectedIds].filter((id) => partialIds.has(id)).length;
@@ -643,11 +644,6 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
     const box = document.createElement("span");
     box.className = "mt-batch-check-box";
 
-    const numEl = document.createElement("span");
-    numEl.className = "mt-batch-row-num";
-    numEl.textContent =
-      typeof ch.number === "number" && Number.isFinite(ch.number) ? String(ch.number) : String(idx + 1);
-
     const labelEl = document.createElement("span");
     labelEl.className = "mt-batch-row-label";
     labelEl.textContent = ch.label;
@@ -655,7 +651,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
       labelEl.title = labelEl.scrollWidth > labelEl.clientWidth ? ch.label : "";
     });
 
-    row.append(box, numEl, labelEl);
+    row.append(box, labelEl);
 
     row.addEventListener("click", (event) => {
       if (row.disabled) return;
@@ -690,7 +686,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
         ? ((Number(scanned?.lockedCount) || 0) > 0 ? t("batchAppOnlyNote") : t("batchNoChapters"))
         : "";
       toolbar.hidden = true;
-      listEl.hidden = true;
+      chaptersPanel.hidden = true;
       appNoteEl.hidden = true;
       renderHeaderAndFooter();
       return;
@@ -698,7 +694,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
 
     emptyWrap.hidden = true;
     toolbar.hidden = false;
-    listEl.hidden = false;
+    chaptersPanel.hidden = false;
     const hasLocked = (Number(scanned?.lockedCount) || 0) > 0;
     appNoteEl.hidden = !hasLocked;
     appNoteEl.textContent = hasLocked ? t("batchAppOnlyNote") : "";
@@ -757,7 +753,7 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
         pillClass += " is-saved";
         pillText = t("batchSkipped");
       } else if (isPartial) {
-        pillClass += " is-downloading";
+        pillClass += " is-partial";
         pillText = t("readerBadgePartial");
       }
 
@@ -863,20 +859,6 @@ export function createBatchDrawer(root, settings, { onOpenLibrary = () => {} } =
   rescanBtn.addEventListener("click", (event) => {
     event.preventDefault();
     void runScan();
-  });
-
-  masterBtn.addEventListener("click", () => {
-    if (!scanned?.chapters?.length || (isRunning() && matchesCurrentSeries())) return;
-    const selectable = getSelectableChapters();
-    const allSelected = selectable.length > 0 && selectable.every((ch) => selectedIds.has(ch.id));
-    if (allSelected || selectedIds.size > 0 && selectedIds.size === selectable.length) {
-      selectedIds = new Set();
-    } else {
-      selectedIds = new Set(selectable.map((ch) => ch.id));
-    }
-    rangeInput.value = "";
-    syncVisibleRowsSelection();
-    renderHeaderAndFooter();
   });
 
   allBtn.addEventListener("click", () => {

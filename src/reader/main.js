@@ -1,3 +1,4 @@
+import { READING_CAT } from "../shared/reading-cat.js";
 import { PREFERENCE_KEY, TARGET_LANGS } from "../shared/consts.js";
 import { getSettings } from "../shared/storage.js";
 import { setUiLang, t, uiLang } from "../shared/i18n.js";
@@ -20,6 +21,7 @@ import { fetchBestSeriesMetadata } from "../shared/cover-fetcher.js";
 import {
   chaptersForReading,
   findAdjacentChapters,
+  findIncompleteSource,
   groupChaptersBySeries,
   isChapterComplete,
   normalizeSeriesKey,
@@ -28,7 +30,6 @@ import {
   clearAllReadingProgress,
   clearChapterReadingProgress,
   clearSeriesReadingProgress,
-  formatShortChapterLabel,
   getChapterReadingProgress,
   getSeriesReadingProgress,
   migrateLanguageProgress,
@@ -41,6 +42,7 @@ const ZOOM_STORAGE_KEY = "koma_reader_zoom";
 const CHAPTER_SORT_STORAGE_KEY = "koma_reader_chapter_sort";
 
 const ICON = {
+  strip: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="2" width="14" height="8" rx="1"/><rect x="5" y="14" width="14" height="8" rx="1"/></svg>`,
   search: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7.5"/><line x1="20.5" y1="20.5" x2="16.4" y2="16.4"/></svg>`,
   back: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>`,
   book: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5.5A2.5 2.5 0 0 1 4.5 3H12v17.5H4.5A2.5 2.5 0 0 0 2 22z"/><path d="M22 5.5A2.5 2.5 0 0 0 19.5 3H12v17.5h7.5A2.5 2.5 0 0 1 22 22z"/></svg>`,
@@ -193,7 +195,6 @@ function localizedExtra(key, param = "") {
   if (key === "showMore") return isId ? "Selengkapnya" : "Show more";
   if (key === "showLess") return isId ? "Tutup" : "Show less";
   if (key === "toggleAltTitles") return isId ? "Tampilkan judul alternatif" : "Toggle alternative titles";
-  if (key === "chapterSingular") return "chapter";
   if (key === "genresHeading") return isId ? "Genre" : "Genres";
   if (key === "themesHeading") return isId ? "Tema" : "Themes";
   if (key === "tagsHeading") return isId ? "Tag" : "Tags";
@@ -241,7 +242,6 @@ const dom = {
   root: null,
   libGrid: null,
   libStats: null,
-  clearAllBtn: null,
   searchInput: null,
   readerTopbar: null,
   readerCounter: null,
@@ -357,10 +357,12 @@ async function triggerCbzExport(chapterId, buttonEl) {
 function openConfirmDialog({ message, confirmLabel, onConfirm }) {
   if (state.confirmDialogOpen) return;
   state.confirmDialogOpen = true;
+  const trigger = document.activeElement;
 
   const closeModal = () => {
     state.confirmDialogOpen = false;
     backdrop.remove();
+    if (trigger?.isConnected) trigger.focus();
   };
 
   const confirmBtn = el(
@@ -430,14 +432,15 @@ function filterSeriesList(seriesList) {
   });
 }
 
+function chapterCountLabel(count) {
+  return `${count} ${count === 1 ? "chapter" : t("readerChaptersCount")}`;
+}
+
 function updateLibraryStatsDisplay(seriesList = null) {
   const groups = seriesList || groupChaptersBySeries(state.chapters);
   if (dom.libStats) {
     const titleLabel = localizedExtra("titlesCount", groups.length);
-    dom.libStats.textContent = `${groups.length} ${titleLabel} · ${state.stats.chapterCount} ${t("readerChaptersCount")} · ${formatBytesMb(state.stats.totalBytes)}`;
-  }
-  if (dom.clearAllBtn) {
-    dom.clearAllBtn.disabled = state.chapters.length === 0;
+    dom.libStats.textContent = `${groups.length} ${titleLabel} · ${chapterCountLabel(state.stats.chapterCount)} · ${formatBytesMb(state.stats.totalBytes)}`;
   }
 }
 
@@ -498,6 +501,116 @@ function buildSeriesCard(series) {
   );
 }
 
+function createBrowseLink() {
+  return el("a", {
+    href: chrome.runtime.getURL("src/sidepanel/sidepanel.html"),
+    target: "_blank",
+    rel: "noopener",
+  }, [svgIcon(ICON.globe), t("readerBrowseSites"), el("span", { "aria-hidden": "true" }, "↗")]);
+}
+
+function createLibraryWelcome() {
+  const step = (number, title, hint) => el("li", {}, [
+    el("span", { "aria-hidden": "true" }, number),
+    el("div", {}, [el("h3", {}, t(title)), el("p", {}, t(hint))]),
+  ]);
+  return el("section", { className: "library-welcome", "aria-labelledby": "welcome-title" }, [
+    el("div", { className: "welcome-hero" }, [
+      el("h2", { id: "welcome-title" }, t("readerEmptyLibrary")),
+      el("p", {}, t("readerEmptyHint")),
+      createBrowseLink(),
+      svgIcon(READING_CAT, "welcome-art"),
+    ]),
+    el("ol", {}, [
+      step("01", "readerPickChapter", "readerPickHint"),
+      step("02", "readerDownloadChapter", "readerDownloadHint"),
+      step("03", "readerReadOffline", "readerReadHint"),
+    ]),
+  ]);
+}
+
+async function populateFeatureDetails(container, key) {
+  // Only hydrate this card. Search or navigation may replace it during the read.
+  const meta = await getSeriesMeta(key).catch(() => null);
+  if (!container.isConnected || !meta) return;
+
+  const facts = [meta.format, meta.year, localizeSeriesStatus(meta.status)].filter(Boolean);
+  if (facts.length) {
+    container.append(el("div", { className: "feature-facts" },
+      facts.map((fact) => el("span", {}, String(fact)))));
+  }
+
+  const names = (list) => Array.isArray(list) ? list.filter(Boolean).join(", ") : "";
+  const story = names(meta.storyAuthors);
+  const art = names(meta.artAuthors);
+  const credits = story && story === art
+    ? [[t("readerStoryAndArt"), story]]
+    : [[localizedExtra("storyLabel"), story], [localizedExtra("artLabel"), art]];
+  for (const [label, creators] of credits) {
+    if (creators) container.append(el("span", { className: "feature-credit" }, [
+      label + " ", el("strong", {}, creators),
+    ]));
+  }
+
+  const synopsis = String(meta.synopsis || "").trim();
+  if (synopsis) container.append(el("p", { className: "feature-synopsis" }, synopsis));
+}
+
+function createDownloadWarning(series, chapters, chapter) {
+  if (!series.hasPartial) return null;
+  const label = t("readerIncomplete");
+  // Prefer the featured chapter, then its edition, then any incomplete edition.
+  const source = findIncompleteSource([chapter, ...chapters]) || findIncompleteSource(series.chapters);
+  return createIncompleteLink(source, label, "feature-warning");
+}
+
+function createIncompleteLink(source, label, className) {
+  if (!source) return el("strong", { className }, label);
+  const title = [t("readerOpenSource"), source.chapter.chapterLabel,
+    editionLabel(source.chapter.mode, source.chapter.toLang)].filter(Boolean).join(" · ");
+  return el("a", {
+    className,
+    href: source.href,
+    target: "_blank",
+    rel: "noopener noreferrer",
+    title,
+    "aria-label": `${label} — ${title}`,
+  }, [label, el("span", { "aria-hidden": "true" }, " ↗")]);
+}
+
+function createLibraryFeature(series) {
+  const params = new URLSearchParams(location.search);
+  const chapters = chaptersForReading(series.chapters, params.get("downloadMode"), params.get("toLang"));
+  const resume = getSeriesReadingProgress({ ...series, chapters });
+  const chapter = resume?.chapter || chapters[0];
+  const readable = chapter && isChapterComplete(chapter);
+  const openSeries = () => navigateToSeries(series.key);
+  const cover = createSeriesCover(series);
+  const details = el("div", { className: "feature-details" });
+  void populateFeatureDetails(details, series.key);
+  const actions = el("div", { className: "feature-actions" }, [
+    readable ? el("button", { type: "button", onclick: () => navigateToChapter(chapter.id) },
+      [svgIcon(ICON.book), resume ? localizedExtra("continueReading") : t("offlineRead")]) : null,
+    createDownloadWarning(series, chapters, chapter),
+    el("button", { type: "button", onclick: openSeries }, [t("readerViewChapters"), svgIcon(ICON.next)]),
+  ]);
+  return el("div", { className: "library-feature" }, [
+    el("article", { className: "feature-series" }, [
+      el("button", { type: "button", className: "feature-cover", onclick: openSeries,
+        "aria-label": `${t("readerViewChapters")} · ${series.title}` }, cover),
+      el("div", { className: "feature-copy" }, [
+        el("span", { className: "feature-label" }, t("readerLatestSeries")),
+        el("h2", {}, series.title),
+        details,
+        actions,
+      ]),
+    ]),
+    el("aside", { className: "welcome-hero" }, [
+      el("h2", {}, t("readerFindMore")), createBrowseLink(), svgIcon(READING_CAT, "welcome-art"),
+    ]),
+  ]);
+}
+
 function renderLibraryCards() {
   if (!dom.libGrid) return;
   revokeTrackedUrls();
@@ -507,12 +620,7 @@ function renderLibraryCards() {
   updateLibraryStatsDisplay(allSeries);
 
   if (allSeries.length === 0) {
-    dom.libGrid.replaceWith(
-      (dom.libGrid = el("div", { className: "lib-empty" }, [
-        el("h2", { className: "lib-empty-title" }, t("readerEmptyLibrary")),
-        el("p", { className: "lib-empty-hint" }, t("readerEmptyHint")),
-      ])),
-    );
+    dom.libGrid.replaceWith((dom.libGrid = createLibraryWelcome()));
     return;
   }
 
@@ -539,13 +647,28 @@ function renderLibraryCards() {
     return;
   }
 
-  const grid = el("div", { className: "lib-grid" });
-  const fragment = document.createDocumentFragment();
-  for (const series of visible) {
-    fragment.append(buildSeriesCard(series));
+  const shelf = el("div", { className: "library-shelf" });
+  const searching = Boolean(state.searchQuery.trim());
+  if (!searching) shelf.append(createLibraryFeature(visible[0]));
+  const remaining = searching ? visible : visible.slice(1);
+  if (remaining.length) {
+    if (!searching) shelf.append(el("h2", { className: "shelf-title" }, t("readerMoreSeries")));
+    shelf.append(el("div", { className: "lib-grid" }, remaining.map(buildSeriesCard)));
   }
-  grid.append(fragment);
-  dom.libGrid.replaceWith((dom.libGrid = grid));
+  if (!searching) {
+    shelf.append(el("details", { className: "library-management" }, [
+      el("summary", {}, t("readerManageLibrary")),
+      el("div", { className: "library-delete-row" }, [
+        el("p", {}, t("readerDeleteScope")),
+        el("button", {
+          type: "button",
+          className: "btn btn-danger",
+          onclick: openClearAllConfirm,
+        }, [svgIcon(ICON.trash), t("readerClearAll")]),
+      ]),
+    ]));
+  }
+  dom.libGrid.replaceWith((dom.libGrid = shelf));
 }
 
 function openClearAllConfirm() {
@@ -575,6 +698,7 @@ async function refreshLibraryData() {
 }
 
 function mountLibraryShell() {
+  document.documentElement.lang = uiLang();
   document.title = `Koma Translator - ${t("readerLibraryTitle")}`;
 
   const emblem = el("div", { className: "emblem", "aria-hidden": "true" }, [
@@ -595,17 +719,6 @@ function mountLibraryShell() {
     },
   });
 
-  const clearAllBtn = el(
-    "button",
-    {
-      type: "button",
-      className: "btn btn-danger btn-compact",
-      disabled: state.chapters.length === 0,
-      onclick: openClearAllConfirm,
-    },
-    [svgIcon(ICON.trash), el("span", {}, t("readerClearAll"))],
-  );
-
   const header = el("header", { className: "lib-header" }, [
     el("div", { className: "lib-header-inner" }, [
       el("div", { className: "lib-brand" }, [
@@ -615,9 +728,8 @@ function mountLibraryShell() {
           statsEl,
         ]),
       ]),
-      el("div", { className: "lib-header-actions" }, [
+      el("div", { className: "lib-header-actions", role: "search" }, [
         el("div", { className: "search-wrap" }, [svgIcon(ICON.search, "search-ico"), searchInput]),
-        clearAllBtn,
       ]),
     ]),
   ]);
@@ -626,12 +738,11 @@ function mountLibraryShell() {
   const main = el("main", { className: "lib-main" }, [gridPlaceholder]);
 
   dom.libStats = statsEl;
-  dom.clearAllBtn = clearAllBtn;
   dom.searchInput = searchInput;
   dom.libGrid = gridPlaceholder;
 
   dom.root.textContent = "";
-  dom.root.append(el("div", { className: "lib-shell" }, [header, main]));
+  dom.root.append(el("div", { className: "lib-shell library-home" }, [header, main]));
 
   renderLibraryCards();
 }
@@ -727,7 +838,7 @@ function buildChapterListRow(chapter, series) {
         ),
         el("span", { className: `chapter-mode-tag chapter-mode-tag--${mode}` }, modeLabel),
         !complete
-          ? el("span", { className: "chapter-partial-tag" }, t("readerBadgePartial"))
+          ? createIncompleteLink(findIncompleteSource([chapter]), t("readerBadgePartial"), "chapter-partial-tag")
           : null,
       ]),
       el("div", { className: "chapter-row-meta" }, metaParts.join(" · ")),
@@ -793,6 +904,7 @@ function buildChapterListRow(chapter, series) {
 }
 
 function mountSeriesDetailShell() {
+  document.documentElement.lang = uiLang();
   revokeTrackedUrls();
   const seriesList = groupChaptersBySeries(state.chapters);
   const series = seriesList.find((s) => s.key === state.routeSeriesKey) || null;
@@ -817,32 +929,6 @@ function mountSeriesDetailShell() {
           [svgIcon(ICON.back), el("span", {}, t("readerBackToLibrary"))],
         ),
         el("span", { className: "series-header-crumb", title: series.title }, series.title),
-      ]),
-      el("div", { className: "lib-header-actions" }, [
-        el(
-          "button",
-          {
-            type: "button",
-            className: "btn btn-danger btn-compact",
-            onclick: () => {
-              openConfirmDialog({
-                message: localizedExtra("deleteSeriesConfirm", series.title),
-                confirmLabel: localizedExtra("deleteSeries"),
-                onConfirm: async () => {
-                  const ids = series.chapters.map((ch) => ch.id);
-                  for (const ch of series.chapters) {
-                    await deleteChapter(ch.id);
-                  }
-                  clearSeriesReadingProgress(series.key, ids);
-                  await deleteSeriesMeta(series.key).catch(() => {});
-                  state.activeSeriesMeta = null;
-                  await refreshLibraryData();
-                },
-              });
-            },
-          },
-          [svgIcon(ICON.trash), el("span", {}, localizedExtra("deleteSeries"))],
-        ),
       ]),
     ]),
   ]);
@@ -938,17 +1024,6 @@ function mountSeriesDetailShell() {
       ? state.activeSeriesMeta
       : null;
 
-  const chapterCountText =
-    series.chapterCount === 1
-      ? `1 ${localizedExtra("chapterSingular")}`
-      : `${series.chapterCount} ${t("readerChaptersCount")}`;
-  const heroMeta = [
-    series.siteHost || "local",
-    chapterCountText,
-    `${series.totalPages} p`,
-    formatBytesMb(series.totalBytes),
-  ].join(" · ");
-
   // 1. Metadata chips row (Format, Year, Status dot, Safe), or subtle skeleton while fetching.
   let badgesRow = null;
   if (!meta && state.metaLoadingKey === series.key) {
@@ -994,7 +1069,12 @@ function mountSeriesDetailShell() {
   const artList = Array.isArray(meta?.artAuthors) ? meta.artAuthors.filter(Boolean) : [];
   if (storyList.length || artList.length) {
     const items = [];
-    if (storyList.length && artList.length) {
+    if (storyList.length && storyList.join(", ") === artList.join(", ")) {
+      items.push(el("span", { className: "series-credit-item" }, [
+        el("span", { className: "series-credit-label" }, t("readerStoryAndArt")),
+        el("span", { className: "series-credit-val" }, storyList.join(", ")),
+      ]));
+    } else if (storyList.length && artList.length) {
       items.push(
         el("span", { className: "series-credit-item" }, [
           el("span", { className: "series-credit-label" }, localizedExtra("storyLabel")),
@@ -1044,9 +1124,11 @@ function mountSeriesDetailShell() {
             className: `series-alt-toggle${state.altTitlesExpanded ? " is-expanded" : ""}`,
             "aria-label": localizedExtra("toggleAltTitles"),
             "aria-expanded": String(state.altTitlesExpanded),
-            onclick: () => {
+            onclick: (event) => {
               state.altTitlesExpanded = !state.altTitlesExpanded;
-              mountSeriesDetailShell();
+              altTextEl.classList.toggle("is-expanded", state.altTitlesExpanded);
+              event.currentTarget.classList.toggle("is-expanded", state.altTitlesExpanded);
+              event.currentTarget.setAttribute("aria-expanded", String(state.altTitlesExpanded));
             },
           },
           [svgIcon(ICON.chevronDown)],
@@ -1093,7 +1175,9 @@ function mountSeriesDetailShell() {
   const edition = editionLabel(actionMode, resumeInfo?.chapter.toLang || firstChapter?.toLang || target);
   let primaryCtaBtn = null;
   if (resumeInfo) {
-    const chShort = formatShortChapterLabel(resumeInfo.chapter.chapterLabel);
+    const lang = resumeInfo.chapter.toLang;
+    const continueLabel = localizedExtra("continueReading") +
+      (actionMode !== "original" && lang ? ` tl:${lang}` : "");
     const resumeTip = resumeInfo.totalPages > 0
       ? `${localizedExtra("continueReading")} · ${resumeInfo.chapter.chapterLabel || localizedExtra("untitledChapter")} (${resumeInfo.pageIndex + 1} / ${resumeInfo.totalPages})`
       : `${localizedExtra("continueReading")} · ${resumeInfo.chapter.chapterLabel || localizedExtra("untitledChapter")}`;
@@ -1101,17 +1185,11 @@ function mountSeriesDetailShell() {
       "button",
       {
         type: "button",
-        className: "btn btn-primary btn-continue",
+        className: "btn btn-primary",
         title: resumeTip,
         onclick: () => navigateToChapter(resumeInfo.chapter.id),
       },
-      [
-        el("span", { className: "btn-continue-main" }, [
-          svgIcon(ICON.book),
-          el("span", {}, `${localizedExtra("continueReading")} · ${edition}`),
-        ]),
-        chShort ? el("span", { className: "btn-continue-ch" }, chShort) : null,
-      ],
+      [svgIcon(ICON.book), el("span", {}, continueLabel)],
     );
   } else if (firstChapter) {
     primaryCtaBtn = el(
@@ -1150,17 +1228,14 @@ function mountSeriesDetailShell() {
       altTitlesRow,
       ratingRow,
       ctaRow,
-      el("p", { className: "series-hero-meta" }, heroMeta),
     ]),
   ]);
 
-  // 5. Full-width synopsis block below the hero.
-  let synopsisSection = null;
   const synopsisText = String(meta?.synopsis || "").trim();
   if (synopsisText) {
     const canClamp = synopsisText.length > 360;
     const isClamped = canClamp && !state.synopsisExpanded;
-    synopsisSection = el("section", { className: "series-synopsis-wrap" }, [
+    const synopsisSection = el("section", { className: "series-synopsis-wrap", "aria-label": t("readerSynopsis") }, [
       el(
         "p",
         { className: `series-synopsis${isClamped ? " is-clamped" : ""}` },
@@ -1172,25 +1247,34 @@ function mountSeriesDetailShell() {
             {
               type: "button",
               className: "series-synopsis-toggle",
-              onclick: () => {
+              "aria-expanded": String(state.synopsisExpanded),
+              onclick: (event) => {
                 state.synopsisExpanded = !state.synopsisExpanded;
-                mountSeriesDetailShell();
+                synopsisSection.querySelector(".series-synopsis").classList.toggle("is-clamped", !state.synopsisExpanded);
+                event.currentTarget.setAttribute("aria-expanded", String(state.synopsisExpanded));
+                event.currentTarget.textContent = localizedExtra(state.synopsisExpanded ? "showLess" : "showMore");
               },
             },
             state.synopsisExpanded ? localizedExtra("showLess") : localizedExtra("showMore"),
           )
         : null,
     ]);
+    hero.append(synopsisSection);
   }
 
-  const orderedChapters =
-    state.chapterSort === "desc" ? [...series.chapters].reverse() : series.chapters;
-  const chQuery = state.chapterSearch.trim().toLowerCase();
-  const visibleChapters = chQuery
-    ? orderedChapters.filter((ch) =>
-        String(ch.chapterLabel || "").toLowerCase().includes(chQuery),
-      )
-    : orderedChapters;
+  const listEl = el("div", { className: "chapter-list" });
+  if (series.chapterCount <= 3) state.chapterSearch = "";
+  function renderChapters() {
+    const query = state.chapterSearch.trim().toLowerCase();
+    const visible = series.chapters.filter((ch) =>
+      !query || String(ch.chapterLabel || "").toLowerCase().includes(query));
+    if (state.chapterSort === "desc") visible.reverse();
+    const rows = document.createDocumentFragment();
+    for (const ch of visible) rows.append(buildChapterListRow(ch, series));
+    if (!visible.length) rows.append(el("p", { className: "chapter-no-match", role: "status" }, t("readerNoChaptersFound")));
+    listEl.replaceChildren(rows);
+  }
+  renderChapters();
 
   const listHeaderControls = [];
   if (series.chapterCount > 3) {
@@ -1205,7 +1289,7 @@ function mountSeriesDetailShell() {
           "aria-label": localizedExtra("chapterSearchPlaceholder"),
           oninput: (event) => {
             state.chapterSearch = event.target.value;
-            mountSeriesDetailShell();
+            renderChapters();
           },
         }),
       ]),
@@ -1218,10 +1302,11 @@ function mountSeriesDetailShell() {
         {
           type: "button",
           className: "btn btn-compact",
-          onclick: () => {
+          onclick: (event) => {
             state.chapterSort = state.chapterSort === "asc" ? "desc" : "asc";
             writeStoredChoice(CHAPTER_SORT_STORAGE_KEY, state.chapterSort);
-            mountSeriesDetailShell();
+            event.currentTarget.lastElementChild.textContent = localizedExtra(state.chapterSort === "asc" ? "sortAsc" : "sortDesc");
+            renderChapters();
           },
         },
         [
@@ -1247,13 +1332,6 @@ function mountSeriesDetailShell() {
       : null,
   ]);
 
-  const listEl = el("div", { className: "chapter-list" });
-  const fragment = document.createDocumentFragment();
-  for (const ch of visibleChapters) {
-    fragment.append(buildChapterListRow(ch, series));
-  }
-  listEl.append(fragment);
-
   // Right sidebar: Genres, Themes, Tags, Trackers, and other downloaded series in Library.
   const asideSections = [];
   const genres = Array.isArray(meta?.genres) ? meta.genres.filter(Boolean) : [];
@@ -1273,41 +1351,31 @@ function mountSeriesDetailShell() {
       ]),
     );
   } else {
-    if (genres.length) {
-      asideSections.push(
-        el("section", { className: "aside-section" }, [
-          el("h3", { className: "aside-heading" }, localizedExtra("genresHeading")),
-          el(
-            "div",
-            { className: "aside-pill-list" },
-            genres.map((g) => el("span", { className: "aside-pill" }, g)),
-          ),
-        ]),
-      );
-    }
-    if (themes.length) {
-      asideSections.push(
-        el("section", { className: "aside-section" }, [
-          el("h3", { className: "aside-heading" }, localizedExtra("themesHeading")),
-          el(
-            "div",
-            { className: "aside-pill-list" },
-            themes.map((th) => el("span", { className: "aside-pill" }, th)),
-          ),
-        ]),
-      );
-    }
-    if (tags.length) {
-      asideSections.push(
-        el("section", { className: "aside-section" }, [
-          el("h3", { className: "aside-heading" }, localizedExtra("tagsHeading")),
-          el(
-            "div",
-            { className: "aside-pill-list" },
-            tags.map((tg) => el("span", { className: "aside-pill" }, tg)),
-          ),
-        ]),
-      );
+    for (const [heading, values] of [
+      ["genresHeading", genres],
+      ["themesHeading", themes],
+      ["tagsHeading", tags],
+    ]) {
+      if (!values.length) continue;
+      const pills = values.map(value => el("span", { className: "aside-pill" }, value));
+      const list = el("div", { className: "aside-pill-list" }, pills);
+      const extra = pills.slice(8);
+      if (extra.length) {
+        const toggle = el("button", { type: "button", className: "aside-pill aside-more" });
+        const setExpanded = (expanded) => {
+          for (const pill of extra) pill.hidden = !expanded;
+          toggle.setAttribute("aria-expanded", String(expanded));
+          toggle.textContent = expanded ? localizedExtra("showLess")
+            : `+${extra.length} ${uiLang() === "id" ? "lainnya" : "more"}`;
+        };
+        setExpanded(false);
+        toggle.onclick = () => setExpanded(toggle.getAttribute("aria-expanded") !== "true");
+        list.append(toggle);
+      }
+      asideSections.push(el("section", { className: "aside-section" }, [
+        el("h3", { className: "aside-heading" }, localizedExtra(heading)),
+        list,
+      ]));
     }
   }
 
@@ -1403,40 +1471,68 @@ function mountSeriesDetailShell() {
 
   const otherSeries = seriesList.filter((s) => s.key !== series.key).slice(0, 6);
   if (otherSeries.length) {
-    asideSections.push(
-      el("section", { className: "aside-section aside-library-section" }, [
-        el("h3", { className: "aside-heading aside-heading-lg" }, localizedExtra("moreInLibrary")),
-        el(
-          "div",
-          { className: "aside-library-list" },
-          otherSeries.map((other) => {
-            const sub = `${localizedExtra("chShort", other.chapterCount)} · ${formatBytesMb(other.totalBytes)}`;
-            return el(
-              "button",
-              {
-                type: "button",
-                className: "aside-library-item",
-                onclick: () => navigateToSeries(other.key),
-              },
-              [
-                createSeriesCover(other, "aside-library-thumb"),
-                el("div", { className: "aside-library-info" }, [
-                  el("span", { className: "aside-library-title", title: other.title }, other.title),
-                  el("span", { className: "aside-library-sub" }, sub),
-                ]),
-              ],
-            );
-          }),
-        ),
+    const heading = el("div", { className: "aside-library-heading" }, [
+      el("h3", { className: "aside-heading aside-heading-lg" }, localizedExtra("moreInLibrary")),
+    ]);
+    const items = otherSeries.map(other => el("button", {
+      type: "button",
+      className: "aside-library-item",
+      onclick: () => navigateToSeries(other.key),
+    }, [
+      createSeriesCover(other, "aside-library-thumb"),
+      el("div", { className: "aside-library-info" }, [
+        el("span", { className: "aside-library-title", title: other.title }, other.title),
+        el("span", { className: "aside-library-sub" },
+          `${localizedExtra("chShort", other.chapterCount)} ? ${formatBytesMb(other.totalBytes)}`),
       ]),
-    );
+    ]));
+    const list = el("div", { className: "aside-library-list", "aria-live": "polite" }, items[0]);
+    if (items.length > 1) {
+      let current = 0;
+      const arrow = (step, icon, label) => el("button", {
+        type: "button",
+        className: "aside-library-arrow",
+        "aria-label": label,
+        onclick: () => {
+          current = (current + step + items.length) % items.length;
+          list.replaceChildren(items[current]);
+        },
+      }, svgIcon(icon));
+      heading.append(arrow(-1, ICON.prev, t("readerPrevPage")), arrow(1, ICON.next, t("readerNextPage")));
+    }
+    asideSections.push(el("section", { className: "aside-section aside-library-section" }, [heading, list]));
   }
 
   const primaryCol = el("div", { className: "series-primary" }, [
     hero,
-    synopsisSection,
-    listHeader,
-    listEl,
+    el("section", { className: "series-chapters" }, [listHeader, listEl]),
+    el("details", { className: "library-management" }, [
+      el("summary", {}, t("readerManageSeries")),
+      el(
+        "button",
+        {
+          type: "button",
+          className: "btn btn-danger btn-compact",
+          onclick: () => {
+            openConfirmDialog({
+              message: localizedExtra("deleteSeriesConfirm", series.title),
+              confirmLabel: localizedExtra("deleteSeries"),
+              onConfirm: async () => {
+                const ids = series.chapters.map((ch) => ch.id);
+                for (const ch of series.chapters) {
+                  await deleteChapter(ch.id);
+                }
+                clearSeriesReadingProgress(series.key, ids);
+                await deleteSeriesMeta(series.key).catch(() => {});
+                state.activeSeriesMeta = null;
+                await refreshLibraryData();
+              },
+            });
+          },
+        },
+        [svgIcon(ICON.trash), el("span", {}, localizedExtra("deleteSeries"))],
+      ),
+    ]),
   ]);
 
   const layoutChildren = asideSections.length
@@ -1448,7 +1544,7 @@ function mountSeriesDetailShell() {
   ]);
 
   dom.root.textContent = "";
-  dom.root.append(el("div", { className: "lib-shell" }, [header, main]));
+  dom.root.append(el("div", { className: "lib-shell series-detail" }, [header, main]));
 }
 
 /* ---------- Reader View ---------- */
@@ -1463,7 +1559,8 @@ function setTopbarVisible(visible) {
 function updateReaderCounter() {
   const total = state.activePages.length;
   const text = `${Math.min(state.currentPageIndex + 1, total)} / ${total}`;
-  if (dom.readerCounter) dom.readerCounter.textContent = text;
+  if (dom.readerCounter) dom.readerCounter.selectedIndex = state.currentPageIndex;
+  dom.readerTopbar?.style.setProperty("--read-progress", String((state.currentPageIndex + 1) / total));
   if (dom.readerSingleIndicator) dom.readerSingleIndicator.textContent = text;
 }
 
@@ -1498,9 +1595,25 @@ function goToSinglePage(nextIndex) {
   const total = state.activePages.length;
   if (total === 0) return;
   const clamped = Math.max(0, Math.min(total - 1, nextIndex));
+  if (clamped === state.currentPageIndex) return;
   state.currentPageIndex = clamped;
   persistCurrentReaderProgress();
-  renderReaderStage();
+  const img = dom.readerStage.querySelector(".reader-single-canvas img");
+  const page = state.activePages[clamped];
+  img.src = state.activePageUrls[clamped];
+  img.alt = `${t("readerPageNumber")} ${clamped + 1}`;
+  for (const dimension of ["width", "height"]) {
+    if (page[dimension]) img[dimension] = page[dimension];
+    else img.removeAttribute(dimension);
+  }
+  img.parentElement.scrollLeft = 0;
+  const prev = dom.readerStage.querySelector(".page-prev");
+  const next = dom.readerStage.querySelector(".page-next");
+  const focused = document.activeElement;
+  prev.disabled = clamped === 0;
+  next.disabled = clamped === total - 1;
+  if (focused === prev && prev.disabled) next.focus({ preventScroll: true });
+  if (focused === next && next.disabled) prev.focus({ preventScroll: true });
   updateReaderCounter();
   state.suppressAutoHideUntil = Date.now() + 250;
   window.scrollTo({ top: 0, behavior: "auto" });
@@ -1513,6 +1626,10 @@ function navigateBackFromReader() {
   } else {
     navigateToLibrary();
   }
+}
+
+function readerBackLabel() {
+  return t(state.adjacent.series ? "readerBackSeries" : "readerBackToLibrary");
 }
 
 function buildAdjacentChapterButtons() {
@@ -1555,6 +1672,7 @@ function renderReaderStage() {
   const stage = dom.readerStage;
   stage.className = `reader-stage mode-${state.readingMode} zoom-${state.zoomPreset}`;
   stage.textContent = "";
+  dom.readerSingleIndicator = null;
 
   const pages = state.activePages;
   const urls = state.activePageUrls;
@@ -1567,7 +1685,7 @@ function renderReaderStage() {
       const img = el("img", {
         className: "reader-page-img",
         src: urls[i],
-        alt: `Page ${i + 1}`,
+        alt: `${t("readerPageNumber")} ${i + 1}`,
         width: page.width || undefined,
         height: page.height || undefined,
         loading: Math.abs(i - state.currentPageIndex) <= 3 ? "eager" : "lazy",
@@ -1587,7 +1705,7 @@ function renderReaderStage() {
           className: "btn btn-compact",
           onclick: navigateBackFromReader,
         },
-        [svgIcon(ICON.back), el("span", {}, t("readerBackToLibrary"))],
+        [svgIcon(ICON.back), el("span", {}, readerBackLabel())],
       ),
       ...buildAdjacentChapterButtons(),
       el(
@@ -1610,7 +1728,7 @@ function renderReaderStage() {
     const img = el("img", {
       className: "reader-page-img",
       src: urls[idx],
-      alt: `Page ${idx + 1}`,
+      alt: `${t("readerPageNumber")} ${idx + 1}`,
       width: page.width || undefined,
       height: page.height || undefined,
       decoding: "async",
@@ -1620,7 +1738,8 @@ function renderReaderStage() {
       "button",
       {
         type: "button",
-        className: "btn btn-compact",
+        className: "btn btn-compact page-prev",
+        "aria-label": t("readerPrevPage"),
         disabled: idx <= 0,
         onclick: () => goToSinglePage(state.currentPageIndex - 1),
       },
@@ -1631,7 +1750,8 @@ function renderReaderStage() {
       "button",
       {
         type: "button",
-        className: "btn btn-primary btn-compact",
+        className: "btn btn-primary btn-compact page-next",
+        "aria-label": t("readerNextPage"),
         disabled: idx >= pages.length - 1,
         onclick: () => goToSinglePage(state.currentPageIndex + 1),
       },
@@ -1640,15 +1760,13 @@ function renderReaderStage() {
 
     const indicator = el(
       "span",
-      { className: "reader-single-indicator" },
+      { className: "reader-single-indicator", "aria-live": "polite" },
       `${idx + 1} / ${pages.length}`,
     );
     dom.readerSingleIndicator = indicator;
 
     const navBar = el("div", { className: "reader-single-nav" }, [
-      prevBtn,
-      indicator,
-      nextBtn,
+      el("div", { className: "reader-page-nav" }, [prevBtn, indicator, nextBtn]),
       ...buildAdjacentChapterButtons(),
     ]);
     stage.append(
@@ -1663,6 +1781,7 @@ function renderReaderStage() {
 }
 
 function mountReaderShell({ preserveScroll = false } = {}) {
+  document.documentElement.lang = uiLang();
   const chapter = state.activeChapter;
   const pages = state.activePages;
 
@@ -1696,7 +1815,7 @@ function mountReaderShell({ preserveScroll = false } = {}) {
   const modeButtons = new Map();
   const modeGroup = el(
     "div",
-    { className: "seg-group", role: "group", "aria-label": "Reading mode" },
+    { className: "seg-group", role: "group", "aria-label": t("readerModeLabel") },
     [
       ["vertical", t("readerModeVertical")],
       ["single", t("readerModeSingle")],
@@ -1707,6 +1826,8 @@ function mountReaderShell({ preserveScroll = false } = {}) {
           type: "button",
           className: `seg-btn${state.readingMode === mode ? " is-active" : ""}`,
           "aria-pressed": String(state.readingMode === mode),
+          "aria-label": label,
+          title: label,
           onclick: () => {
             if (state.readingMode === mode) return;
             state.readingMode = mode;
@@ -1718,16 +1839,13 @@ function mountReaderShell({ preserveScroll = false } = {}) {
             state.suppressAutoHideUntil = Date.now() + 250;
             renderReaderStage();
             if (mode === "vertical") {
-              const target = dom.readerStage?.querySelector(
-                `[data-page-index="${state.currentPageIndex}"]`,
-              );
-              target?.scrollIntoView({ behavior: "auto", block: "start" });
+              scrollToReaderPage(state.currentPageIndex);
             } else {
               window.scrollTo({ top: 0, behavior: "auto" });
             }
           },
         },
-        label,
+        [svgIcon(mode === "vertical" ? ICON.strip : ICON.book), el("span", {}, label)],
       );
       modeButtons.set(mode, btn);
       return btn;
@@ -1737,7 +1855,7 @@ function mountReaderShell({ preserveScroll = false } = {}) {
   const zoomButtons = new Map();
   const zoomGroup = el(
     "div",
-    { className: "seg-group", role: "group", "aria-label": "Zoom preset" },
+    { className: "seg-group", role: "group", "aria-label": t("readerZoomLabel") },
     [
       ["fit", t("readerZoomFit")],
       ["wide", t("readerZoomWide")],
@@ -1758,7 +1876,21 @@ function mountReaderShell({ preserveScroll = false } = {}) {
               b.setAttribute("aria-pressed", String(p === preset));
             }
             if (dom.readerStage) {
+              const frame = state.readingMode === "vertical"
+                ? dom.readerStage.querySelector(`[data-page-index="${state.currentPageIndex}"]`)
+                : null;
+              const before = frame?.getBoundingClientRect();
+              const top = dom.readerTopbar.offsetHeight;
+              const anchor = before && before.top >= top ? before.top : Math.max(top, window.innerHeight * 0.35);
               dom.readerStage.className = `reader-stage mode-${state.readingMode} zoom-${state.zoomPreset}`;
+              if (before?.height) {
+                const after = frame.getBoundingClientRect();
+                const fraction = (anchor - before.top) / before.height;
+                window.scrollBy({ top: after.top + fraction * after.height - anchor, behavior: "auto" });
+                state.lastScrollY = window.scrollY;
+              } else if (!frame) {
+                window.scrollTo({ top: 0, behavior: "auto" });
+              }
             }
           },
         },
@@ -1769,7 +1901,19 @@ function mountReaderShell({ preserveScroll = false } = {}) {
     }),
   );
 
-  const counterEl = el("span", { className: "reader-page-counter" }, `1 / ${pages.length}`);
+  const counterEl = el("select", {
+    className: "reader-page-counter",
+    "aria-label": t("readerJumpPage"),
+    title: t("readerJumpPage"),
+    onchange: (event) => {
+      const index = event.target.selectedIndex;
+      if (state.readingMode === "single") return goToSinglePage(index);
+      state.currentPageIndex = index;
+      scrollToReaderPage(index);
+      updateReaderCounter();
+      persistCurrentReaderProgress();
+    },
+  }, pages.map((_, i) => el("option", {}, `${i + 1} / ${pages.length}`)));
 
   const topbar = el("header", { className: "reader-topbar" }, [
     el("div", { className: "reader-topbar-inner" }, [
@@ -1778,10 +1922,12 @@ function mountReaderShell({ preserveScroll = false } = {}) {
           "button",
           {
             type: "button",
-            className: "btn btn-compact",
+            className: "btn btn-compact reader-back",
+            "aria-label": readerBackLabel(),
+            title: readerBackLabel(),
             onclick: navigateBackFromReader,
           },
-          [svgIcon(ICON.back), el("span", {}, t("readerBackToLibrary"))],
+          [svgIcon(ICON.back), el("span", {}, readerBackLabel())],
         ),
         el("div", { className: "reader-chapter-meta", title: fullTitle }, [
           el("span", { className: "reader-chapter-title" }, chapter.title || "Untitled"),
@@ -1796,7 +1942,7 @@ function mountReaderShell({ preserveScroll = false } = {}) {
               },
               normalizeChapterMode(chapter.mode) === "original"
                 ? t("readerBadgeOriginal")
-                : t("readerBadgeTranslated"),
+                : [t("readerBadgeTranslated"), chapter.toLang?.toUpperCase()].filter(Boolean).join(" · "),
             ),
           ]),
         ]),
@@ -1809,7 +1955,9 @@ function mountReaderShell({ preserveScroll = false } = {}) {
           "button",
           {
             type: "button",
-            className: "btn btn-primary btn-compact",
+            className: "btn btn-compact reader-export",
+            "aria-label": localizedExtra("exportCbz"),
+            title: localizedExtra("exportCbz"),
             onclick: (event) => void triggerCbzExport(chapter.id, event.currentTarget),
           },
           [svgIcon(ICON.download), el("span", {}, localizedExtra("exportCbz"))],

@@ -11,8 +11,8 @@ import { glossaryFingerprint, parseGlossary, selectRelevantGlossary } from "../s
 
 // 1. Engine labels & 6 provider presets match specification.
 assert.deepEqual(ENGINE_MODES, [
-  ["local", "Local OCR + Google Translate"],
-  ["byok", "Local OCR + LLM Translate"],
+  ["local", "Google Translate"],
+  ["byok", "LLM Translate"],
 ]);
 assert.deepEqual(
   BYOK_PROVIDERS.map(([code]) => code),

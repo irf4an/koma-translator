@@ -19,6 +19,7 @@ import { filterCardGridItems } from "../src/content/chapter-gate.js";
 import {
   chaptersForReading,
   findAdjacentChapters,
+  findIncompleteSource,
   groupChaptersBySeries,
   parseChapterNumber,
 } from "../src/reader/series.js";
@@ -52,6 +53,16 @@ import { setUiLang, t } from "../src/shared/i18n.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const readText = (relPath) => fs.readFileSync(path.join(ROOT, relPath), "utf8");
+
+{
+  const partial = { status: "partial", sourceUrl: "https://comic.example/read/2?lang=id#page-4" };
+  const complete = { status: "complete", sourceUrl: "https://comic.example/read/1" };
+  const legacy = { status: "partial", id: "https://comic.example/read/3::original" };
+  assert.deepEqual(findIncompleteSource([undefined, complete, partial, legacy]),
+    { chapter: partial, href: partial.sourceUrl });
+  assert.equal(findIncompleteSource([legacy]).href, "https://comic.example/read/3");
+  assert.equal(findIncompleteSource([complete, { id: "local" }, { sourceUrl: "javascript:void(0)" }]), null);
+}
 
 // 1. extractChapterMetadata: headings, breadcrumbs, URL patterns, suffix stripping, fallbacks.
 {
@@ -389,7 +400,7 @@ const readText = (relPath) => fs.readFileSync(path.join(ROOT, relPath), "utf8");
     }
 
     // Check full STRINGS.en and STRINGS.id key parity in source.
-    const i18nSrc = readText("src/shared/i18n.js");
+    const i18nSrc = readText("src/shared/i18n.js").replace(/\r\n/g, "\n");
     const enBlockMatch = /en:\s*\{([\s\S]*?)\n\s*\},\n\s*id:/m.exec(i18nSrc);
     const idBlockMatch = /id:\s*\{([\s\S]*?)\n\s*\},\n\};/m.exec(i18nSrc);
     assert.ok(enBlockMatch && idBlockMatch, "Could not locate en/id tables in src/shared/i18n.js");
@@ -1389,6 +1400,176 @@ const readText = (relPath) => fs.readFileSync(path.join(ROOT, relPath), "utf8");
     const nextPass = await retry({deferredPages: stalled.deferredPages});
     assert.deepEqual(nextPass.deferredPages, [5, 6]);
     assert.deepEqual(saved, [0, 1]);
+
+    // Foreground MangaFire resume (silentUnload: false, visible tab) must use numbered
+    // page loading instead of tail-scanning and failing with "Reader found only X/Y pages".
+    globalThis.location = new URL("https://mangafire.to/title/3xklr-mikotohako/chapter/2xdk3ep");
+    globalThis.document.hidden = false;
+    const mfTotal = 73;
+    const mfSlots = Array.from({ length: mfTotal }, (_, i) => {
+      const url = `https://cdn.mangafire.test/page-${i + 1}.jpg`;
+      return {
+        ...mockImg,
+        src: url,
+        currentSrc: url,
+        getAttribute: (key) => (key === "src" ? url : ""),
+        closest: () => null,
+        getBoundingClientRect: () => ({ top: i * 1300, left: 0, width: 900, height: 1300 }),
+      };
+    });
+    saved.splice(
+      0,
+      saved.length,
+      ...Array.from({ length: mfTotal }, (_, i) => i).filter((i) => i < 27 || i >= 32),
+    );
+    const mfMounted = new Set([0, 1, 2]);
+    const mfClicks = [];
+    const mfButtons = mfSlots.map((_, i) => ({
+      getAttribute: (attr) => (attr === "aria-label" ? `Page ${i + 1} of ${mfTotal}` : ""),
+      click: () => {
+        mfClicks.push(i + 1);
+        mfMounted.clear();
+        mfMounted.add(i);
+      },
+    }));
+    const mfPhases = [];
+    globalThis.document.querySelectorAll = (selector) => {
+      if (selector === "button.reader-progress__segment") return mfButtons;
+      if (selector === "img") return [...mfMounted].map((i) => mfSlots[i]);
+      return [];
+    };
+    globalThis.document.body.querySelectorAll = globalThis.document.querySelectorAll;
+    globalThis.document.documentElement.querySelectorAll = globalThis.document.querySelectorAll;
+    globalThis.document.querySelector = (selector) => {
+      const segMatch = /^button\.reader-progress__segment\[aria-label="Page (\d+) of 73"\]$/.exec(selector);
+      if (segMatch) return mfButtons[Number(segMatch[1]) - 1] || null;
+      const imgMatch = /^img\.reader-page__image\[alt="Page (\d+)"\]$/.exec(selector);
+      if (imgMatch) {
+        const idx = Number(imgMatch[1]) - 1;
+        return mfMounted.has(idx) ? mfSlots[idx] : null;
+      }
+      return null;
+    };
+    globalThis.chrome.runtime.sendMessage = (msg, cb) => {
+      if (msg.type === MESSAGE.CHAPTER_DB_GET_STATUS) {
+        cb({
+          ok: true,
+          chapter: { pageCount: mfTotal, completedPages: saved.length },
+          savedIndices: [...saved],
+          resumeManifest: { pageUrls: Array(mfTotal).fill("") },
+        });
+      } else if (msg.type === MESSAGE.CHAPTER_DB_SAVE_PAGE) {
+        saved.push(msg.payload.pageIndex);
+        cb({ ok: true, chapter: { completedPages: saved.length } });
+      } else originalSend(msg, cb);
+    };
+    const fgResumed = await downloader.startDownload({
+      resume: true,
+      silentUnload: false,
+      onProgress: (p) => mfPhases.push(p.phase),
+    });
+    assert.equal(fgResumed.ok, true, fgResumed.error);
+    assert.equal(saved.length, mfTotal);
+    assert.deepEqual([...saved].sort((a, b) => a - b), Array.from({ length: mfTotal }, (_, i) => i));
+    assert.deepEqual(mfClicks, [28, 29, 30, 31, 32], "Must resume directly at missing pages without rescanning saved pages");
+    assert.ok(!mfPhases.includes("scanning"), "Foreground MangaFire resume must skip scanning");
+
+    // Foreground MangaFire long-strip resume via .reader-page[data-index] even without progress bar buttons.
+    saved.splice(0, saved.length, ...Array.from({ length: 71 }, (_, i) => i));
+    mfMounted.clear();
+    mfMounted.add(0);
+    const scrolledIndices = [];
+    const stripSlots = mfSlots.map((_, i) => ({
+      isConnected: true,
+      parentElement: null,
+      getAttribute: (attr) => (attr === "data-index" ? String(i) : ""),
+      scrollIntoView: () => {
+        scrolledIndices.push(i);
+        mfMounted.clear();
+        mfMounted.add(i);
+      },
+      querySelector: () => null,
+    }));
+    globalThis.document.querySelectorAll = (selector) => {
+      if (selector === ".reader-page[data-index]") return stripSlots;
+      if (selector === "img") return [...mfMounted].map((i) => mfSlots[i]);
+      return [];
+    };
+    globalThis.document.body.querySelectorAll = globalThis.document.querySelectorAll;
+    globalThis.document.documentElement.querySelectorAll = globalThis.document.querySelectorAll;
+    globalThis.document.querySelector = (selector) => {
+      const slotMatch = /^\.reader-page\[data-index="(\d+)"\]$/.exec(selector);
+      if (slotMatch) return stripSlots[Number(slotMatch[1])] || null;
+      const imgMatch = /^img\.reader-page__image\[alt="Page (\d+)"\]$/.exec(selector);
+      if (imgMatch) {
+        const idx = Number(imgMatch[1]) - 1;
+        return mfMounted.has(idx) ? mfSlots[idx] : null;
+      }
+      return null;
+    };
+    const fgStripResumed = await downloader.startDownload({ resume: true, silentUnload: false });
+    assert.equal(fgStripResumed.ok, true, fgStripResumed.error);
+    assert.deepEqual(scrolledIndices, [71, 72]);
+    assert.equal(saved.length, mfTotal);
+
+    // Non-MangaFire virtualized reader: if a resume tail-sweep skips unmounted pages above the
+    // resume offset, discoverAllChapterTargets must fall back to a clean full top-to-bottom sweep
+    // instead of failing with "Reader found only X/Y pages".
+    globalThis.location = new URL("https://virtual-reader.example/series/ch-9");
+    const virtTotal = 10;
+    const virtPageHeight = 1000;
+    const virtDocHeight = virtTotal * virtPageHeight;
+    let virtScrollY = 0;
+    const virtPages = Array.from({ length: virtTotal }, (_, i) => {
+      const url = `https://cdn.virtual.example/p-${i + 1}.jpg`;
+      return {
+        ...mockImg,
+        src: url,
+        currentSrc: url,
+        getAttribute: (key) => (key === "src" ? url : ""),
+        closest: () => null,
+        getBoundingClientRect: () => ({
+          top: i * virtPageHeight - virtScrollY,
+          left: 0,
+          width: 900,
+          height: virtPageHeight,
+        }),
+      };
+    });
+    const visibleVirtPages = () => {
+      const centerIdx = Math.round(virtScrollY / virtPageHeight);
+      return virtPages.filter((_, i) => Math.abs(i - centerIdx) <= 1);
+    };
+    globalThis.window.scrollY = 0;
+    globalThis.window.innerHeight = 900;
+    globalThis.window.scrollTo = (_x, y) => {
+      virtScrollY = Math.max(0, Math.min(virtDocHeight - 900, y));
+      globalThis.window.scrollY = virtScrollY;
+    };
+    globalThis.document.body.scrollHeight = virtDocHeight;
+    globalThis.document.scrollingElement.scrollHeight = virtDocHeight;
+    globalThis.document.documentElement.scrollHeight = virtDocHeight;
+    globalThis.document.querySelector = () => null;
+    globalThis.document.querySelectorAll = (selector) => (selector === "img" ? visibleVirtPages() : []);
+    globalThis.document.body.querySelectorAll = globalThis.document.querySelectorAll;
+    globalThis.document.documentElement.querySelectorAll = globalThis.document.querySelectorAll;
+    saved.splice(0, saved.length, 0, 1, 2, 3, 4, 5);
+    globalThis.chrome.runtime.sendMessage = (msg, cb) => {
+      if (msg.type === MESSAGE.CHAPTER_DB_GET_STATUS) {
+        cb({
+          ok: true,
+          chapter: { pageCount: virtTotal, completedPages: saved.length },
+          savedIndices: [...saved],
+          resumeManifest: null,
+        });
+      } else if (msg.type === MESSAGE.CHAPTER_DB_SAVE_PAGE) {
+        saved.push(msg.payload.pageIndex);
+        cb({ ok: true, chapter: { completedPages: saved.length } });
+      } else originalSend(msg, cb);
+    };
+    const virtResumed = await downloader.startDownload({ resume: true, silentUnload: false });
+    assert.equal(virtResumed.ok, true, virtResumed.error);
+    assert.deepEqual(saved, Array.from({ length: virtTotal }, (_, i) => i));
   } finally {
     globalThis.window = prevWindow;
     globalThis.document = prevDocument;

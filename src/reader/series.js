@@ -1,6 +1,6 @@
 // Pure helpers for grouping downloaded offline chapters by manga series
 // and resolving chapter order & adjacent-chapter navigation.
-import { normalizeChapterMode } from "../shared/chapter-db.js";
+import { normalizeChapterMode, stripChapterModeSuffix } from "../shared/chapter-db.js";
 
 // Scope the series Read/Continue action without hiding the other edition's rows.
 export function chaptersForReading(chapters, mode, toLang = "") {
@@ -73,6 +73,21 @@ export function isChapterComplete(chapter) {
     if (total > 0 && done >= total) return true;
   }
   return false;
+}
+
+export function findIncompleteSource(chapters) {
+  for (const chapter of chapters) {
+    if (!chapter || isChapterComplete(chapter)) continue;
+    try {
+      const url = new URL(chapter.sourceUrl || stripChapterModeSuffix(chapter.id));
+      if (url.protocol === "https:" || url.protocol === "http:") {
+        return { chapter, href: url.href };
+      }
+    } catch {
+      // Older records may have only a local ID. Try the next incomplete chapter.
+    }
+  }
+  return null;
 }
 
 export function groupChaptersBySeries(chapters = []) {

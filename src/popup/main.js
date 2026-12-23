@@ -1,4 +1,5 @@
-// Popup UI: two-tab layout (Translate & Settings) with collapsible Text & Reader Tools sections.
+import { KOMA_EMBLEM } from "../shared/koma-emblem.js";
+import { READING_CAT } from "../shared/reading-cat.js";
 import {
   BYOK_PROVIDERS,
   ENGINE_MODES,
@@ -11,29 +12,29 @@ import {
   TARGET_LANGS,
   TRANSLATION_TONES,
 } from "../shared/consts.js";
-import { getSettings, setSettings, hostOf, isAllowed, toggleAllowed } from "../shared/storage.js";
+import { getSettings, setSettings, hostOf } from "../shared/storage.js";
 import { hostToMatchPattern, isKnownComicHost } from "../shared/sites.js";
 import { getStorageStats } from "../shared/chapter-db.js";
 import { parseGlossary } from "../shared/glossary.js";
-import { setUiLang, t } from "../shared/i18n.js";
-import { normalizeUiTheme, UI_THEMES, UI_THEME_CSS } from "../shared/ui-theme.js";
+import { setUiLang, t, uiLang } from "../shared/i18n.js";
+import { DEFAULT_UI_THEME, normalizeUiTheme, UI_THEMES, UI_THEME_CSS } from "../shared/ui-theme.js";
 
 const uiState = {
   tab: "translate",
-  textOpen: true,
-  toolsOpen: true,
-  byokOpen: true,
+  section: "",
   cacheNote: "",
   byokTestState: "", // "", "testing", "ok", "fail"
   byokTestMsg: "",
 };
 
 const ICON = {
+  sidebar: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M10 4v16"/></svg>`,
+  engine: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 5h14v14H5zM9 9h6v6H9zM9 2v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3M9 19v3m6-3v3"/></svg>`,
+  palette: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3a9 9 0 1 0 0 18c5 0-1-6 5-6 7 0 4-12-5-12ZM7 12h.1M10 8h.1M15 8h.1M17 11h.1"/></svg>`,
+
   translate: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 8 6 6"/><path d="m4 14 6-6 2-3"/><path d="M2 5h12"/><path d="M7 2h1"/><path d="m22 22-5-10-5 10"/><path d="M14 18h6"/></svg>`,
   settings: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`,
-  text: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 7 4 4 20 4 20 7"/><line x1="9" y1="20" x2="15" y2="20"/><line x1="12" y1="4" x2="12" y2="20"/></svg>`,
   sliders: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/><circle cx="9" cy="6" r="2" fill="currentColor"/><circle cx="15" cy="12" r="2" fill="currentColor"/><circle cx="11" cy="18" r="2" fill="currentColor"/></svg>`,
-  sparkles: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2z"/></svg>`,
   globe: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>`,
   chevron: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`,
   info: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>`,
@@ -94,7 +95,7 @@ function toggleSwitch(checked, { disabled = false, label, onChange }) {
     disabled,
     onchange: (event) => onChange(event.target.checked),
   });
-  return el("label", { className: `switch${disabled ? " is-disabled" : ""}` }, [
+  return el("span", { className: `switch${disabled ? " is-disabled" : ""}` }, [
     input,
     el("span", { className: "slider" }),
   ]);
@@ -116,21 +117,33 @@ function settingRow(labelNode, controlNode, selectedLabel) {
   ]);
 }
 
-function accordion({ icon, title, open, onToggle, body }) {
+function accordion({ id, icon, title, body }) {
+  const open = uiState.section === id;
   const head = el(
     "button",
     {
       type: "button",
       className: `acc-head${open ? " is-open" : ""}`,
       "aria-expanded": String(open),
-      onclick: onToggle,
+      "aria-controls": id,
+      onclick: () => {
+        uiState.section = content.hidden ? id : "";
+        for (const button of head.closest("main").querySelectorAll(".acc-head")) {
+          const expanded = button.getAttribute("aria-controls") === uiState.section;
+          button.classList.toggle("is-open", expanded);
+          button.setAttribute("aria-expanded", String(expanded));
+          button.nextElementSibling.hidden = !expanded;
+        }
+        head.parentElement.scrollIntoView({ block: "nearest" });
+        head.scrollIntoView({ block: "nearest" });
+      },
     },
     [
       el("span", { className: "acc-title" }, [svgIcon(icon), el("span", {}, title)]),
       svgIcon(ICON.chevron, "chev"),
     ],
   );
-  const content = el("div", { className: "acc-body", hidden: !open }, body);
+  const content = el("div", { id, className: "acc-body", hidden: !open }, body);
   return el("section", { className: "acc" }, [head, content]);
 }
 
@@ -141,6 +154,7 @@ function themePicker(theme) {
     const input = el("input", {
       type: "radio",
       name: "theme",
+      "aria-label": id === DEFAULT_UI_THEME ? label + " (" + t("themeDefault") + ")" : label,
       value: id,
       checked: id === theme,
       onchange: async () => {
@@ -159,14 +173,13 @@ function themePicker(theme) {
         }
       },
     });
-    choices.append(el("label", { className: "theme-option" }, [
+    choices.append(el("label", { className: "theme-option", title: input.getAttribute("aria-label") }, [
       input,
       el("span", { className: "theme-swatch", "data-mt-theme-option": id, "aria-hidden": "true" }),
-      el("span", {}, label),
     ]));
   }
   return el("fieldset", { className: "theme-picker" }, [
-    el("legend", { className: "theme-title" }, t("theme")),
+    el("legend", { className: "theme-title" }, [svgIcon(ICON.palette), t("popupAppearance")]),
     choices,
     status,
   ]);
@@ -207,16 +220,23 @@ async function render(root) {
   const isRegisteredHost = Boolean(host && isKnownComicHost(host, settings[PREFERENCE_KEY.CUSTOM_SITES]));
   const missingOrigins = await fetchMissingPermissions(host, isRegisteredHost);
 
+  document.documentElement.lang = uiLang();
+  const active = isRegisteredHost && !missingOrigins.length;
   const header = el("header", { className: "head" }, [
+    svgIcon(KOMA_EMBLEM, "emblem"),
     el("div", { className: "brand" }, [
-      el("div", { className: "brand-text" }, [
-        el("h1", {}, t("popupTitle")),
-        el("p", { className: "host" }, host || "—"),
-        host && !isRegisteredHost ? el("p", { className: "host-inactive" }, t("siteInactive")) : null,
+      el("h1", {}, t("popupTitle")),
+      el("div", { className: `host${active ? " active" : ""}` }, [
+        host ? el("span", { className: "domain", title: host }, host) : null,
+        el("span", {}, t(active ? "popupActive" : isRegisteredHost ? "popupAccess" : "siteInactive")),
       ]),
     ]),
-    el("span", { className: "emblem", "aria-hidden": "true" }, el("span", { className: "emblem-front" })),
   ]);
+
+  const isByok = settings[PREFERENCE_KEY.ENGINE_MODE] === "byok";
+  const providerEntry = BYOK_PROVIDERS.find(([code]) => code === settings[PREFERENCE_KEY.BYOK_PROVIDER]) || BYOK_PROVIDERS[0];
+  const requiresKey = Boolean(providerEntry[5]);
+  const missingRequiredKey = isByok && requiresKey && !settings[PREFERENCE_KEY.BYOK_API_KEY]?.trim();
 
   let main;
   if (uiState.tab === "translate") {
@@ -252,35 +272,51 @@ async function render(root) {
         ])
       : null;
 
-    main = el("main", { className: "panel" }, [
+    const engine = isByok ? providerEntry[1].split(" (")[0] : "Google Translate";
+    main = el("main", { className: "panel translate-panel" }, [
       permBanner,
-      el("div", { className: "site-row" }, [
-        el("span", { className: "site-label" }, t("showSitesSidebar")),
-        el("div", { className: "site-state" }, [
-          el("span", { "aria-hidden": "true" }, t(sidebarEnabled ? "switchOn" : "switchOff")),
-          toggleSwitch(sidebarEnabled, {
-            label: t("showSitesSidebar"),
-            onChange: async () => {
-              await setSettings({ [PREFERENCE_KEY.SHOW_SITES_SIDEBAR]: !sidebarEnabled });
-              render(root);
-            },
-          }),
-        ]),
-      ]),
-      el("div", { className: "stack" }, [
+      el("section", { className: "languages" }, [
+        el("h2", {}, [svgIcon(ICON.translate), t("popupTranslation")]),
         el("label", { className: "field" }, [
-          el("span", { className: "field-label" }, t("from")),
+          el("span", { className: "field-label" }, t("drawerFrom")),
           select(SOURCE_LANGS, settings[PREFERENCE_KEY.FROM_LANG], (value) =>
             setSettings({ [PREFERENCE_KEY.FROM_LANG]: value }),
           ),
         ]),
         el("label", { className: "field" }, [
-          el("span", { className: "field-label" }, t("to")),
+          el("span", { className: "field-label" }, t("drawerTo")),
           select(TARGET_LANGS, settings[PREFERENCE_KEY.TO_LANG], (value) =>
             setSettings({ [PREFERENCE_KEY.TO_LANG]: value }),
           ),
         ]),
       ]),
+      el("div", { className: "pair" }, [
+        el("label", { className: "site-row" }, [
+          el("span", { className: "line" }, [
+            svgIcon(ICON.sidebar),
+            toggleSwitch(sidebarEnabled, {
+              label: t("showSitesSidebar"),
+              onChange: (checked) => setSettings({ [PREFERENCE_KEY.SHOW_SITES_SIDEBAR]: checked }),
+            }),
+          ]),
+          t("showSitesSidebar"),
+        ]),
+        el("button", {
+          type: "button",
+          className: "engine",
+          title: missingRequiredKey ? t("byokMissingKey") : t("sectionByok"),
+          "aria-label": `${t("sectionByok")}: ${engine}`,
+          onclick: () => {
+            uiState.tab = "settings";
+            uiState.section = "engine";
+            render(root);
+          },
+        }, [
+          el("span", { className: "line" }, [svgIcon(ICON.engine), svgIcon(ICON.sliders)]),
+          engine,
+        ]),
+      ]),
+      missingRequiredKey ? el("p", { className: "note note-warn" }, t("byokMissingKey")) : null,
       el(
         "button",
         {
@@ -293,40 +329,13 @@ async function render(root) {
         },
         [
           el("span", { className: "library-row-main" }, [
-            svgIcon(ICON.library),
             el("span", { className: "library-row-label" }, t("offlineLibrary")),
+            el("span", { className: "library-row-meta" },
+              `${chapterCount} ${chapterCount === 1 ? "chapter" : t("readerChaptersCount")} · ${formatBytesMb(totalBytes)}`),
           ]),
-          el("span", { className: "library-row-meta" }, `${chapterCount} · ${formatBytesMb(totalBytes)}`),
+          el("span", { className: "external", "aria-hidden": "true" }, "↗"),
+          svgIcon(READING_CAT, "reading-cat"),
         ],
-      ),
-      el(
-        "button",
-        {
-          type: "button",
-          className: "secondary",
-          onclick: async () => {
-            const all = await chrome.storage.local.get(null);
-            const keys = Object.keys(all).filter((key) => key.startsWith("mt-cache"));
-            await chrome.storage.local.remove(keys);
-            uiState.cacheNote = t("cacheCleared");
-            const status = root.querySelector(".status");
-            if (status) status.textContent = uiState.cacheNote;
-          },
-        },
-        [svgIcon(ICON.trash), t("clearCache")],
-      ),
-      el("p", { className: "status", role: "status" }, uiState.cacheNote),
-      el(
-        "p",
-        { className: "note" },
-        (() => {
-          if (settings[PREFERENCE_KEY.ENGINE_MODE] !== "byok") return t("quotaNote");
-          const prov =
-            BYOK_PROVIDERS.find(([c]) => c === (settings[PREFERENCE_KEY.BYOK_PROVIDER] || "groq")) ||
-            BYOK_PROVIDERS[0];
-          const ready = !prov[5] || Boolean(settings[PREFERENCE_KEY.BYOK_API_KEY]?.trim());
-          return ready ? t("quotaNoteByok") : t("byokMissingKey");
-        })(),
       ),
     ]);
   } else {
@@ -343,11 +352,8 @@ async function render(root) {
       el("span", { className: "info-btn", title: t("aiInpaintingHint") }, svgIcon(ICON.info)),
     ]);
 
-    const isByok = settings[PREFERENCE_KEY.ENGINE_MODE] === "byok";
     const engineMode = isByok ? "byok" : "local";
-    const providerKey = settings[PREFERENCE_KEY.BYOK_PROVIDER] || "groq";
-    const providerEntry = BYOK_PROVIDERS.find(([code]) => code === providerKey) || BYOK_PROVIDERS[0];
-    const requiresKey = Boolean(providerEntry[5]);
+    const providerKey = providerEntry[0];
     const defaultBaseUrl = providerEntry[4] || "";
 
     const byokBody = [
@@ -525,6 +531,7 @@ async function render(root) {
       const glossaryInput = el("textarea", {
         className: "textarea byok-glossary",
         rows: 4,
+        "aria-label": t("byokGlossary"),
         spellcheck: false,
         placeholder: t("byokGlossaryPlaceholder"),
         value: glossaryRaw,
@@ -538,7 +545,6 @@ async function render(root) {
         onblur: (event) => saveGlossaryValue(event.target.value),
       });
 
-      const missingRequiredKey = requiresKey && !settings[PREFERENCE_KEY.BYOK_API_KEY]?.trim();
       byokBody.push(
         el("div", { className: "byok-actions" }, [
           testBtn,
@@ -575,37 +581,23 @@ async function render(root) {
     }
 
     main = el("main", { className: "panel settings-panel" }, [
-      themePicker(theme),
-      accordion({
-        icon: ICON.text,
-        title: t("sectionText"),
-        open: uiState.textOpen,
-        onToggle: () => {
-          uiState.textOpen = !uiState.textOpen;
-          render(root);
-        },
-        body: [
-          settingRow(
-            el("span", {}, t("fontFamily")),
-            select(
-              FONT_FAMILIES,
-              FONT_FAMILIES.some(([code]) => code === settings[PREFERENCE_KEY.FONT_FAMILY])
-                ? settings[PREFERENCE_KEY.FONT_FAMILY]
-                : "wild-words",
-              (value) => setSettings({ [PREFERENCE_KEY.FONT_FAMILY]: value }),
-            ),
+      el("section", { className: "appearance" }, [
+        themePicker(theme),
+        settingRow(
+          el("span", {}, t("popupFont")),
+          select(
+            FONT_FAMILIES,
+            FONT_FAMILIES.some(([code]) => code === settings[PREFERENCE_KEY.FONT_FAMILY])
+              ? settings[PREFERENCE_KEY.FONT_FAMILY]
+              : "wild-words",
+            (value) => setSettings({ [PREFERENCE_KEY.FONT_FAMILY]: value }),
           ),
-        ],
-      }),
-      el("hr", { className: "divider" }),
+        ),
+      ]),
       accordion({
-        icon: ICON.sliders,
+        id: "tools",
+        icon: ICON.library,
         title: t("sectionReaderTools"),
-        open: uiState.toolsOpen,
-        onToggle: () => {
-          uiState.toolsOpen = !uiState.toolsOpen;
-          render(root);
-        },
         body: [
           settingRow(
             tooltipLabel,
@@ -644,18 +636,12 @@ async function render(root) {
           ),
         ],
       }),
-      el("hr", { className: "divider" }),
       accordion({
-        icon: ICON.sparkles,
+        id: "engine",
+        icon: ICON.engine,
         title: t("sectionByok"),
-        open: uiState.byokOpen,
-        onToggle: () => {
-          uiState.byokOpen = !uiState.byokOpen;
-          render(root);
-        },
         body: byokBody,
       }),
-      el("hr", { className: "divider" }),
       el("div", { className: "row sys-row" }, [
         el("div", { className: "row-label with-icon" }, [
           svgIcon(ICON.globe),
@@ -671,6 +657,23 @@ async function render(root) {
           }, t("systemLanguage")),
         ),
       ]),
+      el(
+        "button",
+        {
+          type: "button",
+          className: "secondary",
+          onclick: async () => {
+            const all = await chrome.storage.local.get(null);
+            const keys = Object.keys(all).filter((key) => key.startsWith("mt-cache"));
+            await chrome.storage.local.remove(keys);
+            uiState.cacheNote = t("cacheCleared");
+            const status = root.querySelector(".status");
+            if (status) status.textContent = uiState.cacheNote;
+          },
+        },
+        [svgIcon(ICON.trash), t("clearCache")],
+      ),
+      el("p", { className: "status", role: "status" }, uiState.cacheNote),
     ]);
   }
 
@@ -707,8 +710,22 @@ async function render(root) {
     ),
   ]);
 
+  const focused = document.activeElement;
+  const activeTab = focused?.closest(".tab");
+  const engineShortcut = focused?.matches(".engine");
+  const focusedSelect = focused?.matches("select") ? focused.getAttribute("aria-label") : null;
   root.textContent = "";
   root.append(header, main, nav);
+  if (uiState.tab === "settings" && uiState.section) {
+    const section = main.querySelector(".acc-head.is-open");
+    section?.scrollIntoView({ block: "start" });
+  }
+  if (engineShortcut) main.querySelector(".acc-head.is-open")?.focus();
+  else if (activeTab) nav.querySelector(".is-active")?.focus();
+  else if (focusedSelect) {
+    const match = [...main.querySelectorAll("select")].find(node => node.getAttribute("aria-label") === focusedSelect);
+    (match || main.querySelector(".sys-row select"))?.focus();
+  }
 }
 
 const style = document.createElement("style");
@@ -716,7 +733,14 @@ style.textContent = UI_THEME_CSS;
 document.head.appendChild(style);
 
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area !== "sync" || !changes[PREFERENCE_KEY.TO_LANG]) return;
+  if (area !== "sync") return;
+  if (changes[PREFERENCE_KEY.UI_THEME]) {
+    const theme = normalizeUiTheme(changes[PREFERENCE_KEY.UI_THEME].newValue);
+    document.documentElement.dataset.mtTheme = theme;
+    const option = document.querySelector(`.theme-option input[value="${theme}"]`);
+    if (option) option.checked = true;
+  }
+  if (!changes[PREFERENCE_KEY.TO_LANG]) return;
   const target = document.querySelector('select[data-setting="toLang"]');
   const value = changes[PREFERENCE_KEY.TO_LANG].newValue;
   if (target && value && target.value !== value) target.value = value;
