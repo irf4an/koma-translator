@@ -4,6 +4,7 @@ import { setUiLang, t } from "../shared/i18n.js";
 import { normalizeUiTheme, UI_THEME_CSS } from "../shared/ui-theme.js";
 import { createSitesHub } from "../shared/sites-hub.js";
 import { SITES_CSS } from "../shared/sites-style.js";
+import { DRAWER_SIZE_CSS } from "./drawer-layout.js";
 
 const HOST_ID = "mt-sites-drawer-host";
 const DRAWER_CSS = `
@@ -27,7 +28,7 @@ const DRAWER_CSS = `
 .mt-rdrawer[data-open="1"] { transform: translateX(0); }
 .mt-rdrawer-tab {
   width: 30px;
-  height: 80px;
+  height: 68px;
   flex: none;
   background: var(--mt-ui-primary);
   color: black;
@@ -41,12 +42,12 @@ const DRAWER_CSS = `
 }
 .mt-rdrawer-tab:focus-visible { outline-offset: -5px; }
 .mt-rdrawer-card {
-  width: min(354px, calc(100vw - 38px));
-  height: min(742px, calc(100dvh - 28px));
+  height: 88dvh;
   border: 2px solid black;
   border-right: 0;
-  border-radius: 15px 0 0 15px;
+  border-radius: 12px 0 0 12px;
   box-shadow: -3px 3px black;
+  ${DRAWER_SIZE_CSS}
 }
 .mt-rdrawer[data-open="0"] .mt-rdrawer-card { box-shadow: none; }
 @media (prefers-reduced-motion: reduce) {

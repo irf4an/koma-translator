@@ -53,7 +53,7 @@ import {
   saveSeriesMeta,
   stripChapterModeSuffix,
 } from "../src/shared/chapter-db.js";
-import { MESSAGE } from "../src/shared/consts.js";
+import { BATCH_ERROR_CODE, MESSAGE } from "../src/shared/consts.js";
 import { setUiLang, t } from "../src/shared/i18n.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -1419,6 +1419,60 @@ const readText = (relPath) => fs.readFileSync(path.join(ROOT, relPath), "utf8");
     assert.equal(prefetched.profile.prefetchHits, 1);
     assert.equal(prefetched.profile.prefetchRequests, 1);
     assert.equal(prefetched.profile.pace ?? 0, 0);
+
+    // Reproduce a numbered batch with 403s from the proxy and failed reader
+    // fetches. Skip the retry delays without changing the retry decisions.
+    const realFetch = globalThis.fetch;
+    const realTimeout = globalThis.setTimeout;
+    const requests = [];
+    const statuses = new Map();
+    try {
+      globalThis.chrome.i18n = { getUILanguage: () => "en" };
+      globalThis.fetch = async () => { throw new TypeError("Failed to fetch"); };
+      globalThis.setTimeout = (fn, ms, ...args) => realTimeout(fn, ms >= 1500 ? 0 : ms, ...args);
+      globalThis.chrome.runtime.sendMessage = (msg, cb) => {
+        if (msg.type === MESSAGE.FETCH_IMAGE) {
+          const page = urls.indexOf(msg.payload.imageUrl) + 1;
+          requests.push(page);
+          const status = statuses.get(page) ?? 403;
+          if (status !== 200) return cb({ ok: false, error: `Image fetch HTTP ${status}`, imageFailure: "gnHttp" + status });
+        }
+        sendResume(msg, cb);
+      };
+      saved.length = 0;
+      const translated = createChapterDownloader({
+        getSettings: async () => ({}), getInFlightPromises: () => new Map(), getOverlays: () => new Map(),
+      });
+      const denied = await translated.startDownload({ resume: true, silentUnload: true });
+      assert.equal(denied.errorCode, BATCH_ERROR_CODE.IMAGE_FORBIDDEN, denied.error);
+      assert.match(denied.error, /HTTP 403/);
+      assert.deepEqual(denied.deferredPages, [1, 2, 3]);
+      assert.deepEqual(requests, [1, 1, 1, 2, 2, 2, 3, 3, 3]);
+      assert.equal(denied.profile.gtImageRetries, 6);
+      assert.equal(denied.completedPages, 0);
+
+      // A save and a different failure each break the streak. Resume only
+      // missing pages, trying untouched slots before the deferred ones.
+      saved.push(...Array.from({ length: 54 }, (_, i) => i));
+      statuses.set(57, 200);
+      statuses.set(60, 503);
+      requests.length = 0;
+      const blocked = await retry();
+      assert.equal(blocked.errorCode, BATCH_ERROR_CODE.IMAGE_FORBIDDEN, blocked.error);
+      assert.equal(blocked.status, "partial");
+      assert.equal(blocked.recoveryPage, 61);
+      assert.equal(blocked.completedPages, 55);
+      assert.deepEqual(blocked.deferredPages, [55, 56, 58, 59, 60, 61, 62, 63]);
+      assert.equal(requests.at(-1), 63);
+      assert.equal(saved.at(-1), 56);
+      globalThis.chrome.runtime.sendMessage = sendResume;
+      const restored = await retry({ deferredPages: blocked.deferredPages });
+      assert.equal(restored.ok, true, restored.error);
+      assert.deepEqual(saved.slice(55), [63, 64, 54, 55, 57, 58, 59, 60, 61, 62]);
+    } finally {
+      globalThis.fetch = realFetch;
+      globalThis.setTimeout = realTimeout;
+    }
     globalThis.chrome.runtime.sendMessage = sendResume;
     saved.splice(0, saved.length, 0, 1);
     globalThis.document.querySelector = () => null;

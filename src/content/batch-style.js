@@ -1,3 +1,5 @@
+import { DESKTOP_DRAWER, DRAWER_SIZE_CSS } from "./drawer-layout.js";
+
 export const BATCH_STYLE = `
 .mt-batch-drawer {
   --batch-sun: var(--mt-ui-primary);
@@ -12,13 +14,13 @@ export const BATCH_STYLE = `
   direction: ltr;
 }
 .mt-batch-card {
-  width: min(404px, 100vw - 36px);
-  max-height: calc(100dvh - 16px);
+  width: min(284px, 100vw - 36px);
+  max-height: calc(100dvh - 20px);
   padding: 0;
   gap: 0;
   overflow: hidden;
   border: var(--batch-line);
-  border-radius: 0 16px 16px 0;
+  border-radius: 0 12px 12px 0;
   box-shadow: var(--batch-shadow);
   color: #111;
   font: 14px/1.35 "Segoe UI", system-ui, sans-serif;
@@ -32,9 +34,9 @@ export const BATCH_STYLE = `
   all: unset;
   box-sizing: border-box;
   min-width: 0;
-  min-height: 40px;
-  padding: 5px 10px;
-  border-radius: 9px;
+  min-height: 34px;
+  padding: 4px 8px;
+  border-radius: 7px;
   border: var(--batch-line);
   background: white;
   cursor: pointer;
@@ -59,33 +61,29 @@ export const BATCH_STYLE = `
   display: flex;
   align-items: center;
   gap: 9px;
-  padding: 13px 16px;
+  padding: 8px 11px;
   background: white;
   flex: none;
 }
 .mt-batch-head { border-bottom: var(--batch-line); }
-.mt-batch-head > svg { width: 37px; height: 32px; flex: none; }
-.mt-batch-head strong { font-size: 20px; letter-spacing: -.8px; font-weight: 900; }
+.mt-batch-head > svg { width: 29px; height: 25px; flex: none; }
+.mt-batch-head strong { font-size: 16px; letter-spacing: -.5px; font-weight: 900; }
 .mt-batch-body {
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  padding: 16px 18px 18px 15px;
+  gap: 10px;
+  padding: 10px 12px 12px 10px;
   overflow: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
 }
 .mt-batch-body > * { flex: none; }
-.mt-batch-head-info, .mt-batch-toolbar, .mt-batch-chapters {
-  background: white;
-  border: var(--batch-line);
-  box-shadow: var(--batch-shadow);
-  border-radius: 12px;
-}
 .mt-batch-head-info {
+  border: var(--batch-line);
+  border-radius: 9px;
   background: var(--batch-sun);
-  padding: 14px 42% 14px 14px;
-  min-height: 113px;
+  padding: 10px 36% 10px 10px;
+  min-height: 72px;
   position: relative;
   overflow: hidden;
 }
@@ -105,86 +103,140 @@ export const BATCH_STYLE = `
   margin: 4px 0;
   overflow: hidden;
   overflow-wrap: anywhere;
-  font: 900 27px/1.2 "Segoe UI", system-ui, sans-serif;
-  letter-spacing: -1px;
+  font: 850 19px/1.2 "Segoe UI", system-ui, sans-serif;
+  letter-spacing: -.5px;
 }
 .mt-batch-head-info .mt-batch-meta { font-size: 13px; font-weight: 600; }
 .mt-batch-head-info .mt-sumi-batch-art {
   position: absolute;
   right: 0;
   bottom: -2px;
-  width: min(46%, 139px);
+  width: min(36%, 90px);
   height: auto;
   pointer-events: none;
 }
-.mt-batch-empty, .mt-batch-toolbar { display: grid; gap: 10px; }
-.mt-batch-toolbar { padding: 10px; }
-.mt-batch-mode-seg, .mt-batch-target {
+.mt-batch-empty { display: grid; gap: 8px; }
+
+/* Once scanned, reserve the full inner width for the checklist. */
+.mt-batch-card.mt-batch-results {
+  ${DRAWER_SIZE_CSS}
+}
+.mt-batch-results .mt-batch-head, .mt-batch-results .mt-sumi-batch-art { display: none; }
+.mt-batch-results .mt-batch-body { gap: 0; padding: 0; }
+.mt-batch-results .mt-batch-head-info {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 2px 8px;
+  min-height: 0;
+  padding: 8px 11px;
+  border: 0;
+  border-bottom: var(--batch-line);
+  border-radius: 0;
+}
+.mt-batch-results .mt-batch-host { font-size: 10px; }
+.mt-batch-results .mt-batch-series-title {
+  margin: 0;
+  font-size: 18px;
+  -webkit-line-clamp: 1;
+}
+.mt-batch-results .mt-batch-meta {
+  grid-area: 1 / 2 / 3 / 3;
+  font-size: 12px;
+  font-weight: 750;
+  border-radius: 6px;
+  background: white;
+  padding: 3px 6px;
+  border: 1px solid black;
+}
+.mt-batch-toolbar {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  align-items: center;
-  gap: 8px;
-  color: #111;
-  text-align: center;
-  font-weight: 650;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid #bbb;
+}
+.mt-batch-mode-seg {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: subgrid;
+  gap: 6px;
+}
+.mt-batch-mode-seg button, .mt-batch-toolbar select {
+  min-height: 32px;
+  border-width: 1px;
+}
+.mt-batch-mode-seg button {
+  font-size: 13px;
+  gap: 5px;
 }
 .mt-batch-mode-seg .is-active { background: #1d1d1f; color: white; }
-.mt-batch-target select {
+.mt-batch-target { min-width: 0; margin: 0; }
+.mt-batch-target:has(+ select[hidden]), .mt-batch-target[hidden] + select { grid-column: 1 / -1; }
+.mt-batch-toolbar select {
   appearance: auto;
   width: 100%;
+  padding: 3px 4px;
+  font-size: 12px;
+  font-weight: 650;
   white-space: nowrap;
   text-align: left;
   text-overflow: ellipsis;
 }
-.mt-batch-target-error { grid-column: 1/-1; font-size: 13px; color: #a11031; }
+.mt-batch-target-error { grid-column: 1 / -1; font-size: 12px; color: #a11031; }
 .mt-batch-body .mt-batch-chapters {
   display: flex;
   flex-direction: column;
   flex: 0 1 auto;
-  min-height: 212px;
-  overflow: hidden;
+  min-height: 0;
+  background: white;
 }
-.mt-batch-chapters:has(.mt-batch-row:only-child) { min-height: min-content; }
 .mt-batch-select-row, .mt-batch-link-group {
   display: flex;
-  gap: 6px;
+  gap: 5px;
   align-items: center;
 }
-.mt-batch-select-row { padding: 11px 12px 10px; flex-wrap: wrap; flex: none; }
-.mt-batch-sel-summary { font-weight: 700; letter-spacing: -.35px; }
-.mt-batch-link-group { margin-left: auto; }
-.mt-batch-link-group button { min-height: 38px; font-size: 13px; border-radius: 8px; }
-.mt-batch-link-group .mt-batch-rescan { width: 38px; padding: 0; }
+.mt-batch-select-row { padding: 7px 10px; flex: none; }
+.mt-batch-sel-summary { font-weight: 650; font-size: 12px; line-height: 16px; font-variant-numeric: tabular-nums; }
+.mt-batch-link-group { margin-left: auto; flex: none; }
+.mt-batch-link-group button {
+  min-height: 32px;
+  padding: 3px 7px;
+  border-width: 1px;
+  font-size: 12px;
+}
+.mt-batch-link-group .mt-batch-rescan { width: 32px; padding: 0; }
 .mt-batch-chapters .mt-batch-range {
-  margin: 0 12px 11px;
+  margin: 0 10px 8px;
   flex: none;
   cursor: text;
+  font-size: 13px;
   font-weight: 500;
+  border-width: 1px;
 }
 .mt-batch-range::placeholder { color: #555; opacity: 1; }
 .mt-batch-list {
-  min-height: 48px;
-  max-height: 232px;
+  min-height: 40px;
   overflow-y: auto;
   scrollbar-width: thin;
   border-top: var(--batch-line);
 }
 .mt-batch-list .mt-batch-row {
   width: 100%;
-  min-height: 46px;
+  min-height: 38px;
   justify-content: flex-start;
-  padding: 6px 12px;
+  padding: 6px 10px;
   border: 0;
   border-radius: 0;
   text-align: left;
   font-weight: 650;
   opacity: 1;
 }
-.mt-batch-row + .mt-batch-row { border-top: 1px solid #bbb; }
+.mt-batch-list .mt-batch-row + .mt-batch-row { border-top: 1px solid #ddd; }
 .mt-batch-list .mt-batch-row:focus-visible { outline-offset: -3px; }
 .mt-batch-check-box {
-  width: 19px;
-  height: 19px;
+  width: 17px;
+  height: 17px;
   flex: none;
   display: grid;
   place-items: center;
@@ -194,7 +246,13 @@ export const BATCH_STYLE = `
 }
 .mt-batch-list .is-selected { background: var(--mt-ui-selected); }
 .mt-batch-row.is-selected .mt-batch-check-box { background: black; color: white; }
-.mt-batch-row-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mt-batch-row-label {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
 .mt-batch-pill {
   flex: none;
   margin-left: auto;
@@ -213,7 +271,8 @@ export const BATCH_STYLE = `
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   border-top: var(--batch-line);
-  padding-bottom: 16px;
+  padding-bottom: 11px;
+  gap: 6px 9px;
   max-height: 44dvh;
   overflow: auto;
   overscroll-behavior: contain;
@@ -249,45 +308,61 @@ export const BATCH_STYLE = `
 .mt-batch-footer .mt-drawer-progress { border-radius: 6px; height: 10px; border-color: black; background: white; }
 .mt-batch-footer .mt-drawer-progress-fill { background: var(--mt-ui-highlight); transition: width 90ms linear; }
 .mt-batch-card .mt-batch-primary-btn, .mt-batch-footer .mt-batch-library-btn {
-  min-height: 46px;
-  font-size: 15px;
+  min-height: 38px;
+  font-size: 13px;
   font-weight: 800;
   box-shadow: var(--batch-shadow);
 }
 .mt-batch-card .mt-batch-primary-btn.is-ready { background: var(--batch-sun); }
 .mt-batch-card .mt-batch-primary-btn.is-cancel { background: var(--mt-ui-secondary); }
-.mt-batch-primary-btn:not([hidden]) + .mt-batch-library-btn { width: 46px; padding: 0; }
+.mt-batch-primary-btn:not([hidden]) + .mt-batch-library-btn { width: 38px; padding: 0; }
 .mt-batch-primary-btn:not([hidden]) + .mt-batch-library-btn span { display: none; }
 .mt-batch-primary-btn[hidden] + .mt-batch-library-btn { grid-column: 1/-1; }
-@media (max-height: 720px) {
-  .mt-batch-body { gap: 10px; padding-block: 10px 14px; }
-  .mt-batch-head-info { padding-block: 8px; min-height: 88px; }
-  .mt-batch-head-info .mt-sumi-batch-art { max-width: 112px; }
-  .mt-batch-head-info .mt-batch-series-title { font-size: 22px; }
-  .mt-batch-head, .mt-batch-footer { padding-block: 8px 11px; }
+.mt-batch-body .mt-batch-note { padding: 6px 10px; }
+@media ${DESKTOP_DRAWER} {
+  .mt-batch-card:not(.mt-batch-results) { width: 324px; }
+  .mt-batch-card { font-size: 15px; }
+  .mt-batch-head, .mt-batch-footer { padding: 10px 14px; }
+  .mt-batch-head strong { font-size: 18px; }
+  .mt-batch-body { gap: 12px; padding: 12px 15px 14px 12px; }
+  .mt-batch-head-info { min-height: 84px; padding: 12px 36% 12px 12px; }
+  .mt-batch-head-info .mt-sumi-batch-art { width: 36%; }
+  .mt-batch-head-info .mt-batch-series-title { font-size: 21px; }
+  .mt-batch-results .mt-batch-head-info { padding: 10px 14px; }
+  .mt-batch-results .mt-batch-host { font-size: 11px; }
+  .mt-batch-results .mt-batch-meta, .mt-batch-sel-summary,
+  .mt-batch-link-group button, .mt-batch-toolbar select { font-size: 13px; }
+  .mt-batch-toolbar { padding: 10px 14px; gap: 8px; }
+  .mt-batch-mode-seg { gap: 8px; }
+  .mt-batch-mode-seg button, .mt-batch-toolbar select,
+  .mt-batch-link-group button { min-height: 36px; }
+  .mt-batch-mode-seg button, .mt-batch-footer { font-size: 14px; }
+  .mt-batch-select-row { padding: 8px 14px; }
+  .mt-batch-link-group .mt-batch-rescan { width: 36px; }
+  .mt-batch-chapters .mt-batch-range { margin: 0 14px 10px; min-height: 38px; font-size: 14px; }
+  .mt-batch-list .mt-batch-row { min-height: clamp(42px, 5dvh, 44px); padding: 8px 14px; }
+  .mt-batch-footer { padding-bottom: 13px; }
+  .mt-batch-card .mt-batch-primary-btn, .mt-batch-footer .mt-batch-library-btn {
+    min-height: 42px;
+    font-size: 14px;
+  }
+  .mt-batch-primary-btn:not([hidden]) + .mt-batch-library-btn { width: 42px; }
+}
+@media (max-height: 760px) {
   .mt-batch-footer .mt-batch-hint { display: none; }
 }
-@media (max-height: 610px) {
+/* On very short screens scroll the controls and list as one region. */
+@media (max-height: 500px) {
+  .mt-batch-card.mt-batch-results { max-height: calc(100dvh - 16px); }
   .mt-batch-body .mt-batch-chapters { flex: none; }
-  .mt-batch-list { max-height: none; }
 }
-@container (max-width: 365px) {
-  .mt-batch-body { gap: 12px; padding: 12px 14px 14px 10px; }
-  .mt-batch-head, .mt-batch-footer { padding: 11px; }
-  .mt-batch-head strong { font-size: 18px; }
-  .mt-batch-head-info .mt-batch-series-title { font-size: 23px; }
-  .mt-batch-target { grid-template-columns: minmax(0, 1fr) minmax(0, 1.42fr); font-size: 13px; }
-  .mt-batch-target select { padding-inline: 5px; }
-  .mt-batch-mode-seg button { font-size: 13px; padding-inline: 3px; gap: 4px; }
-  .mt-batch-select-row { padding-inline: 9px; font-size: 13px; }
-  .mt-batch-link-group button { padding-inline: 7px; }
-  .mt-batch-link-group { flex-wrap: wrap; }
+@container (max-width: 260px) {
+  .mt-batch-select-row { flex-wrap: wrap; }
 }
-@container (max-width: 316px) {
-  .mt-batch-body .mt-batch-chapters { flex: none; }
-  .mt-batch-link-group { width: 100%; }
-  .mt-batch-link-group .mt-batch-link { flex: 1; }
-  .mt-batch-mode-seg button { flex-wrap: wrap; align-self: stretch; }
+@container (max-width: 285px) {
+  .mt-batch-toolbar select { padding-inline: 1px; }
+  .mt-batch-link-group button { padding-inline: 5px; }
+  .mt-batch-mode-seg button { padding-inline: 3px; }
 }
 @media (hover: hover) and (pointer: fine) {
   .mt-batch-list .mt-batch-row:enabled:hover { background: var(--mt-ui-hover); }

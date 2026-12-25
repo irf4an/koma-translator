@@ -38,10 +38,15 @@ import {
 } from "./progress.js";
 
 const MODE_STORAGE_KEY = "koma_reader_mode";
+const ORDER_STORAGE_KEY = "koma_reader_order";
+const OFFSET_STORAGE_KEY = "koma_reader_offset";
+const SWIPE_STORAGE_KEY = "koma_reader_swipe";
 const ZOOM_STORAGE_KEY = "koma_reader_zoom";
 const CHAPTER_SORT_STORAGE_KEY = "koma_reader_chapter_sort";
 
 const ICON = {
+  single: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="2" width="14" height="20" rx="2"/></svg>',
+  double: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M12 4v16"/></svg>',
   strip: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="2" width="14" height="8" rx="1"/><rect x="5" y="14" width="14" height="8" rx="1"/></svg>`,
   search: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7.5"/><line x1="20.5" y1="20.5" x2="16.4" y2="16.4"/></svg>`,
   back: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>`,
@@ -230,12 +235,15 @@ const state = {
   activePages: [],
   activePageUrls: [],
   adjacent: { series: null, prevChapter: null, nextChapter: null, index: -1, total: 0 },
-  readingMode: readStoredChoice(MODE_STORAGE_KEY, ["vertical", "single"], "vertical"),
+  readingMode: readStoredChoice(MODE_STORAGE_KEY, ["vertical", "single", "double"], "vertical"),
+  pageOrder: readStoredChoice(ORDER_STORAGE_KEY, ["ltr", "rtl"], null),
+  offsetPages: readStoredChoice(OFFSET_STORAGE_KEY, ["true", "false"], "false") === "true",
+  swipePages: readStoredChoice(SWIPE_STORAGE_KEY, ["true", "false"], "true") === "true",
+  spreads: [],
   zoomPreset: readStoredChoice(ZOOM_STORAGE_KEY, ["fit", "wide", "original"], "fit"),
   currentPageIndex: 0,
   topbarVisible: true,
   lastScrollY: 0,
-  suppressAutoHideUntil: 0,
   suppressProgressUntil: 0,
 };
 
@@ -246,6 +254,7 @@ const dom = {
   searchInput: null,
   readerTopbar: null,
   readerCounter: null,
+  readerPageRail: null,
   readerStage: null,
   readerSingleIndicator: null,
 };
@@ -606,9 +615,8 @@ function createLibraryFeature(series) {
         el("span", { className: "feature-label" }, t("readerLatestSeries")),
         el("h2", {}, series.title),
         details,
-        actions,
       ]),
-      createSumi("library"),
+      actions,
     ]),
   ]);
 }
@@ -1629,10 +1637,28 @@ function setTopbarVisible(visible) {
 
 function updateReaderCounter() {
   const total = state.activePages.length;
-  const text = `${Math.min(state.currentPageIndex + 1, total)} / ${total}`;
-  if (dom.readerCounter) dom.readerCounter.selectedIndex = state.currentPageIndex;
-  dom.readerTopbar?.style.setProperty("--read-progress", String((state.currentPageIndex + 1) / total));
-  if (dom.readerSingleIndicator) dom.readerSingleIndicator.textContent = text;
+  const spread = visiblePages();
+  if (dom.readerCounter) dom.readerCounter.value = String(spread[0]);
+  const rail = dom.readerPageRail;
+  if (rail) {
+    const previous = rail.querySelector('[aria-current="page"]');
+    const current = rail.children[state.currentPageIndex];
+    rail.querySelector(".is-facing")?.classList.remove("is-facing");
+    if (spread.length === 2) {
+      const facing = spread.find(index => index !== state.currentPageIndex);
+      rail.children[facing].classList.add("is-facing");
+    }
+    if (previous !== current) {
+      if (previous) {
+        previous.removeAttribute("aria-current");
+        previous.tabIndex = -1;
+      }
+      current.setAttribute("aria-current", "page");
+      current.tabIndex = 0;
+    }
+  }
+  dom.readerTopbar?.style.setProperty("--read-progress", String((spread.at(-1) + 1) / total));
+  if (dom.readerSingleIndicator) dom.readerSingleIndicator.textContent = pageRangeLabel(spread);
 }
 
 function persistCurrentReaderProgress() {
@@ -1651,43 +1677,193 @@ function persistCurrentReaderProgress() {
   });
 }
 
+// Reader-initiated jumps should keep the current navbar visibility.
+function scrollReaderTo(top) {
+  window.scrollTo({ top, behavior: "instant" });
+  state.lastScrollY = window.scrollY;
+}
+
 function scrollToReaderPage(pageIndex) {
   if (!dom.readerStage) return;
   const target = dom.readerStage.querySelector(`[data-page-index="${pageIndex}"]`);
   if (!target) return;
-  const topbarH = dom.readerTopbar?.offsetHeight || 52;
+  const inset = state.topbarVisible ? dom.readerTopbar.offsetHeight + 8 : 0;
   const rect = target.getBoundingClientRect();
-  const top = Math.max(0, window.scrollY + rect.top - topbarH - 8);
-  window.scrollTo({ top, behavior: "auto" });
-  state.lastScrollY = top;
+  const top = Math.max(0, window.scrollY + rect.top - inset);
+  // A queued scroll update must not override an explicit page selection.
+  cancelAnimationFrame(readerScrollRaf);
+  readerScrollRaf = 0;
+  scrollReaderTo(top);
 }
 
-function goToSinglePage(nextIndex) {
-  const total = state.activePages.length;
-  if (total === 0) return;
-  const clamped = Math.max(0, Math.min(total - 1, nextIndex));
-  if (clamped === state.currentPageIndex) return;
-  state.currentPageIndex = clamped;
+function jumpToReaderPage(index) {
+  if (state.readingMode !== "vertical") return showPagedIndex(index);
+  state.suppressProgressUntil = 0;
+  state.currentPageIndex = index;
+  scrollToReaderPage(index);
+  updateReaderCounter();
   persistCurrentReaderProgress();
-  const img = dom.readerStage.querySelector(".reader-single-canvas img");
-  const page = state.activePages[clamped];
-  img.src = state.activePageUrls[clamped];
-  img.alt = `${t("readerPageNumber")} ${clamped + 1}`;
-  for (const dimension of ["width", "height"]) {
-    if (page[dimension]) img[dimension] = page[dimension];
-    else img.removeAttribute(dimension);
+}
+
+function createPageRail(pages) {
+  const rail = el("nav", { className: "reader-page-rail", "aria-label": t("readerJumpPage") });
+  pages.forEach((_, index) => {
+    const marker = el("button", {
+      type: "button",
+      tabIndex: -1,
+      "aria-label": `${t("readerPageNumber")} ${index + 1}`,
+      "data-page": index + 1,
+      onclick: () => jumpToReaderPage(index),
+    });
+    marker.style.setProperty("--page-center", `${(index + 0.5) * 100 / pages.length}%`);
+    rail.append(marker);
+  });
+  // Only the current page is in the tab order, even for long chapters.
+  rail.onkeydown = (event) => {
+    const index = state.currentPageIndex;
+    let next;
+    switch (event.key) {
+      case "ArrowUp": next = Math.max(0, index - 1); break;
+      case "ArrowDown": next = Math.min(pages.length - 1, index + 1); break;
+      case "Home": next = 0; break;
+      case "End": next = pages.length - 1; break;
+      default: return;
+    }
+    event.preventDefault();
+    rail.children[next].focus({ preventScroll: true });
+    jumpToReaderPage(next);
+  };
+  return rail;
+}
+
+function sizeReaderControls() {
+  if (dom.readerTopbar?.querySelector(".layout-panel:popover-open")) positionLayoutPanel();
+  if (dom.readerPageRail) {
+    dom.readerPageRail.style.setProperty("--bar-height", `${dom.readerTopbar.offsetHeight}px`);
   }
-  img.parentElement.scrollLeft = 0;
+}
+
+function pageOrder() {
+  return state.pageOrder || (state.readingMode === "double" ? "rtl" : "ltr");
+}
+
+function isWidePage(page) {
+  return page.height > 0 && page.width > page.height;
+}
+
+// Index by the original page so selecting either half keeps the exact reading position.
+function buildSpreads(pages, offset) {
+  const spreads = [];
+  for (let i = 0; i < pages.length;) {
+    const pair = !(offset && i === 0) && i + 1 < pages.length &&
+      !isWidePage(pages[i]) && !isWidePage(pages[i + 1]);
+    const spread = pair ? [i, i + 1] : [i];
+    for (const index of spread) spreads[index] = spread;
+    i += spread.length;
+  }
+  return spreads;
+}
+
+function visiblePages(index = state.currentPageIndex) {
+  return state.spreads[index] || [index];
+}
+
+function pageRangeLabel(spread) {
+  return `${spread.map(index => index + 1).join("\u2013")} / ${state.activePages.length}`;
+}
+
+function turnPage(step) {
+  const spread = visiblePages();
+  const target = step > 0 ? spread.at(-1) + 1 : spread[0] - 1;
+  if (target < 0 || target >= state.activePages.length) return;
+  showPagedIndex(visiblePages(target)[0]);
+  if (state.swipePages && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    const shift = (pageOrder() === "rtl" ? -1 : 1) * step * 20;
+    for (const img of dom.readerStage.querySelectorAll(".reader-page-img")) {
+      img.animate([{ transform: `translateX(${shift}px)` }, { transform: "none" }], { duration: 110, easing: "ease-out" });
+    }
+  }
+}
+
+function turnFromSide(side) {
+  turnPage(pageOrder() === "rtl" ? -side : side);
+}
+
+function renderPagedImages() {
+  const spread = visiblePages();
+  const canvas = dom.readerStage.querySelector(".reader-single-canvas");
+  canvas.dir = pageOrder();
+  canvas.classList.toggle("is-pair", spread.length === 2);
+  canvas.replaceChildren(...spread.map(index => {
+    const page = state.activePages[index];
+    const img = el("img", {
+      className: "reader-page-img",
+      src: state.activePageUrls[index],
+      alt: `${t("readerPageNumber")} ${index + 1}`,
+      width: page.width || undefined,
+      height: page.height || undefined,
+      decoding: "async",
+      draggable: false,
+    });
+    // Older downloads can lack dimensions. Only inspect pages already on screen.
+    if (!page.width || !page.height) {
+      img.onload = () => {
+        if (!img.isConnected) return;
+        page.width = img.naturalWidth;
+        page.height = img.naturalHeight;
+        if (state.readingMode === "double" && isWidePage(page)) renderReaderStage();
+      };
+    }
+    return img;
+  }));
+  canvas.scrollLeft = 0;
   const prev = dom.readerStage.querySelector(".page-prev");
   const next = dom.readerStage.querySelector(".page-next");
   const focused = document.activeElement;
-  prev.disabled = clamped === 0;
-  next.disabled = clamped === total - 1;
+  prev.disabled = spread[0] === 0;
+  next.disabled = spread.at(-1) === state.activePages.length - 1;
   if (focused === prev && prev.disabled) next.focus({ preventScroll: true });
   if (focused === next && next.disabled) prev.focus({ preventScroll: true });
+}
+
+function showPagedIndex(index) {
+  if (index === state.currentPageIndex) return;
+  const sameSpread = visiblePages().includes(index);
+  state.currentPageIndex = index;
+  persistCurrentReaderProgress();
+  if (!sameSpread) renderPagedImages();
   updateReaderCounter();
-  state.suppressAutoHideUntil = Date.now() + 250;
-  window.scrollTo({ top: 0, behavior: "auto" });
+  scrollReaderTo(0);
+}
+
+function createPageCanvas() {
+  const canvas = el("div", { className: "reader-single-canvas" });
+  canvas.classList.toggle("allow-swipe", state.swipePages);
+  let start = null;
+  canvas.onpointerdown = event => {
+    if (!event.isPrimary || event.button !== 0 || dom.readerTopbar.querySelector(":popover-open")) {
+      start = null;
+      return;
+    }
+    start = { x: event.clientX, y: event.clientY };
+    canvas.setPointerCapture(event.pointerId);
+  };
+  canvas.onpointercancel = () => { start = null; };
+  canvas.onpointerup = event => {
+    if (!start || !event.isPrimary) return;
+    const dx = event.clientX - start.x;
+    const dy = event.clientY - start.y;
+    start = null;
+    if (Math.hypot(dx, dy) < 8) {
+      const rect = canvas.getBoundingClientRect();
+      const x = (event.clientX - rect.left) / rect.width;
+      if (x < 0.3 || x > 0.7) turnFromSide(x < 0.3 ? -1 : 1);
+      else setTopbarVisible(!state.topbarVisible);
+    } else if (state.swipePages && Math.abs(dx) >= 40 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+      turnFromSide(dx < 0 ? 1 : -1);
+    }
+  };
+  return canvas;
 }
 
 function navigateBackFromReader() {
@@ -1748,6 +1924,15 @@ function renderReaderStage() {
   const pages = state.activePages;
   const urls = state.activePageUrls;
 
+  state.spreads = state.readingMode === "double" ? buildSpreads(pages, state.offsetPages) : [];
+  const options = [];
+  for (let i = 0; i < pages.length;) {
+    const spread = visiblePages(i);
+    options.push(el("option", { value: String(i) }, pageRangeLabel(spread)));
+    i += spread.length;
+  }
+  dom.readerCounter.replaceChildren(...options);
+
   if (state.readingMode === "vertical") {
     const strip = el("div", { className: "reader-strip" });
     const fragment = document.createDocumentFragment();
@@ -1792,29 +1977,16 @@ function renderReaderStage() {
 
     stage.append(strip, footerBar);
   } else {
-    const idx = Math.max(0, Math.min(pages.length - 1, state.currentPageIndex));
-    state.currentPageIndex = idx;
-    const page = pages[idx];
-
-    const img = el("img", {
-      className: "reader-page-img",
-      src: urls[idx],
-      alt: `${t("readerPageNumber")} ${idx + 1}`,
-      width: page.width || undefined,
-      height: page.height || undefined,
-      decoding: "async",
-    });
-
+    const rtl = pageOrder() === "rtl";
     const prevBtn = el(
       "button",
       {
         type: "button",
         className: "btn btn-compact page-prev",
         "aria-label": t("readerPrevPage"),
-        disabled: idx <= 0,
-        onclick: () => goToSinglePage(state.currentPageIndex - 1),
+        onclick: () => turnPage(-1),
       },
-      [svgIcon(ICON.prev), el("span", {}, t("readerPrevPage"))],
+      [svgIcon(rtl ? ICON.next : ICON.prev), el("span", {}, t("readerPrevPage"))],
     );
 
     const nextBtn = el(
@@ -1823,32 +1995,124 @@ function renderReaderStage() {
         type: "button",
         className: "btn btn-primary btn-compact page-next",
         "aria-label": t("readerNextPage"),
-        disabled: idx >= pages.length - 1,
-        onclick: () => goToSinglePage(state.currentPageIndex + 1),
+        onclick: () => turnPage(1),
       },
-      [el("span", {}, t("readerNextPage")), svgIcon(ICON.next)],
+      [el("span", {}, t("readerNextPage")), svgIcon(rtl ? ICON.prev : ICON.next)],
     );
 
     const indicator = el(
       "span",
       { className: "reader-single-indicator", "aria-live": "polite" },
-      `${idx + 1} / ${pages.length}`,
+      pageRangeLabel(visiblePages()),
     );
     dom.readerSingleIndicator = indicator;
 
     const navBar = el("div", { className: "reader-single-nav" }, [
-      el("div", { className: "reader-page-nav" }, [prevBtn, indicator, nextBtn]),
+      el("div", { className: "reader-page-nav", dir: pageOrder() }, [prevBtn, indicator, nextBtn]),
       ...buildAdjacentChapterButtons(),
     ]);
     stage.append(
       el("div", { className: "reader-single" }, [
-        el("div", { className: "reader-single-canvas" }, [img]),
+        createPageCanvas(),
         navBar,
       ]),
     );
+    renderPagedImages();
   }
 
   updateReaderCounter();
+}
+
+function positionLayoutPanel() {
+  const trigger = dom.readerTopbar?.querySelector(".layout-trigger");
+  if (!trigger?.isConnected) return;
+  const panel = trigger.nextElementSibling;
+  const rect = trigger.getBoundingClientRect();
+  panel.style.setProperty("--layout-center", `${rect.left + rect.width / 2}px`);
+  panel.style.setProperty("--layout-top", `${rect.bottom + 10}px`);
+}
+
+function createLayoutControl() {
+  const modes = [
+    ["single", t("readerSingle"), ICON.single],
+    ["double", t("readerDouble"), ICON.double],
+    ["vertical", t("readerStrip"), ICON.strip],
+  ];
+  const trigger = el("button", { type: "button", className: "btn layout-trigger" });
+  trigger.setAttribute("popovertarget", "reader-layout-panel");
+
+  function choices(label, options, onChoose) {
+    return el("div", { className: "layout-choices", role: "group", "aria-label": label },
+      options.map(([value, name, icon]) => el("button", {
+        type: "button", value,
+        onclick: () => onChoose(value),
+      }, [icon ? svgIcon(icon) : null, name])));
+  }
+
+  function toggle(label, hint, checked, onChange) {
+    return el("label", { className: "layout-toggle" }, [
+      el("strong", {}, label),
+      el("input", { type: "checkbox", role: "switch", checked, "aria-label": label,
+        onchange: event => onChange(event.target.checked) }),
+      el("small", {}, hint),
+    ]);
+  }
+
+  const modeGroup = choices(t("readerModeLabel"), modes, mode => {
+    if (state.readingMode === mode) return;
+    state.readingMode = mode;
+    writeStoredChoice(MODE_STORAGE_KEY, mode);
+    refresh();
+  });
+  const orderGroup = choices(t("readerPageOrder"), [
+    ["ltr", t("readerLTR")], ["rtl", t("readerRTL")],
+  ], order => {
+    state.pageOrder = order;
+    writeStoredChoice(ORDER_STORAGE_KEY, order);
+    refresh();
+  });
+  const orderRow = el("div", { className: "layout-setting" }, [
+    el("strong", {}, t("readerPageOrder")), orderGroup, el("small", {}, t("readerOrderHint")),
+  ]);
+  const offset = toggle(t("readerOffset"), t("readerOffsetHint"), state.offsetPages, checked => {
+    state.offsetPages = checked;
+    writeStoredChoice(OFFSET_STORAGE_KEY, String(checked));
+    refresh();
+  });
+  const swipe = toggle(t("readerSwipe"), t("readerSwipeHint"), state.swipePages, checked => {
+    state.swipePages = checked;
+    writeStoredChoice(SWIPE_STORAGE_KEY, String(checked));
+    dom.readerStage.querySelector(".reader-single-canvas").classList.toggle("allow-swipe", checked);
+  });
+  const panel = el("div", {
+    id: "reader-layout-panel", className: "layout-panel", popover: "auto",
+    role: "group", "aria-label": t("readerLayout"),
+  }, [
+    el("div", { className: "layout-setting" }, [el("strong", {}, t("readerModeLabel")), modeGroup]),
+    orderRow, offset, swipe,
+  ]);
+  panel.addEventListener("beforetoggle", positionLayoutPanel);
+
+  function sync() {
+    const [, name, icon] = modes.find(([mode]) => mode === state.readingMode);
+    trigger.replaceChildren(svgIcon(icon), el("span", { className: "layout-prefix" }, t("readerLayout") + " ·"),
+      name, svgIcon(ICON.chevronDown));
+    for (const button of modeGroup.children) button.setAttribute("aria-pressed", String(button.value === state.readingMode));
+    for (const button of orderGroup.children) button.setAttribute("aria-pressed", String(button.value === pageOrder()));
+    orderRow.hidden = swipe.hidden = state.readingMode === "vertical";
+    offset.hidden = state.readingMode !== "double";
+  }
+
+  function refresh() {
+    sync();
+    renderReaderStage();
+    sizeReaderControls();
+    if (state.readingMode === "vertical") scrollToReaderPage(state.currentPageIndex);
+    else scrollReaderTo(0);
+  }
+
+  sync();
+  return el("div", { className: "reader-layout" }, [trigger, panel]);
 }
 
 function mountReaderShell({ preserveScroll = false } = {}) {
@@ -1883,46 +2147,7 @@ function mountReaderShell({ preserveScroll = false } = {}) {
     : chapter.title || "Untitled";
   document.title = `${fullTitle} - Koma Translator`;
 
-  const modeButtons = new Map();
-  const modeGroup = el(
-    "div",
-    { className: "seg-group", role: "group", "aria-label": t("readerModeLabel") },
-    [
-      ["vertical", t("readerModeVertical")],
-      ["single", t("readerModeSingle")],
-    ].map(([mode, label]) => {
-      const btn = el(
-        "button",
-        {
-          type: "button",
-          className: `seg-btn${state.readingMode === mode ? " is-active" : ""}`,
-          "aria-pressed": String(state.readingMode === mode),
-          "aria-label": label,
-          title: label,
-          onclick: () => {
-            if (state.readingMode === mode) return;
-            state.readingMode = mode;
-            writeStoredChoice(MODE_STORAGE_KEY, mode);
-            for (const [m, b] of modeButtons.entries()) {
-              b.classList.toggle("is-active", m === mode);
-              b.setAttribute("aria-pressed", String(m === mode));
-            }
-            state.suppressAutoHideUntil = Date.now() + 250;
-            renderReaderStage();
-            if (mode === "vertical") {
-              scrollToReaderPage(state.currentPageIndex);
-            } else {
-              window.scrollTo({ top: 0, behavior: "auto" });
-            }
-          },
-        },
-        [svgIcon(mode === "vertical" ? ICON.strip : ICON.book), el("span", {}, label)],
-      );
-      modeButtons.set(mode, btn);
-      return btn;
-    }),
-  );
-
+  const layout = createLayoutControl();
   const zoomButtons = new Map();
   const zoomGroup = el(
     "div",
@@ -1960,7 +2185,7 @@ function mountReaderShell({ preserveScroll = false } = {}) {
                 window.scrollBy({ top: after.top + fraction * after.height - anchor, behavior: "auto" });
                 state.lastScrollY = window.scrollY;
               } else if (!frame) {
-                window.scrollTo({ top: 0, behavior: "auto" });
+                scrollReaderTo(0);
               }
             }
           },
@@ -1976,15 +2201,8 @@ function mountReaderShell({ preserveScroll = false } = {}) {
     className: "reader-page-counter",
     "aria-label": t("readerJumpPage"),
     title: t("readerJumpPage"),
-    onchange: (event) => {
-      const index = event.target.selectedIndex;
-      if (state.readingMode === "single") return goToSinglePage(index);
-      state.currentPageIndex = index;
-      scrollToReaderPage(index);
-      updateReaderCounter();
-      persistCurrentReaderProgress();
-    },
-  }, pages.map((_, i) => el("option", {}, `${i + 1} / ${pages.length}`)));
+    onchange: event => jumpToReaderPage(Number(event.target.value)),
+  });
 
   const topbar = el("header", { className: "reader-topbar" }, [
     el("div", { className: "reader-topbar-inner" }, [
@@ -2020,7 +2238,7 @@ function mountReaderShell({ preserveScroll = false } = {}) {
       ]),
       counterEl,
       el("div", { className: "reader-top-right" }, [
-        modeGroup,
+        layout,
         zoomGroup,
         el(
           "button",
@@ -2040,7 +2258,7 @@ function mountReaderShell({ preserveScroll = false } = {}) {
   const stage = el("main", {
     className: `reader-stage mode-${state.readingMode} zoom-${state.zoomPreset}`,
     onclick: (event) => {
-      if (event.target.closest("button, a, input, select, .reader-single-nav, .reader-footer-bar")) {
+      if (event.target.closest("button, a, input, select, .reader-single-canvas, .reader-single-nav, .reader-footer-bar")) {
         return;
       }
       setTopbarVisible(!state.topbarVisible);
@@ -2049,25 +2267,23 @@ function mountReaderShell({ preserveScroll = false } = {}) {
 
   dom.readerTopbar = topbar;
   dom.readerCounter = counterEl;
+  dom.readerPageRail = pages.length > 1 ? createPageRail(pages) : null;
   dom.readerStage = stage;
   dom.readerSingleIndicator = null;
 
   dom.root.textContent = "";
-  dom.root.append(el("div", { className: "reader-shell" }, [topbar, stage]));
+  dom.root.append(el("div", { className: "reader-shell" }, [topbar, dom.readerPageRail, stage]));
+  sizeReaderControls();
 
   state.topbarVisible = true;
-  if (!preserveScroll) {
-    state.lastScrollY = 0;
-    state.suppressAutoHideUntil = Date.now() + 250;
-  }
   renderReaderStage();
   if (!preserveScroll) {
     if (state.readingMode === "vertical" && state.currentPageIndex > 0) {
       const targetIndex = state.currentPageIndex;
-      state.suppressAutoHideUntil = Date.now() + 500;
       state.suppressProgressUntil = Date.now() + 500;
       const align = () => {
-        if (state.routeView !== "reader" || state.readingMode !== "vertical") return;
+        if (stage !== dom.readerStage || state.currentPageIndex !== targetIndex ||
+            state.routeView !== "reader" || state.readingMode !== "vertical") return;
         scrollToReaderPage(targetIndex);
       };
       align();
@@ -2079,7 +2295,7 @@ function mountReaderShell({ preserveScroll = false } = {}) {
         targetImg.addEventListener("load", align, { once: true });
       }
     } else {
-      window.scrollTo({ top: 0, behavior: "auto" });
+      scrollReaderTo(0);
     }
   }
 }
@@ -2089,7 +2305,9 @@ function updateActivePageFromScroll() {
   const frames = dom.readerStage.querySelectorAll(".reader-page-frame");
   if (!frames.length) return;
 
-  const anchorY = window.innerHeight * 0.35;
+  // A short final page may never reach the normal reading position.
+  const atEnd = window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 1;
+  const anchorY = atEnd ? window.innerHeight : window.innerHeight * 0.35;
   let bestIndex = state.currentPageIndex;
   let bestDistance = Infinity;
 
@@ -2118,31 +2336,17 @@ function handleWindowScroll() {
   if (state.routeView !== "reader" || !state.activeChapter || state.activePages.length === 0) return;
 
   const y = window.scrollY || 0;
-  if (Date.now() >= state.suppressAutoHideUntil) {
-    const hoveringTopbar =
-      dom.readerTopbar?.matches(":hover") || dom.readerTopbar?.contains(document.activeElement);
-    if (y <= 48) {
-      setTopbarVisible(true);
-    } else if (y > state.lastScrollY + 14 && !hoveringTopbar) {
-      setTopbarVisible(false);
-    } else if (y < state.lastScrollY - 10) {
-      setTopbarVisible(true);
-    }
-  }
+  if (y === state.lastScrollY) return;
   state.lastScrollY = y;
-
+  if (state.topbarVisible && !dom.readerTopbar.querySelector(":popover-open")) {
+    if (dom.readerTopbar.contains(document.activeElement)) document.activeElement.blur();
+    setTopbarVisible(false);
+  }
   if (state.readingMode === "vertical" && !readerScrollRaf) {
     readerScrollRaf = requestAnimationFrame(() => {
       readerScrollRaf = 0;
       updateActivePageFromScroll();
     });
-  }
-}
-
-function handleMouseMove(event) {
-  if (state.routeView !== "reader" || !dom.readerTopbar) return;
-  if (event.clientY <= 56 && !state.topbarVisible) {
-    setTopbarVisible(true);
   }
 }
 
@@ -2163,14 +2367,10 @@ function handleKeyDown(event) {
     return;
   }
 
-  if (state.readingMode === "single") {
-    if (event.key === "ArrowLeft") {
-      event.preventDefault();
-      goToSinglePage(state.currentPageIndex - 1);
-    } else if (event.key === "ArrowRight") {
-      event.preventDefault();
-      goToSinglePage(state.currentPageIndex + 1);
-    }
+  if (dom.readerTopbar.querySelector(":popover-open")) return;
+  if (state.readingMode !== "vertical" && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
+    event.preventDefault();
+    turnFromSide(event.key === "ArrowLeft" ? -1 : 1);
   }
 }
 
@@ -2187,6 +2387,7 @@ async function renderRoute() {
   const route = parseRoute();
 
   revokeTrackedUrls();
+  dom.readerPageRail = null;
   state.routeView = route.view;
   state.routeChapterId = route.chapterId;
   state.routeSeriesKey = route.seriesKey;
@@ -2301,7 +2502,7 @@ function handleStorageChanged(changes, areaName) {
         state.currentPageIndex = Math.min(preservedPage, state.activePages.length - 1);
         renderReaderStage();
         if (state.readingMode === "vertical" && preservedScrollY > 0) {
-          window.scrollTo({ top: preservedScrollY, behavior: "auto" });
+          scrollReaderTo(preservedScrollY);
         }
       }
     } else if (state.routeView === "series") {
@@ -2326,7 +2527,7 @@ async function init() {
   window.addEventListener("hashchange", () => void renderRoute());
   window.addEventListener("popstate", () => void renderRoute());
   window.addEventListener("scroll", handleWindowScroll, { passive: true });
-  window.addEventListener("mousemove", handleMouseMove, { passive: true });
+  window.addEventListener("resize", sizeReaderControls);
   window.addEventListener("focusin", handleFocusIn);
   window.addEventListener("keydown", handleKeyDown);
   window.addEventListener("pagehide", () => {

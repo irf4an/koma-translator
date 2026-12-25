@@ -7,6 +7,7 @@ import { startGooglePage } from "../shared/google-page-profile.js";
 import { timed, splitOcr, recordLookahead } from "../shared/batch-profile.js";
 // Chapter metadata/lazy-URL helpers + offline chapter downloader orchestration.
 import {
+  BATCH_ERROR_CODE,
   MESSAGE,
   PREFERENCE_KEY,
   MIN_LENGTH_OF_IMAGE,
@@ -38,6 +39,7 @@ const MAX_WEBP_DIM = 16383;
 const DOWNLOAD_PACE_LOCAL_MS = 120;
 const DOWNLOAD_PACE_LLM_MS = 350;
 const MAX_TRANSLATE_RETRIES = 3;
+const MAX_CONSECUTIVE_IMAGE_403 = 3;
 
 const CHAPTER_TEXT_RE = /\b(chapter|chap|ch\.?|episode|ep\.?|bab)\s*#?\s*(\d+(?:[.-]\d+)?)\b/i;
 const HASH_CHAPTER_PREFIX_RE = /^\s*\[?\s*#0*(\d+(?:[.-]\d+)?)\s*\]?(?:\s|$|[-–—:|•])/i;
@@ -1349,6 +1351,8 @@ export async function fetchChapterImage(target, { signal, sleepFn = sleepWithAbo
     ? "Image fetch HTTP 403. The site denied access after retries and reader refresh. Check site access and retry later."
     : lastError.message);
   error.imageRetriesExhausted = true;
+  // An earlier 403 followed by a different failure (e.g. 429) isn't a persistent denial.
+  error.imageForbidden = /^Image fetch HTTP 403\b/.test(lastError.message);
   throw error;
 }
 
@@ -2162,6 +2166,7 @@ export function createChapterDownloader({
 
         let firstImageError = "";
         let consecutiveMisses = 0;
+        let consecutiveForbidden = 0;
         const imagePacer = silentUnload ? createPagePacer(profile, signal) : null;
         const translationPacer = silentUnload ? createPagePacer(profile, signal) : null;
         const google = !isOriginal && (settings?.[PREFERENCE_KEY.ENGINE_MODE] || "local") === "local";
@@ -2237,6 +2242,7 @@ export function createChapterDownloader({
             prefetched = false;
           }
           if (!target) {
+            consecutiveForbidden = 0;
             if (outgoing) outgoing.reason = "missSkipped";
             unresolved.push(pageIndex + 1);
             recoveryPage ||= pageIndex + 1;
@@ -2257,6 +2263,7 @@ export function createChapterDownloader({
             }
             if (!target.el.isConnected || (!target.url &&
                 (target.kind !== "canvas" || !isCanvasPopulated(target.el)))) {
+              consecutiveForbidden = 0;
               unresolved.push(pageIndex + 1);
               recoveryPage ||= pageIndex + 1;
               continue;
@@ -2353,6 +2360,14 @@ export function createChapterDownloader({
               firstImageError ||= String(pageErr.message || pageErr);
               recoveryPage ||= pageIndex + 1;
               unresolved.push(pageIndex + 1);
+              // Count exhausted pages, never individual requests or failed prefetches.
+              consecutiveForbidden = pageErr.imageForbidden ? consecutiveForbidden + 1 : 0;
+              if (consecutiveForbidden >= MAX_CONSECUTIVE_IMAGE_403) {
+                errorCode = BATCH_ERROR_CODE.IMAGE_FORBIDDEN;
+                const pages = unresolved.slice(-MAX_CONSECUTIVE_IMAGE_403);
+                recoveryPage = pages[0];
+                throw new Error(`${t("batchImageForbidden")} (${pages.join(", ")})`);
+              }
               continue;
             }
             throw new Error(
@@ -2360,6 +2375,7 @@ export function createChapterDownloader({
             );
           }
 
+          consecutiveForbidden = 0;
           pipeline?.resume();
           diagnostic?.finish();
           profile.tabPages = (profile.tabPages || 0) + 1;

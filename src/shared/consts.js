@@ -241,6 +241,7 @@ export const MESSAGE = {
 
 export const BATCH_ERROR_CODE = {
   TAB_CLOSED: "worker_tab_closed",
+  IMAGE_FORBIDDEN: "image_forbidden",
 };
 
 export const STATUS = {

@@ -160,6 +160,25 @@ try {
   await page.waitForFunction(() => document.querySelector("#engine textarea").getBoundingClientRect().bottom <=
     document.querySelector(".settings-panel").getBoundingClientRect().bottom);
   console.log("PASS stable Settings width and keyboard access to the glossary");
+
+  // Playwright sets screen dimensions along with the viewport. Open on the
+  // simulated display, then constrain the tab to the popup's measured size.
+  for (const [width, height, scale] of [[1366, 768, 0.85], [1536, 864, 0.85], [1920, 1080, 1]]) {
+    await page.setViewportSize({ width, height });
+    await page.reload();
+    await page.waitForSelector(".library-row:enabled");
+    const box = await page.locator("body").boundingBox();
+    assert.ok(Math.abs(box.width - 364 * scale) < 1 && Math.abs(box.height - 592 * scale) < 1);
+    await page.setViewportSize({ width: Math.round(box.width), height: Math.round(box.height) });
+    assert.deepEqual(await page.locator("#root").boundingBox(), await page.locator("body").boundingBox(),
+      "The popup border reaches every edge without an outer gutter");
+    const { overflow, cards } = await layout();
+    assert.equal(overflow, 0);
+    assert.ok(cards.every(([x, y, w], i) => x === cards[0][0] && w === cards[0][2] &&
+      (!i || y > cards[i - 1][1] + cards[i - 1][3])));
+    assert.ok(await page.locator(".tabs").evaluate(node => node.getBoundingClientRect().bottom <= innerHeight));
+  }
+  console.log("PASS laptop and desktop popup sizing and card order");
 } finally {
   await context.close();
 }

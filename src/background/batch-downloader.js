@@ -516,7 +516,7 @@ export function createBatchManager({
         }
 
         item.status = "downloading";
-        item.pageCount = Number(existing?.pageCount) || 0;
+        item.pageCount = Number(existing?.pageCount) || (item.recovery ? item.pageCount : 0);
         item.completedPages = Number(existing?.completedPages) || 0;
         item.phase = item.completedPages ? "resuming" : "scanning";
         item.error = "";
@@ -770,12 +770,18 @@ export function createBatchManager({
         // The old worker has finalized its partial and closed. Re-read IndexedDB
         // on the same queue item so gaps are filled even for non-contiguous saves.
         const attempt = (item.recovery?.attempt || 0) + 1;
-        if (!chapterResult.ok && attempt <= MAX_RECOVERY_ATTEMPTS &&
-            ["READER_STALLED", "WORKER_TIMEOUT"].includes(chapterResult.errorCode)) {
+        // A fresh tab may refresh image URLs. Allow only one such restart per
+        // chapter, even if a reader stall or timeout intervenes.
+        const forbidden = chapterResult.errorCode === BATCH_ERROR_CODE.IMAGE_FORBIDDEN;
+        const canRecover = forbidden
+          ? !item.recovery?.imageRestarted
+          : ["READER_STALLED", "WORKER_TIMEOUT"].includes(chapterResult.errorCode);
+        if (!chapterResult.ok && canRecover && attempt <= MAX_RECOVERY_ATTEMPTS) {
           item.completedPages = chapterResult.completedPages || item.completedPages;
           item.pageCount = chapterResult.pageCount || item.pageCount;
           item.recovery = {
-            attempt, limit: MAX_RECOVERY_ATTEMPTS, page: chapterResult.recoveryPage || 0,
+            attempt, limit: forbidden ? attempt : MAX_RECOVERY_ATTEMPTS, page: chapterResult.recoveryPage || 0,
+            imageRestarted: forbidden || Boolean(item.recovery?.imageRestarted),
             timedOut: chapterResult.errorCode === "WORKER_TIMEOUT",
             deferredPages: chapterResult.deferredPages,
           };

@@ -333,6 +333,7 @@ export function createSettingsPanel(settings, { refresh, openEngine, applyTheme 
       spellcheck: false,
       placeholder: t("byokGlossaryPlaceholder"),
       value: glossaryRaw,
+      onfocus: (event) => event.currentTarget.scrollIntoView({ block: "nearest" }),
       oninput: (event) => {
         const val = event.target.value;
         glossaryCountEl.textContent = `${parseGlossary(val).length} ${t("byokGlossaryTerms")}`;

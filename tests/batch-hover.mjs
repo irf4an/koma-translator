@@ -19,7 +19,7 @@ try {
       body: '<h1>Example</h1><a href="/read/example/chapter-1">Chapter 1</a>',
     });
   });
-  await page.goto("https://example.test/title/example");
+  await page.goto("https://mangafire.to/manga/example.abc");
   const popupHtml = await readFile("src/popup/popup.html", "utf8");
   await page.evaluate(async (html) => {
     window.chrome.i18n = { getUILanguage: () => "en" };
@@ -51,6 +51,11 @@ try {
     chrome.storage.onChanged.addListener(({ toLang }) => window.drawer.setTargetLanguage(toLang.newValue));
     window.drawer.open();
   }, popupHtml);
+  const card = page.locator(".mt-batch-card");
+  assert.ok((await card.boundingBox()).width <= 290);
+  await page.setViewportSize({ width: 1920, height: 960 });
+  const scanWidth = (await card.boundingBox()).width;
+  assert.ok(scanWidth > 290 && scanWidth < 360);
   await page.locator(".mt-batch-empty button").click();
   const target = page.locator(".mt-batch-target select");
   const popup = page.locator("#root select[data-setting='toLang']");
@@ -58,7 +63,9 @@ try {
   await target.waitFor();
   const actions = page.locator(".mt-batch-link-group button");
   await page.setViewportSize({ width: 360, height: 640 });
-  assert.deepEqual(await actions.evaluateAll((buttons) => buttons.map(b => b.offsetHeight)), [38, 38, 38]);
+  const heights = await actions.evaluateAll(buttons => buttons.map(b => b.offsetHeight));
+  assert.equal(heights.length, 3);
+  assert.ok(heights.every(h => h === heights[0] && h >= 32));
   await actions.nth(0).click();
   assert.equal(await page.locator(".mt-batch-row").first().getAttribute("aria-checked"), "true");
   await actions.nth(1).click();
@@ -175,6 +182,74 @@ try {
   await page.locator('[data-batch-mode="translated"]').click();
   assert.equal(await action.innerText(), "Resume 1 chapter");
   console.log("PASS partial selection shows Resume in both modes");
+
+  // Both drawers should resize in place, leaving scrolling to the lists.
+  await page.evaluate(() => {
+    window.chrome.runtime.sendMessage = (_, cb) => cb({ ok: true, savedIds: [] });
+    document.querySelector("body > a").remove();
+    for (let i = 1; i <= 15; i++) {
+      const link = document.createElement("a");
+      link.href = "/read/example.abc/en/chapter-" + i;
+      link.textContent = "Chapter " + i + (i <= 9 ? " Unofficial" : " Official");
+      document.body.append(link);
+    }
+  });
+  await page.locator(".mt-batch-rescan").click();
+  const rows = page.locator(".mt-batch-row");
+  await rows.nth(14).waitFor({ state: "attached" });
+  const version = page.locator(".mt-batch-toolbar > select");
+  await page.evaluate(async () => {
+    const { createSitesDrawer } = await import("/src/content/sites-drawer.js");
+    createSitesDrawer({ systemLanguage: "en" }).open();
+  });
+  const sites = page.locator(".mt-rdrawer-card");
+  for (const [width, height, panelWidth, chapters, siteCount] of [
+    [1366, 720, 340, 8, 7],
+    [1500, 800, 360, 8, 7],
+    [1600, 900, 360, 9, 8],
+    [1920, 960, 380, 11, 9],
+    [1920, 1080, 380, 12, 10],
+    [1920, 720, 340, 8, 7],
+    [1093, 614, 304, 6, 6],
+  ]) {
+    await page.setViewportSize({ width, height });
+    for (const panel of [card, sites]) {
+      const bounds = await panel.boundingBox();
+      assert.equal(bounds.width, panelWidth);
+      assert.ok(bounds.height <= height * 0.9 && bounds.y >= 0 && bounds.y + bounds.height <= height);
+    }
+    const controlHeight = panelWidth >= 360 ? 36 : 32;
+    const tabs = await sites.locator(".filter-tab").evaluateAll(items => items.map(el => el.getBoundingClientRect().toJSON()));
+    assert.equal(tabs.length, 5);
+    assert.ok(tabs.every(tab => tab.height === controlHeight && tab.y === tabs[0].y && Math.abs(tab.width - tabs[0].width) < 1));
+    const modes = card.locator(".mt-batch-mode-btn");
+    assert.deepEqual(await modes.allTextContents(), ["Translate", "Original"]);
+    assert.equal(await version.locator("option:checked").textContent(), "All types");
+    const [left, right, language, filter] = await Promise.all(
+      [modes.first(), modes.last(), target, version].map(control => control.boundingBox()),
+    );
+    assert.equal(language.y, filter.y);
+    assert.equal(left.height, controlHeight);
+    assert.equal(left.x, language.x);
+    assert.equal(right.x, filter.x);
+    for (const control of [right, language, filter]) {
+      assert.equal(control.width, left.width);
+      assert.equal(control.height, left.height);
+    }
+    assert.ok(await card.locator(".mt-batch-body").evaluate(body => body.scrollHeight <= body.clientHeight));
+    assert.ok(await sites.locator(".browse").evaluate(body => body.scrollHeight <= body.clientHeight));
+    assert.ok(await sites.locator(".site-row").nth(siteCount - 1).evaluate(item =>
+      item.getBoundingClientRect().bottom <= item.closest(".site-list").getBoundingClientRect().bottom));
+    assert.ok(await rows.nth(chapters - 1).evaluate(item =>
+      item.getBoundingClientRect().bottom <= item.parentElement.getBoundingClientRect().bottom));
+  }
+  await rows.first().click();
+  await rows.nth(3).click({ modifiers: ["Shift"] });
+  assert.equal(await page.locator(".mt-batch-row.is-selected").count(), 4);
+  await version.selectOption("Official");
+  assert.equal(await rows.count(), 6);
+  assert.equal(await page.locator(".mt-batch-row.is-selected").count(), 0);
+  console.log("PASS adaptive batch and sites layouts, range selection and chapter version filter");
 } finally {
   await browser.close();
 }

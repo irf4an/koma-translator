@@ -9,6 +9,11 @@ import { normalizeUiTheme, UI_THEMES, UI_THEME_CSS } from "../shared/ui-theme.js
 import { el, engineInfo, fillSelect, ICON, setSelectValue } from "./ui.js";
 
 const root = document.getElementById("root");
+// The popup viewport measures the popup itself. Use the display's work area
+// and allow about 80px for browser controls above an 800px desktop tab.
+if (screen.availWidth < 1500 || screen.availHeight < 880) {
+  document.documentElement.style.setProperty("--popup-scale", "0.85");
+}
 const find = (selector) => root.querySelector(selector);
 const translate = find(".translate-panel");
 const tabs = find(".tabs");

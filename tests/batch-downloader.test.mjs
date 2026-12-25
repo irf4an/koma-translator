@@ -871,6 +871,59 @@ for (const results of [[55, 66], [55, 55, 55, 55, 55, 55], [55, 60, 61, 66], [65
   assert.equal(manager.getState().completedCount, saved === 66 ? 1 : 0);
 }
 
+// A repeated image denial fails just that chapter. The next chapter gets its
+// own fresh tab retry, even if an unrelated stall occurred in the first one.
+for (const interveningStall of [false, true]) {
+  const urls = [1, 2].map(n => `https://mangafire.to/read/fixture/en/ch-${n}`);
+  const forbidden = BATCH_ERROR_CODE.IMAGE_FORBIDDEN;
+  const outcomes = [[forbidden, ...(interveningStall ? ["READER_STALLED"] : []), forbidden], [forbidden, ""]];
+  const opened = [];
+  const closed = [];
+  const waits = [];
+  const runs = [];
+  const manager = createBatchManager({
+    getChapter: async () => null,
+    interChapterDelayMs: 0,
+    sleepFn: async ms => { waits.push(ms); },
+    tabsApi: {
+      async create({ url }) {
+        opened.push(url);
+        return { id: opened.length, status: "complete" };
+      },
+      async get(id) { return { id, status: "complete" }; },
+      async remove(id) { closed.push(id); },
+      async query() { return []; },
+      async sendMessage(id, msg) {
+        if (msg.type === MESSAGE.BATCH_RUN_CHAPTER) {
+          const { chapterId, overrideMeta } = msg.payload;
+          const errorCode = outcomes[urls.indexOf(chapterId)].shift();
+          runs.push([chapterId, overrideMeta.expectedPageCount, overrideMeta.deferredPages]);
+          manager.handleWorkerProgress(id, {
+            ...msg.payload, final: true, ok: !errorCode, status: errorCode ? "idle" : "complete",
+            pageCount: 45, completedPages: errorCode ? 0 : 45, errorCode,
+            recoveryPage: 1, deferredPages: [1, 2, 3], error: errorCode ? "HTTP 403" : "",
+          });
+        }
+        return { ok: true, accepted: true };
+      },
+    },
+  });
+  await manager.startBatch({
+    seriesUrl: urls[0], sourceTabId: 100, chapters: urls.map(url => ({ id: url, url, label: url })),
+  });
+  await manager.waitForIdle();
+  const state = manager.getState();
+  assert.equal(state.failedCount, 1);
+  assert.equal(state.items[0].errorCode, forbidden);
+  assert.equal(state.completedCount, 1);
+  assert.equal(state.items[1].status, "done");
+  assert.deepEqual(waits, interveningStall ? [1000, 2000, 1000] : [1000, 1000]);
+  assert.deepEqual(opened, [urls[0], urls[0], ...(interveningStall ? [urls[0]] : []), urls[1], urls[1]]);
+  assert.deepEqual(closed, opened.map((_, i) => i + 1));
+  assert.deepEqual(runs, opened.map((url, i) =>
+    opened[i - 1] === url ? [url, 45, [1, 2, 3]] : [url, 0, undefined]));
+}
+
 // 10. Single-tab reuse, expanded "Koma Downloads" tab group, and clean close at batch end.
 {
   const createdTabs = [];
