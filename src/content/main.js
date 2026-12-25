@@ -1251,6 +1251,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           onProgress: (p) => {
             sendBatchProgress({
               phase: p?.phase || "",
+              profile: p?.profile,
               completedPages: Number(p?.completedPages) || 0,
               pageCount: Number(p?.pageCount) || 0,
               error: p?.error || "",

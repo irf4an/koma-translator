@@ -1,3 +1,7 @@
+import { groupGoogleOcr } from "../shared/google-resource-profile.js";
+import { createGoogleLamaWindow } from "./google-lama-window.js";
+import { addMetric, elapsedMetric, recordOcrWork, recordRender } from "../shared/deep-profile.js";
+import { timed, splitOcr } from "../shared/batch-profile.js";
 // Offscreen document: local OCR (ONNX RT-DETR bubble detector + PaddleOCR PP-OCRv5 primary,
 // heuristic polarity clustering & Tesseract WASM fallback).
 import { computeScaledDimensions, MESSAGE, OCR_LANG_BY_SOURCE, PREFERENCE_KEY } from "../shared/consts.js";
@@ -1438,7 +1442,7 @@ const MAX_PENDING_INPAINT_JOBS = 6;
 const pendingInpaintJobs = new Map();
 let inpaintJobSeq = 0;
 
-function enqueuePendingAiInpaint(job) {
+function enqueuePendingAiInpaint(job, lamaDeep, googleConcurrent) {
   while (pendingInpaintJobs.size >= MAX_PENDING_INPAINT_JOBS) {
     const oldestKey = pendingInpaintJobs.keys().next().value;
     if (!oldestKey) break;
@@ -1446,12 +1450,23 @@ function enqueuePendingAiInpaint(job) {
   }
   const id = `lama-${++inpaintJobSeq}`;
   // Kick off LaMa-Manga WebGPU immediately so it runs in parallel with network translation.
-  const promise = runPendingAiInpaintJob(job).catch(() => null);
-  pendingInpaintJobs.set(id, promise);
+  const start = performance.now();
+  const googleWindow = googleConcurrent ? createGoogleLamaWindow() : null;
+  const promise = runPendingAiInpaintJob(job, { deep: lamaDeep, googleWindow }).catch(() => {
+    if (googleWindow) googleWindow.failed = true;
+    return null;
+  }).then(inpaintDataUrl => {
+    googleWindow?.settled();
+    return { inpaintDataUrl, lamaDeep, lamaMs: performance.now() - start };
+  });
+  pendingInpaintJobs.set(id, { promise, googleWindow });
   return id;
 }
 
 export async function ocrImage({
+  googleConcurrent = false,
+  deep,
+  headlessProfile,
   dataUrl,
   preloadedImg = null,
   sourceLang,
@@ -1461,6 +1476,7 @@ export async function ocrImage({
   returnInpaintCanvas = false,
   engineMode = "local",
 }) {
+  const timings = {};
   const langs = OCR_LANG_BY_SOURCE[sourceLang] || "eng";
   const useAiBubbleEngine = engineMode !== "heuristic";
   let worker = null;
@@ -1474,11 +1490,16 @@ export async function ocrImage({
     return worker;
   };
 
+  const decodeStart = deep && performance.now();
   const img = preloadedImg || (await loadDataUrl(dataUrl));
+  if (!preloadedImg) elapsedMetric(deep, "decode", decodeStart);
+  const canvasStart = deep && performance.now();
   const { canvas, ctx, width, height, scale } = drawScaledCanvas(img);
   if (!width || !height) return { bubbles: [], rawText: "", inpaintDataUrl: null, sourceWidth: 0, sourceHeight: 0 };
 
+  const inputReadStart = deep?.google && performance.now();
   const { data } = ctx.getImageData(0, 0, width, height);
+  elapsedMetric(deep?.google, "inputRead", inputReadStart);
   const total = width * height;
   const lums = new Uint8Array(total);
   for (let i = 0; i < total; i++) {
@@ -1486,20 +1507,22 @@ export async function ocrImage({
     lums[i] = (data[o] * 77 + data[o + 1] * 150 + data[o + 2] * 29) >> 8;
   }
 
+  elapsedMetric(deep, "canvas", canvasStart);
   let paddleLines = null;
   try {
-    paddleLines = await detectPageLines(canvas, width, height);
+    paddleLines = await timed(timings, "lines", () => detectPageLines(canvas, width, height, deep));
   } catch {
     paddleLines = null;
   }
 
+  addMetric(deep, "lineCount", paddleLines?.length || 0);
   let aiRegions = null;
   if (useAiBubbleEngine) {
     try {
       // Keep high-confidence text_free detections even when bubblesOnly is enabled;
       // dark-panel monologues and punctuated floating dialogue are verified after OCR,
       // while wall posters, stickers, and ambient signs remain skipped.
-      aiRegions = await detectComicBubbles(canvas, width, height, { bubblesOnly: false });
+      aiRegions = await timed(timings, "bubbles", () => detectComicBubbles(canvas, width, height, { bubblesOnly: false, deep }));
       if (bubblesOnly && aiRegions?.length) {
         aiRegions = aiRegions.filter((r) => r.kind === "bubble" || r.score >= 0.65);
       }
@@ -1511,9 +1534,10 @@ export async function ocrImage({
 
   // Fast exit on silent/textless artwork pages before running any full-page background labeling.
   if (aiRegions && !aiRegions.length && (!paddleLines || !paddleLines.length)) {
-    return { bubbles: [], rawText: "", inpaintDataUrl: null, sourceWidth: width, sourceHeight: height };
+    return { timings, bubbles: [], rawText: "", inpaintDataUrl: null, sourceWidth: width, sourceHeight: height };
   }
 
+  const groupingStart = deep && performance.now();
   let darkPass = null;
   let lightPass = null;
   const getLightPass = () => {
@@ -1568,6 +1592,7 @@ export async function ocrImage({
         if (needsLocalDet) {
           localDetCount += 1;
           try {
+            const cropStart = deep?.google && performance.now();
             const padC = 8;
             const sx = Math.max(0, tb.x - padC);
             const sy = Math.max(0, tb.y - padC);
@@ -1577,9 +1602,15 @@ export async function ocrImage({
             if (!localDetCanvas) localDetCanvas = document.createElement("canvas");
             localDetCanvas.width = sw * up;
             localDetCanvas.height = sh * up;
-            const lctx = localDetCanvas.getContext("2d");
+            // Google batch OCR reads these crops back while LaMa can be using WebGPU.
+            const lctx = googleConcurrent
+              ? localDetCanvas.getContext("2d", { willReadFrequently: true })
+              : localDetCanvas.getContext("2d");
             lctx.drawImage(canvas, sx, sy, sw, sh, 0, 0, localDetCanvas.width, localDetCanvas.height);
-            const localLines = await detectPageLines(localDetCanvas, localDetCanvas.width, localDetCanvas.height);
+            elapsedMetric(deep?.google, "crop", cropStart);
+            const localLinesStart = deep && performance.now();
+            const localLines = await detectPageLines(localDetCanvas, localDetCanvas.width, localDetCanvas.height, deep, "region");
+            elapsedMetric(deep, "localLines", localLinesStart);
             if (localLines?.length) {
               const mappedLocal = [];
               for (const ll of localLines) {
@@ -1739,6 +1770,7 @@ export async function ocrImage({
   const pageState = { lockedRecKind: null, latinHits: 0 };
 
   const processCluster = async (cluster) => {
+    addMetric(deep, "clusterCount");
     // Skip light-on-dark clusters that heavily overlap an already-accepted dark-on-light bubble
     // (e.g. white halo outlines around black text on dark night skies).
     if (cluster.mode === "light-on-dark" && bubbles.length) {
@@ -1764,6 +1796,7 @@ export async function ocrImage({
     if (activePaddleLines?.length) {
       try {
         let pRes = await recognizeClusterWithPaddle(canvas, activePaddleLines, cluster, {
+          deep,
           sourceLang,
           claimedLines,
           pageState,
@@ -1784,6 +1817,7 @@ export async function ocrImage({
         if (needsInvertRescue) {
           const altCluster = { ...cluster, mode: "light-on-dark" };
           const altRes = await recognizeClusterWithPaddle(canvas, activePaddleLines, altCluster, {
+            deep,
             sourceLang,
             claimedLines,
             pageState,
@@ -1813,8 +1847,11 @@ export async function ocrImage({
     if (skipCluster) return;
 
     if (!rawWords.length && allowTesseractFallback && !cluster.fromPaddleFallback) {
+      const tessStart = deep && performance.now();
+      addMetric(deep, "tessClusters");
       const tess = await ensureTesseractWorker("6");
       crop = cropCluster(data, lums, width, height, cluster);
+      addMetric(deep, "tessCalls");
       let result = await tess.recognize(crop.dataUrl, {}, { tsv: true });
       rawWords = boxesFromTsv(result?.data?.tsv || "", 0);
       // For very short single-line enclosed bubbles (e.g. "I...", "Oh!"), retry with PSM 7 if PSM 6 failed.
@@ -1825,6 +1862,7 @@ export async function ocrImage({
         cluster.w <= cluster.medH * 3.2;
       if (isShortSingleLine && (!rawWords.length || rawWords.every((w) => w.confidence < 45))) {
         await ensureTesseractWorker("7");
+        addMetric(deep, "tessCalls");
         const retry = await tess.recognize(crop.dataUrl, {}, { tsv: true });
         await ensureTesseractWorker("6");
         const retryWords = boxesFromTsv(retry?.data?.tsv || "", 0);
@@ -1844,6 +1882,7 @@ export async function ocrImage({
         (!preClean?.cleanWords?.length || preClean.effectiveConfidence < 72 || /[$0-9]/.test(preText))
       ) {
         const deslantCrop = cropCluster(data, lums, width, height, cluster, { deslant: preSlant.medSlant });
+        addMetric(deep, "tessCalls");
         const dRes = await tess.recognize(deslantCrop.dataUrl, {}, { tsv: true });
         const dRaw = boxesFromTsv(dRes?.data?.tsv || "", 0);
         const dClean = dRaw.length ? sanitizeClusterWords(dRaw, cluster.isMargin) : null;
@@ -1859,6 +1898,7 @@ export async function ocrImage({
           rawWords = dRaw;
         }
       }
+      elapsedMetric(deep, "tessTime", tessStart);
     }
     if (!rawWords.length) return;
     const { cleanWords: words, effectiveConfidence: confidence, rawNoiseRatio } = sanitizeClusterWords(
@@ -2117,6 +2157,8 @@ export async function ocrImage({
     for (const l of matchedPaddleLines) claimedLines.add(l);
   };
 
+  elapsedMetric(deep, "grouping", groupingStart);
+  const recognitionStart = performance.now();
   for (const cluster of allClusters) {
     await processCluster(cluster);
   }
@@ -2140,6 +2182,7 @@ export async function ocrImage({
     }
   }
 
+  timings.recognition = performance.now() - recognitionStart;
   // Sound effects (SFX) are intentionally excluded from translation so panel artwork remains clean.
 
   if (bubbles.length > 0) {
@@ -2172,7 +2215,9 @@ export async function ocrImage({
   if (bubbles.length > 0) {
     // Refine enclosed bubble geometry with lobe-aware contour profiles before sorting,
     // then enforce a final wall-clearance pass so spiky/tailed boxes never bleed onto art or SFX.
+    const contoursStart = deep && performance.now();
     refineBubbleContours(lums, darkPass.bgId, darkPass.bgArea, width, height, accepted, bubbles);
+    elapsedMetric(deep, "contours", contoursStart);
     shrinkBoxInsideBubbleWalls(lums, width, height, accepted, bubbles);
 
     const normalBubbles = bubbles.filter((b) => b.style === "normal" || b.style === "halo");
@@ -2210,6 +2255,7 @@ export async function ocrImage({
       delete b.rightLean;
     }
     bubbles.sort((a, b) => a.y - b.y || a.x - b.x);
+    const maskStart = performance.now();
     const {
       inpaintDataUrl: fastInpaintDataUrl,
       inpaintCanvas: fastInpaintCanvas,
@@ -2227,6 +2273,7 @@ export async function ocrImage({
       { aiInpainting, skipDataUrl: returnInpaintCanvas },
     );
 
+    timings.mask = performance.now() - maskStart;
     // Post-inpaint contrast guard: inspect actual composited background luminance under every
     // bubble so dark text can never clash with a dark background and light text can never clash
     // with a bright or textured background.
@@ -2279,11 +2326,13 @@ export async function ocrImage({
     let inpaintCanvas = returnInpaintCanvas ? fastInpaintCanvas : null;
     let inpaintJobId = null;
     let inpaintRefinePromise = null;
+    if (!pendingAiJob && (fastInpaintDataUrl || fastInpaintCanvas)) addMetric(deep, "fastOnly");
     if (pendingAiJob) {
       if (returnInpaintCanvas) {
-        inpaintRefinePromise = runPendingAiInpaintJob(pendingAiJob, { returnCanvas: true }).catch(() => null);
+        inpaintRefinePromise = timed(headlessProfile ?? {}, "lama", () =>
+          runPendingAiInpaintJob(pendingAiJob, { returnCanvas: true, deep })).catch(() => null);
       } else if (progressiveAiInpaint) {
-        inpaintJobId = enqueuePendingAiInpaint(pendingAiJob);
+        inpaintJobId = enqueuePendingAiInpaint(pendingAiJob, deep ? {} : undefined, googleConcurrent);
       } else {
         const refined = await runPendingAiInpaintJob(pendingAiJob);
         if (refined) inpaintDataUrl = refined;
@@ -2295,10 +2344,12 @@ export async function ocrImage({
     }
 
     const result = {
+      timings,
       bubbles,
       rawText: rawParts.join("\n"),
       inpaintDataUrl,
       inpaintJobId,
+      ...(googleConcurrent && inpaintJobId ? { googleLamaId: inpaintJobId } : {}),
       sourceWidth: width,
       sourceHeight: height,
     };
@@ -2312,6 +2363,7 @@ export async function ocrImage({
   // Silent/textless artwork spreads (e.g. full-bleed scenery) produce 0 clusters in both polarities:
   // never run Tesseract PSM 11 over pure artwork, which hallucinates katakana/dash noise on hatching.
   return {
+    timings,
     bubbles: [],
     rawText: "",
     inpaintDataUrl: null,
@@ -2378,13 +2430,21 @@ async function createOffscreenCoverThumbnail(baseImg) {
 }
 
 let ocrQueueTail = Promise.resolve();
-function runOcrExclusive(fn) {
+function runOcrExclusive(fn, deep, concurrent) {
+  const queuedAt = deep && performance.now();
   const next = ocrQueueTail.then(async () => {
+    elapsedMetric(deep, "queue", queuedAt);
+    const workStart = deep && performance.now();
+    concurrent?.window.observeOcr(workStart);
     beginOcrActivity();
     try {
       return await fn();
     } finally {
       endOcrActivity();
+      elapsedMetric(deep, "ocrWork", workStart);
+      if (concurrent) {
+        concurrent.overlap = concurrent.window.overlap(workStart, performance.now());
+      }
     }
   });
   ocrQueueTail = next.catch(() => {});
@@ -2399,7 +2459,10 @@ async function processHeadlessPage({
   mode = "translated",
 } = {}) {
   if (!dataUrl) throw new Error("Missing image dataUrl");
+  const decodeStart = mode !== "original" && performance.now();
   const baseImg = await loadImageElementOffscreen(dataUrl);
+  const deep = mode === "original" ? null : {};
+  elapsedMetric(deep, "decode", decodeStart);
   if (mode === "original") {
     const match = /^data:([^;,]+)?;base64,(.+)$/i.exec(String(dataUrl));
     if (!match) throw new Error("Invalid image dataUrl");
@@ -2433,17 +2496,22 @@ async function processHeadlessPage({
   const fontKey = settings?.[PREFERENCE_KEY.FONT_FAMILY] || "wild-words";
   const fontSizeOverride = settings?.[PREFERENCE_KEY.FONT_SIZE] || "auto";
 
-  const ocr = await runOcrExclusive(() =>
+  const profile = { deep };
+  const ocr = await timed(profile, "ocr", () => runOcrExclusive(() =>
     ocrImage({
       dataUrl,
       preloadedImg: baseImg,
+      headlessProfile: profile,
+      deep,
       sourceLang: from,
       bubblesOnly,
       aiInpainting,
       progressiveAiInpaint: true,
       returnInpaintCanvas: true,
-    }),
-  );
+    }), deep,
+  ));
+  recordOcrWork(deep, ocr);
+  splitOcr(profile, ocr.timings);
 
   const sourceWidth = ocr?.sourceWidth || baseImg.naturalWidth || 1;
   const sourceHeight = ocr?.sourceHeight || baseImg.naturalHeight || 1;
@@ -2454,15 +2522,17 @@ async function processHeadlessPage({
 
   if (ocr?.bubbles?.length) {
     usedTranslate = true;
-    const [translated, refinedCanvas] = await Promise.all([
+    const translated = await timed(profile, useLlm ? "llm" : "local", () =>
       translateOffscreenWithRetries(ocr.bubbles, {
         useLlm,
         from,
         to,
         previousContext: Array.isArray(previousContext) ? previousContext : [],
       }),
-      ocr.inpaintRefinePromise ? ocr.inpaintRefinePromise.catch(() => null) : Promise.resolve(null),
-    ]);
+    );
+    const refinedCanvas = ocr.inpaintRefinePromise
+      ? await timed(profile, "refine", () => ocr.inpaintRefinePromise.catch(() => null))
+      : null;
     activeEntries = translated;
 
     if (useLlm && translated.length) {
@@ -2473,8 +2543,10 @@ async function processHeadlessPage({
     }
 
     inpaintSource = refinedCanvas || ocr.inpaintCanvas || null;
+    const fontsStart = deep && performance.now();
     await ensureFontsLoaded(fontKey).catch(() => {});
     await document.fonts?.ready?.catch(() => {});
+    elapsedMetric(deep, "fonts", fontsStart);
   }
 
   const maxDim = Math.max(sourceWidth, sourceHeight);
@@ -2482,7 +2554,9 @@ async function processHeadlessPage({
   const outWidth = Math.max(1, Math.round(sourceWidth * clampScale));
   const outHeight = Math.max(1, Math.round(sourceHeight * clampScale));
 
+  const renderStart = performance.now();
   const blob = await renderTranslatedImageBlob(baseImg, inpaintSource, activeEntries, {
+    deep,
     sourceWidth,
     sourceHeight,
     fontFamily: resolveFontFamily(fontKey),
@@ -2491,7 +2565,10 @@ async function processHeadlessPage({
     quality: 0.9,
   });
 
+  const encodeStart = performance.now();
   const { base64: blobBase64, mimeType } = await blobToBase64(blob);
+  recordRender(deep, renderStart, encodeStart, blob);
+  profile.render = performance.now() - renderStart;
   let coverBase64 = null;
   let coverMimeType = null;
   if (needFallbackCover) {
@@ -2504,6 +2581,7 @@ async function processHeadlessPage({
   }
 
   return {
+    profile,
     blobBase64,
     mimeType,
     width: outWidth,
@@ -2518,8 +2596,32 @@ async function processHeadlessPage({
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.target !== "offscreen") return false;
   if (message.type === MESSAGE.OFFSCREEN_OCR) {
-    runOcrExclusive(() => ocrImage(message.payload))
-      .then((result) => sendResponse({ ok: true, result }))
+    const deep = message.payload?.deepProfile ? {} : null;
+    const googleConcurrent = Boolean(deep && message.payload?.googleConcurrent);
+    if (googleConcurrent) deep.google = {};
+    const prior = googleConcurrent && pendingInpaintJobs.get(message.payload.previousGoogleLamaId);
+    const concurrent = prior?.googleWindow ? { window: prior.googleWindow } : null;
+    const run = () => runOcrExclusive(
+      () => ocrImage({ ...message.payload, deep, googleConcurrent }), deep, concurrent,
+    );
+    // Never reserve the OCR queue while waiting for LaMa to pass its idle check.
+    const queued = concurrent && performance.now();
+    const task = concurrent ? concurrent.window.ready.then(() => {
+      concurrent.wait = performance.now() - queued;
+      return run();
+    }) : run();
+    task
+      .then((result) => {
+        if (deep) {
+          recordOcrWork(deep, result);
+          if (googleConcurrent) groupGoogleOcr(deep, concurrent?.overlap);
+          result.deep = deep;
+          if (concurrent) {
+            result.googleConcurrency = { wait: concurrent.wait, overlap: concurrent.overlap };
+          }
+        }
+        sendResponse({ ok: true, result });
+      })
       .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
     return true;
   }
@@ -2543,15 +2645,20 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
   if (message.type === MESSAGE.OFFSCREEN_INPAINT_REFINE) {
     const jobId = message.payload?.inpaintJobId;
-    const jobPromise = jobId ? pendingInpaintJobs.get(jobId) : null;
+    const pending = jobId ? pendingInpaintJobs.get(jobId) : null;
+    const jobPromise = pending?.promise;
     if (!jobPromise) {
       sendResponse({ ok: true, inpaintDataUrl: null });
       return false;
     }
     jobPromise
-      .then((inpaintDataUrl) => {
+      .then(({ inpaintDataUrl, lamaMs, lamaDeep }) => {
         pendingInpaintJobs.delete(jobId);
-        sendResponse({ ok: true, inpaintDataUrl: inpaintDataUrl || null });
+        sendResponse({
+          ok: true, inpaintDataUrl: inpaintDataUrl || null, lamaMs, lamaDeep,
+          ...(pending.googleWindow?.emptyMask ? { googleEmptyMask: true } : {}),
+          ...(pending.googleWindow?.failed ? { googleLamaFailed: true } : {}),
+        });
       })
       .catch(() => {
         pendingInpaintJobs.delete(jobId);

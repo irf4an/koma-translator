@@ -1,3 +1,4 @@
+import { mergeProfile, timed } from "../shared/batch-profile.js";
 // Background sequential batch chapter downloader queue.
 // Opens exactly one background tab (active: false) at a time, drives content-script chapter
 // download, closes the tab on completion/failure/cancel, waits 2.5s between chapters, and
@@ -150,6 +151,7 @@ export function createBatchManager({
     return {
       jobId: job.jobId,
       startedAt: job.startedAt,
+      profile: { ...job.profile },
       finishedAt: job.finishedAt,
       status: job.status,
       seriesTitle: job.seriesTitle,
@@ -446,6 +448,7 @@ export function createBatchManager({
     });
 
     currentWaiter = {
+      profile: {},
       jobId: job.jobId,
       tabId,
       chapterId: item.id,
@@ -812,7 +815,7 @@ export function createBatchManager({
         if (hasMore && !job.cancelled && pauseMs > 0) {
           job.phase = "waiting";
           await broadcast(job);
-          await sleepFn(pauseMs, job.abortController.signal);
+          await timed(job.profile, "pause", () => sleepFn(pauseMs, job.abortController.signal));
         }
       }
 
@@ -951,6 +954,7 @@ export function createBatchManager({
     jobCounter += 1;
     const job = {
       jobId: `batch-${Date.now()}-${jobCounter}`,
+      profile: {},
       startedAt: Number.isFinite(startedAt) && startedAt > 0 ? Math.min(startedAt, Date.now()) : Date.now(),
       finishedAt: null,
       status: "running",
@@ -992,6 +996,9 @@ export function createBatchManager({
     if (!item) return false;
 
     if (currentWaiter && currentWaiter.chapterId === item.id) {
+      mergeProfile(job.profile, payload.profile, currentWaiter.profile, {
+        number: item.number, position: job.currentIndex + 1,
+      });
       currentWaiter.resetTimer();
       currentWaiter.trackProgress(payload.completedPages);
     }

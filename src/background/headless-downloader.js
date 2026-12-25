@@ -1,3 +1,4 @@
+import { timed, mergeProfile } from "../shared/batch-profile.js";
 // Headless zero-tab chapter downloader orchestrator for the MV3 service worker.
 // Fetches chapter image lists without opening any visible tab, processes each page inside
 // the Offscreen Document (OCR + Translate + Inpaint + WebP render), saves directly into
@@ -213,6 +214,7 @@ export function createHeadlessChapterRunner({
       return { ok: false, fallbackToTab: true };
     }
 
+    const profile = job?.profile ?? {};
     const resolvedMode = normalizeChapterMode(mode ?? job?.mode);
     const isOriginal = resolvedMode === "original";
     const pageUrls = discovery.pageUrls;
@@ -292,12 +294,12 @@ export function createHeadlessChapterRunner({
     let firstImage = true;
     const fetchPageDataUrl = (pageUrl, pageIndex) => {
       imageQueue = imageQueue.then(async () => {
-        if (!firstImage) await sleepFn(DOWNLOAD_PACE_LOCAL_MS, runSignal);
+        if (!firstImage) await timed(profile, "pace", () => sleepFn(DOWNLOAD_PACE_LOCAL_MS, runSignal));
         firstImage = false;
         for (let attempt = 0; ; attempt += 1) {
           if (runSignal.aborted) throw abortError();
           try {
-            return await raceWithAbort(fetchImageAsDataUrl(pageUrl, discovery.referer || item.url), runSignal);
+            return await timed(profile, "image", () => raceWithAbort(fetchImageAsDataUrl(pageUrl, discovery.referer || item.url), runSignal));
           } catch (err) {
             if (err?.name === "AbortError" || runSignal.aborted) throw err;
             if (attempt >= PAGE_MAX_RETRIES || (cached && !isRateLimitError(err))) {
@@ -305,7 +307,7 @@ export function createHeadlessChapterRunner({
               failure.fallbackToTab = true;
               throw failure;
             }
-            await sleepFn((isRateLimitError(err) ? 3000 : 1000) * 2 ** attempt, runSignal);
+            await timed(profile, "retry", () => sleepFn((isRateLimitError(err) ? 3000 : 1000) * 2 ** attempt, runSignal));
           }
         }
       });
@@ -356,6 +358,7 @@ export function createHeadlessChapterRunner({
             if (!processed?.ok || !processed.blobBase64) {
               throw new Error(processed?.error || "Headless page render failed");
             }
+            mergeProfile(profile, processed.profile);
             pageResult = processed;
             pageBlob = base64ToBlob(processed.blobBase64, processed.mimeType || "image/webp");
             pageWidth = processed.width;
@@ -376,7 +379,7 @@ export function createHeadlessChapterRunner({
           const waitMs = isRateLimitError(err)
             ? 3000 * (attempt + 1)
             : 1000 * (attempt + 1);
-          await sleepFn(waitMs, runSignal);
+          await timed(profile, "retry", () => sleepFn(waitMs, runSignal));
         }
       }
 
@@ -405,7 +408,7 @@ export function createHeadlessChapterRunner({
         }
       }
 
-      const chapterRec = await saveChapterPage({
+      const chapterRec = await timed(profile, "save", () => saveChapterPage({
         chapterId,
         pageIndex,
         sourceUrl: pageUrl,
@@ -413,8 +416,9 @@ export function createHeadlessChapterRunner({
         height: pageHeight,
         blob: pageBlob,
         coverBlob,
-      });
+      }));
 
+      profile.headlessPages = (profile.headlessPages || 0) + 1;
       savedCount = Math.max(savedCount + 1, Number(chapterRec?.completedPages) || 0);
       onProgress({
         phase: "downloading",
@@ -438,7 +442,7 @@ export function createHeadlessChapterRunner({
             const paceTarget = useLlm ? DOWNLOAD_PACE_LLM_MS : DOWNLOAD_PACE_LOCAL_MS;
             const remainingPace = Math.max(0, paceTarget - Math.min(paceTarget, outcome.elapsedMs));
             if (remainingPace > 0) {
-              await sleepFn(remainingPace, runSignal);
+              await timed(profile, "pace", () => sleepFn(remainingPace, runSignal));
             }
           }
         }

@@ -266,8 +266,9 @@ import { MESSAGE } from "../src/shared/consts.js";
     finalizeChapter: async (_, record) => { finalized = record; },
     sleepFn: async (ms) => { waits.push(ms); },
   });
+  const profile = {};
   const run = () => runner.runChapter({
-    job: { mode: "original" },
+    job: { mode: "original", profile },
     item: { url: "https://weebcentral.com/chapters/01TEST" },
     signal: new AbortController().signal,
   });
@@ -276,10 +277,12 @@ import { MESSAGE } from "../src/shared/consts.js";
   assert.match(failed.error, /Page 36\/51: Image fetch HTTP 403/);
   assert.deepEqual(finalized, { status: "partial", pageCount: 51 });
   assert.equal(saved.size, 35);
+  assert.equal(profile.headlessPages ?? 0, 0);
   assert.deepEqual(requests, Array(3).fill("https://cdn.ex/36.jpg?expired"));
   assert.deepEqual(waits, [1000, 2000]);
   token = "fresh";
   assert.equal((await run()).ok, true);
+  assert.equal(profile.headlessPages, 16);
   assert.equal(requests[3], "https://cdn.ex/36.jpg?fresh");
   assert.equal(waits[2], 3000);
   assert.deepEqual(waits.slice(3), Array(15).fill(120));

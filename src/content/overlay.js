@@ -1,3 +1,4 @@
+import { elapsedMetric } from "../shared/deep-profile.js";
 // Overlay bubbles drawn on top of each detected image, plus the status badge.
 import { PREFERENCE_KEY, STATUS, TARGET_LANGS } from "../shared/consts.js";
 import { normalizeChapterMode } from "../shared/chapter-db.js";
@@ -797,6 +798,25 @@ const CSS = `${UI_THEME_CSS}
 .mt-batch-timer strong {
   color: var(--mt-ui-ink);
   font-size: 14px;
+}
+.mt-batch-profile {
+  font: 600 12px/1.4 system-ui, sans-serif;
+  color: var(--mt-ui-ink);
+}
+.mt-batch-profile summary {
+  cursor: pointer;
+  color: var(--mt-ui-accent);
+}
+.mt-batch-profile pre {
+  max-height: min(30dvh, 220px);
+  overflow: auto;
+  white-space: pre-wrap;
+  user-select: text;
+  margin: 6px 0;
+  padding: 8px;
+  background: color-mix(in srgb, var(--mt-ui-accent) 6%, transparent);
+  border-radius: 6px;
+  font: 11px/1.5 ui-monospace, Consolas, monospace;
 }
 .mt-batch-tab-notice {
   margin: 0;
@@ -1605,8 +1625,10 @@ export async function renderTranslatedImageBlob(
     fontSizeOverride = "auto",
     mimeType = "image/png",
     quality,
+    deep,
   } = {},
 ) {
+  const canvasStart = deep && performance.now();
   const srcW = Math.max(1, Math.round(Number(sourceWidth) || 0));
   const srcH = Math.max(1, Math.round(Number(sourceHeight) || 0));
   const needsClamp = mimeType === "image/webp" && Math.max(srcW, srcH) > MAX_WEBP_DIM;
@@ -1639,11 +1661,13 @@ export async function renderTranslatedImageBlob(
     ctx.drawImage(inpaintImg, 0, 0, srcW, srcH);
   }
 
+  elapsedMetric(deep, "renderCanvas", canvasStart);
   const rawEntries = Array.isArray(entries) ? entries : [];
   if (rawEntries.length > 0) {
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
 
+    const layoutStart = deep && performance.now();
     const normalizedEntries = rawEntries.map((entry) => ({
       ...entry,
       width: Math.max(20, entry.width),
@@ -1665,6 +1689,8 @@ export async function renderTranslatedImageBlob(
       },
     });
 
+    elapsedMetric(deep, "layout", layoutStart);
+    const drawStart = deep && performance.now();
     for (let idx = 0; idx < normalizedEntries.length; idx++) {
       const entry = normalizedEntries[idx];
       const text = (entry.translated || entry.text || "").trim();
@@ -1734,11 +1760,17 @@ export async function renderTranslatedImageBlob(
       }
       ctx.restore();
     }
+    elapsedMetric(deep, "draw", drawStart);
   }
   ctx.restore();
 
   return new Promise((resolve, reject) => {
-    const onBlob = (blob) => (blob ? resolve(blob) : reject(new Error(`${mimeType} export failed`)));
+    const encodeStart = deep && performance.now();
+    const onBlob = (blob) => {
+      elapsedMetric(deep, "webp", encodeStart);
+      if (blob) resolve(blob);
+      else reject(new Error(`${mimeType} export failed`));
+    };
     if (quality !== undefined) {
       canvas.toBlob(onBlob, mimeType, quality);
     } else {

@@ -1,3 +1,4 @@
+import { addMetric, elapsedMetric } from "../shared/deep-profile.js";
 // Hybrid Selective Local AI Inpainting using LaMa-Manga INT8 ONNX (Apache-2.0).
 // Model: Liiesl/lama-manga-onnx-quant (lama-manga_int8.onnx, ~57 MB, derived from mayocream/lama-manga-onnx).
 // Runs strictly on-device via onnxruntime-web (WebGPU) ONLY for complex non-bubble,
@@ -533,17 +534,27 @@ export async function runLamaInpaintCrops(data, lums, width, height, aiItems, ou
   const handled = new Set();
   if (!aiItems?.length) return handled;
 
+  const { deep } = opts;
+  const planStart = deep && performance.now();
   const maskEntries = aiItems
     .map((item) => buildTightAiMask(data, lums, width, height, item))
     .filter((entry) => entry.maskedPixels > 0);
-  if (!maskEntries.length) return handled;
+  elapsedMetric(deep, "lamaPrep", planStart);
+  if (!maskEntries.length) {
+    if (opts.googleWindow) opts.googleWindow.emptyMask = true;
+    return handled;
+  }
 
   const crops = planLamaCrops(maskEntries, width, height, opts);
   const plane = MODEL_SIZE * MODEL_SIZE;
   const inv255 = 1 / 255;
 
+  const queuedAt = deep && performance.now();
   const cropOutputs = await scheduleLamaTask(async () => {
+    elapsedMetric(deep, "lamaQueue", queuedAt);
+    const lamaInitStart = deep && performance.now();
     const sess = await ensureLamaReady();
+    elapsedMetric(deep, "lamaInit", lamaInitStart);
     if (!sess) return null;
     const ort = globalThis.ort;
     if (!inputBuf) inputBuf = new Float32Array(4 * plane);
@@ -552,7 +563,11 @@ export async function runLamaInpaintCrops(data, lums, width, height, aiItems, ou
     const results = [];
 
     for (const crop of crops) {
+      const idleStart = deep && performance.now();
       await waitForOcrIdle();
+      elapsedMetric(deep, "lamaQueue", idleStart);
+      const tensorStart = deep && performance.now();
+      let masked = 0;
       const { wx0, wy0, winSize, entries } = crop;
       const scale = winSize / MODEL_SIZE;
 
@@ -593,6 +608,7 @@ export async function runLamaInpaintCrops(data, lums, width, height, aiItems, ou
           const isHole = winMask[wRow + wx] === 1;
           const idx = mRow + mx;
           if (isHole) {
+            masked++;
             inputBuf[idx] = 0;
             inputBuf[plane + idx] = 0;
             inputBuf[2 * plane + idx] = 0;
@@ -610,18 +626,42 @@ export async function runLamaInpaintCrops(data, lums, width, height, aiItems, ou
       const inputTensor = new ort.Tensor("float32", inputBuf, [1, 4, MODEL_SIZE, MODEL_SIZE]);
       let res = null;
       let outData = null;
+      addMetric(deep, "lamaCrops");
+      addMetric(deep, "lamaPixels", plane);
+      addMetric(deep, "maskPixels", masked);
+      elapsedMetric(deep, "lamaPrep", tensorStart);
+      // Only release lookahead on the last crop. Earlier crops still need
+      // the OCR-idle barrier before they can submit the next GPU run.
+      const finalWindow = crop === crops[crops.length - 1] ? opts.googleWindow : null;
+      const runStart = deep && performance.now();
+      let postStart;
       try {
-        res = await sess.run({ [inName]: inputTensor });
+        const inference = sess.run({ [inName]: inputTensor });
+        finalWindow?.submitted();
+        res = await inference;
+        postStart = deep && performance.now();
         const outTensor = res[outName];
         const rawOut = outTensor?.data;
         if (rawOut && rawOut.length >= 3 * plane) {
           outData = new Float32Array(rawOut);
         }
       } catch (err) {
+        if (opts.googleWindow) opts.googleWindow.failed = true;
         console.warn("[manga-translator] LaMa-Manga inference error on crop; falling back:", err);
       } finally {
+        finalWindow?.settled();
         inputTensor.dispose?.();
         res?.[outName]?.dispose?.();
+      }
+      if (deep) {
+        const inferenceMs = (postStart ?? performance.now()) - runStart;
+        addMetric(deep, "lamaRun", inferenceMs);
+        if (opts.googleWindow) {
+          const group = finalWindow?.hadOverlap ? "parallel" : "serial";
+          addMetric(deep, group + "Crops");
+          addMetric(deep, group + "Inference", inferenceMs);
+        }
+        if (postStart != null) elapsedMetric(deep, "lamaPost", postStart);
       }
       results.push({ crop, outData });
     }
@@ -629,6 +669,7 @@ export async function runLamaInpaintCrops(data, lums, width, height, aiItems, ou
   });
 
   if (!cropOutputs) return handled;
+  const compositeStart = deep && performance.now();
 
   for (const { crop, outData } of cropOutputs) {
     if (!outData) continue;
@@ -709,5 +750,6 @@ export async function runLamaInpaintCrops(data, lums, width, height, aiItems, ou
     }
   }
 
+  elapsedMetric(deep, "lamaPost", compositeStart);
   return handled;
 }

@@ -1,3 +1,4 @@
+import { addMetric, elapsedMetric } from "../shared/deep-profile.js";
 // Polarity classification and border-safe transparent inpaint mask generation.
 import { inspectNormalBackground, needsAiInpaint, runLamaInpaintCrops } from "./lama-inpaint.js";
 import { shouldTileVertically } from "./vertical-tiling.js";
@@ -1379,8 +1380,19 @@ export function buildFastInpaintPass(
 
 // Phase 2 (background WebGPU): run LaMa-Manga ONNX strictly on queued complex regions and
 // composite with instant fast-fill bubbles. Returns null if LaMa did not upgrade any item.
-export async function runPendingAiInpaintJob(job, { returnCanvas = false } = {}) {
+export async function runPendingAiInpaintJob(job, { returnCanvas = false, deep, googleWindow } = {}) {
   if (!job?.aiItems?.length) return null;
+  const start = deep && performance.now();
+  const finish = output => {
+    if (deep) {
+      const duration = performance.now() - start;
+      addMetric(deep, "lamaJobs");
+      if (output) addMetric(deep, "lamaDone");
+      addMetric(deep, "lamaTime", duration);
+      deep.peakLama = duration;
+    }
+    return output;
+  };
   const { data, lums, width, height, whiteBgId, whiteBgArea, darkBgId, accepted, aiItems } = job;
   const canvas = document.createElement("canvas");
   canvas.width = width;
@@ -1392,14 +1404,21 @@ export async function runPendingAiInpaintJob(job, { returnCanvas = false } = {})
   let aiHandled = null;
   try {
     const maxCrops = shouldTileVertically(width, height) ? 2 : 1;
-    aiHandled = await runLamaInpaintCrops(data, lums, width, height, aiItems, out, { maxCrops });
+    aiHandled = await runLamaInpaintCrops(data, lums, width, height, aiItems, out, { maxCrops, deep, googleWindow });
   } catch (err) {
+    if (googleWindow) googleWindow.failed = true;
     console.warn("[manga-translator] Hybrid LaMa inpainting failed; keeping fast inpaint:", err);
-    return null;
+    return finish(null);
   }
-  if (!aiHandled || aiHandled.size === 0) return null;
+  if (!aiHandled || aiHandled.size === 0) return finish(null);
 
+  const postStart = deep && performance.now();
   fillFastInpaintItems(data, lums, width, height, whiteBgId, whiteBgArea, darkBgId, accepted, out, aiHandled);
   ctx.putImageData(maskImg, 0, 0);
-  return returnCanvas ? canvas : canvas.toDataURL("image/png");
+  elapsedMetric(deep, "lamaPost", postStart);
+  if (returnCanvas) return finish(canvas);
+  const encodeStart = deep && performance.now();
+  const output = canvas.toDataURL("image/png");
+  elapsedMetric(deep, "lamaEncode", encodeStart);
+  return finish(output);
 }

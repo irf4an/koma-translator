@@ -1,3 +1,5 @@
+import { imageFailure, measureImageStep } from "../shared/google-network-profile.js";
+import { classifyGoogleException } from "../shared/google-error-profile.js";
 // Service worker: owns the offscreen OCR document, BYOK LLM text translation, context menu, per-site toggles, and offline chapter DB bridge.
 import { MESSAGE, PREFERENCE_KEY } from "../shared/consts.js";
 import { hostOf, toggleAllowed, isAllowed, getSettings } from "../shared/storage.js";
@@ -485,7 +487,7 @@ chrome.tabs.onUpdated.addListener((_tabId, info, tab) => {
 let nextRuleId = 1000;
 const refererHosts = new Set();
 
-async function fetchWithDnrHeaders(url, host, refererValue) {
+async function fetchWithDnrHeaders(url, host, refererValue, trace) {
   const ruleId = nextRuleId++;
   if (nextRuleId > 9999) nextRuleId = 1000;
   await chrome.declarativeNetRequest.updateSessionRules({
@@ -510,7 +512,7 @@ async function fetchWithDnrHeaders(url, host, refererValue) {
     ],
   });
   try {
-    return await fetch(url, { credentials: "include", cache: "no-store" });
+    return await measureImageStep(trace, "headers", fetch(url, { credentials: "include", cache: "no-store" }));
   } finally {
     await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [ruleId] }).catch(() => {});
   }
@@ -521,7 +523,7 @@ function isHtmlResponse(response) {
   return ct.includes("text/html") || ct.includes("application/xhtml");
 }
 
-async function fetchWithReferer(url, referer) {
+async function fetchWithReferer(url, referer, trace) {
   let origin = "";
   let host = "";
   try {
@@ -530,15 +532,15 @@ async function fetchWithReferer(url, referer) {
   } catch {}
 
   if (!host || !origin || !chrome.declarativeNetRequest || !refererHosts.has(host)) {
-    const direct = await fetch(url, { credentials: "include", cache: "force-cache" });
+    const direct = await measureImageStep(trace, "headers", fetch(url, { credentials: "include", cache: "force-cache" }));
     if (direct.status === 429 || (direct.ok && !isHtmlResponse(direct)) || !origin || !host || !chrome.declarativeNetRequest) {
       return direct;
     }
   }
 
-  let response = await fetchWithDnrHeaders(url, host, origin);
+  let response = await fetchWithDnrHeaders(url, host, origin, trace);
   if (response.status !== 429 && (!response.ok || isHtmlResponse(response)) && referer && referer !== origin) {
-    response = await fetchWithDnrHeaders(url, host, referer);
+    response = await fetchWithDnrHeaders(url, host, referer, trace);
   }
   if (response.ok && !isHtmlResponse(response)) {
     refererHosts.add(host);
@@ -597,10 +599,10 @@ async function blobToDataUrl(blob, fallbackMime = "image/jpeg") {
   return `data:${mime || fallbackMime};base64,${btoa(binary)}`;
 }
 
-async function fetchImageAsDataUrl(url, referer) {
+async function fetchImageAsDataUrl(url, referer, trace) {
   let response;
   try {
-    response = await fetchWithReferer(url, referer);
+    response = await fetchWithReferer(url, referer, trace);
   } catch (err) {
     const missing = await recordMissingPermissionIfNeeded(url);
     if (missing) throw new Error(`Permission required for ${missing}`);
@@ -613,8 +615,9 @@ async function fetchImageAsDataUrl(url, referer) {
     throw new Error(`Image fetch HTTP ${response.status}`);
   }
   if (isHtmlResponse(response)) throw new Error("Image blocked by site/CDN (HTML response)");
-  const blob = await response.blob();
-  return blobToDataUrl(blob, "image/png");
+  const blob = await measureImageStep(trace, "body", response.blob());
+  if (trace) trace.bytes = blob.size;
+  return measureImageStep(trace, "encode", blobToDataUrl(blob, "image/png"));
 }
 
 async function handleOcrRequest(message, sender) {
@@ -655,7 +658,7 @@ const ALLOWED_TRANSLATE_ORIGINS = new Set([
   "https://api.mymemory.translated.net",
 ]);
 
-async function handleTranslateFetch(payload) {
+async function handleTranslateFetch(payload, trace) {
   const url = String(payload?.url || "");
   let parsed;
   try {
@@ -672,12 +675,18 @@ async function handleTranslateFetch(payload) {
     init.body = payload.body;
     init.headers = { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" };
   }
+  if (trace) trace.stage = "network";
+  const start = trace && performance.now();
   const response = await fetch(url, init);
   if (!response.ok) {
     return { ok: false, status: response.status, error: `Translate HTTP ${response.status}` };
   }
+  if (trace) trace.stage = "body";
+  const headersAt = trace && performance.now();
   const json = await response.json();
-  return { ok: true, status: response.status, json };
+  return { ok: true, status: response.status, json,
+    ...(trace && { googleTiming: { headers: headersAt - start, body: performance.now() - headersAt } }),
+  };
 }
 
 function stripBlobFields(chapter) {
@@ -825,9 +834,13 @@ async function handleOpenReader(payload = {}) {
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.target === "background" && message.type === MESSAGE.TRANSLATE_FETCH) {
-    handleTranslateFetch(message.payload)
+    const trace = message.payload?.googleDiagnostics ? { stage: "validation" } : null;
+    handleTranslateFetch(message.payload, trace)
       .then((response) => sendResponse(response))
-      .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
+      .catch((error) => sendResponse({
+        ok: false, error: String(error?.message || error),
+        ...(trace ? { googleError: classifyGoogleException(error, trace.stage) } : {}),
+      }));
     return true;
   }
   if (message?.target === "background" && message.type === MESSAGE.OFFSCREEN_OCR) {
@@ -858,9 +871,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   if (message?.target === "background" && message.type === MESSAGE.FETCH_IMAGE) {
     const referer = sender?.tab?.url || sender?.url || "";
-    fetchImageAsDataUrl(message.payload?.imageUrl, referer)
-      .then((dataUrl) => sendResponse({ ok: true, dataUrl }))
-      .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
+    const trace = message.payload?.googleImageDiagnostics ? {} : null;
+    fetchImageAsDataUrl(message.payload?.imageUrl, referer, trace)
+      .then((dataUrl) => sendResponse({ ok: true, dataUrl, ...(trace && { imageTrace: trace }) }))
+      .catch((error) => sendResponse({
+        ok: false, error: String(error?.message || error),
+        ...(trace && { imageTrace: trace, imageFailure: imageFailure(error, trace) }),
+      }));
     return true;
   }
   if (message?.target === "background" && message.type === MESSAGE.CHAPTER_DB_SAVE_START) {

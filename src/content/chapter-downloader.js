@@ -1,3 +1,10 @@
+import { countNetwork, imageFailure, measureImageStep, observeImageDecode, recordImage } from "../shared/google-network-profile.js";
+import { addMetric, elapsedMetric, mergeDeep, recordRender } from "../shared/deep-profile.js";
+import { createLlmOcrPipeline } from "./llm-ocr-pipeline.js";
+import { createGoogleOcrPipeline } from "./google-ocr-pipeline.js";
+import { startLlmPage } from "../shared/llm-page-profile.js";
+import { startGooglePage } from "../shared/google-page-profile.js";
+import { timed, splitOcr, recordLookahead } from "../shared/batch-profile.js";
 // Chapter metadata/lazy-URL helpers + offline chapter downloader orchestration.
 import {
   MESSAGE,
@@ -1071,9 +1078,16 @@ async function discoverAllChapterTargets(signal, {
     });
 }
 
-function sendBackgroundMessage(type, payload) {
+function sendBackgroundMessage(type, payload, imageInfo) {
+  const start = imageInfo && performance.now();
+  if (imageInfo) payload = { ...payload, googleImageDiagnostics: true };
   return new Promise((resolve, reject) => {
     chrome.runtime.sendMessage({ target: "background", type, payload }, (res) => {
+      if (imageInfo) {
+        const failure = chrome.runtime.lastError || !res ? "gnBridge"
+          : res.ok === false ? res.imageFailure || "gnNetwork" : !res.dataUrl ? "gnInvalid" : null;
+        recordImage(imageInfo, res?.imageTrace, performance.now() - start, failure);
+      }
       if (chrome.runtime.lastError) {
         reject(new Error(chrome.runtime.lastError.message));
       } else if (res && res.ok === false) {
@@ -1125,17 +1139,98 @@ function liveImageUrl(target) {
   return loadedPageUrl(img) || extractLazyImageUrl(img, location.href) || target.url;
 }
 
-async function readerImageDataUrl(url, signal) {
-  const response = await fetch(url, { credentials: "include", signal });
-  if (!response.ok) throw new Error(`Image fetch HTTP ${response.status}`);
-  const blob = await response.blob();
-  if (!blob.size || !blob.type.startsWith("image/")) throw new Error("Invalid reader image");
-  const { mimeType, base64 } = await blobToBase64(blob);
-  return `data:${mimeType};base64,${base64}`;
+async function readerImageDataUrl(url, signal, imageInfo) {
+  const trace = imageInfo && {};
+  const start = trace && performance.now();
+  let failure;
+  try {
+    const response = await measureImageStep(trace, "headers", fetch(url, { credentials: "include", signal }));
+    if (!response.ok) throw new Error(`Image fetch HTTP ${response.status}`);
+    const blob = await measureImageStep(trace, "body", response.blob());
+    if (trace) trace.bytes = blob.size;
+    if (!blob.size || !blob.type.startsWith("image/")) throw new Error("Invalid reader image");
+    const { mimeType, base64 } = await measureImageStep(trace, "encode", blobToBase64(blob));
+    return `data:${mimeType};base64,${base64}`;
+  } catch (error) {
+    if (trace) failure = imageFailure(error, trace);
+    throw error;
+  } finally {
+    if (trace) recordImage({ ...imageInfo, source: "reader" }, trace, performance.now() - start, failure);
+  }
 }
 
-export async function fetchChapterImage(target, { signal, sleepFn = sleepWithAbort }) {
+// Space starts, not completions. A hidden tab can turn even a short timer into
+// a one-second wait, so never schedule one when processing covered the interval.
+export function createPagePacer(profile, signal, now = () => performance.now(), sleep = sleepWithAbort) {
+  let nextStart = 0;
+  return {
+    tryStart(interval) {
+      const start = now();
+      if (signal.aborted || start < nextStart) return false;
+      nextStart = start + interval;
+      return true;
+    },
+    async start(interval) {
+      if (signal.aborted) throw abortError();
+      const remaining = nextStart - now();
+      if (remaining > 0) await timed(profile, "pace", () => sleep(Math.ceil(remaining), signal));
+      if (signal.aborted) throw abortError();
+      nextStart = now() + interval;
+    },
+  };
+}
+
+// One speculative proxy request per chapter at a time. Never click, scroll,
+// retry, or retain a virtualized DOM node on behalf of a future page.
+function createReaderPrefetch(profile, signal, pacer, isOriginal, google) {
+  let pending = null;
+  let inFlight = false;
+  return {
+    peek: () => pending,
+    start(index, currentUrl) {
+      if (pending || inFlight || index == null || signal.aborted) return "missBusy";
+      const img = document.querySelector(`img.reader-page__image[alt="Page ${index + 1}"]`);
+      if (!img?.isConnected) return "missUnmounted";
+      const loaded = loadedPageUrl(img);
+      const url = loaded || extractLazyImageUrl(img, location.href);
+      if (!/^https?:\/\//i.test(url) || isPlaceholderImageUrl(url) || url === currentUrl) return "missUrl";
+      // Translated pages can read a decoded, origin-clean image directly.
+      if (!isOriginal && loaded && (img.crossOrigin != null || url.startsWith(location.origin + "/"))) return "missCanvas";
+      if (!pacer.tryStart(DOWNLOAD_PACE_LOCAL_MS)) return "missPace";
+      profile.prefetchRequests = (profile.prefetchRequests || 0) + 1;
+      inFlight = true;
+      const info = google ? { profile, page: index + 1, source: "prefetch" } : undefined;
+      const result = sendBackgroundMessage(MESSAGE.FETCH_IMAGE, { imageUrl: url }, info)
+        .then(res => ({ dataUrl: res.dataUrl }), error => ({ error }))
+        .finally(() => { inFlight = false; });
+      pending = { index, url, result };
+    },
+    async take(index, target) {
+      const entry = pending;
+      pending = null;
+      if (!entry) return false;
+      if (index !== entry.index || !target || liveImageUrl(target) !== entry.url) {
+        if (google) countNetwork(profile, "gnStale");
+        return false;
+      }
+      const late = inFlight;
+      const start = google && performance.now();
+      const result = await timed(profile, "image", () => raceWithAbort(entry.result, signal));
+      if (google) countNetwork(profile, "gnWait", performance.now() - start);
+      if (liveImageUrl(target) !== entry.url) {
+        if (google) countNetwork(profile, "gnStale");
+        return false;
+      }
+      if (google) countNetwork(profile, result.error ? "gnPrefetchFailed" : late ? "gnLate" : "gnReady");
+      target.prefetched = { ...result, url: entry.url, profile };
+      return true;
+    },
+  };
+}
+
+export async function fetchChapterImage(target, { signal, sleepFn = sleepWithAbort, diagnostic }) {
   const img = target.kind === "img" ? target.el : null;
+  const info = diagnostic?.imageInfo;
   let lastError;
   let blocked = false;
   for (let attempt = 0; attempt <= 2; attempt += 1) {
@@ -1146,25 +1241,34 @@ export async function fetchChapterImage(target, { signal, sleepFn = sleepWithAbo
     let url;
     try {
       if (attempt) {
+        diagnostic?.retry(lastError);
         if (scroll) img.scrollIntoView?.({ behavior: "instant", block: "center" });
+        const start = info && performance.now();
         await sleepFn(computeBackoffDelayMs(attempt - 1, {
           baseMs: 1500, isRateLimit: /\b429\b/.test(lastError?.message),
         }), signal);
+        if (info) countNetwork(info.profile, "gnBackoff", performance.now() - start);
       }
       url = liveImageUrl(target);
       if (isPlaceholderImageUrl(url)) throw new Error("Missing image URL for target");
       if (/^data:/i.test(url)) return url;
-      if (/^blob:/i.test(url)) return await readerImageDataUrl(url, signal);
+      if (/^blob:/i.test(url)) return await readerImageDataUrl(url, signal, info);
       if (attempt) {
         try {
-          return await readerImageDataUrl(url, signal);
+          return await readerImageDataUrl(url, signal, info);
         } catch (err) {
           if (err?.name === "AbortError" || signal?.aborted || /\b429\b/.test(err.message)) throw err;
           blocked ||= /\b403\b/.test(err.message);
         }
       }
-      const res = await sendBackgroundMessage(MESSAGE.FETCH_IMAGE, { imageUrl: url });
+      // A failed prefetch counts as attempt zero, including the usual 429 backoff.
+      const cached = target.prefetched;
+      if (cached) delete target.prefetched;
+      const hit = cached && !attempt && cached.url === url;
+      if (hit && cached.error) throw cached.error;
+      const res = hit ? cached : await sendBackgroundMessage(MESSAGE.FETCH_IMAGE, { imageUrl: url }, info);
       if (!parseDataUrl(res.dataUrl)) throw new Error("Invalid background image");
+      if (hit) cached.profile.prefetchHits = (cached.profile.prefetchHits || 0) + 1;
       return res.dataUrl;
     } catch (err) {
       if (err?.name === "AbortError" || signal?.aborted) throw err;
@@ -1192,9 +1296,13 @@ async function fetchTargetBaseSource(target, options) {
   const img = target.el;
   if (loadedPageUrl(img)) {
     const canvas = cleanPageCanvas(img);
-    if (canvas) return canvas;
+    if (canvas) {
+      countNetwork(options.diagnostic?.imageInfo?.profile, "gnCanvas");
+      return canvas;
+    }
   }
-  return options.loadImageElement(await fetchChapterImage(target, options));
+  const dataUrl = await fetchChapterImage(target, options);
+  return observeImageDecode(options.diagnostic?.imageInfo?.profile, options.loadImageElement(dataUrl));
 }
 
 export function parseDataUrl(dataUrl) {
@@ -1370,7 +1478,7 @@ export function createChapterDownloader({
     }
   }
 
-  async function translateWithRetries(entries, { useLlm, from, to, signal }) {
+  async function translateWithRetries(entries, { useLlm, from, to, signal, diagnostic, pipeline }) {
     let attempt = 0;
     while (true) {
       if (signal?.aborted) throw abortError();
@@ -1383,19 +1491,114 @@ export function createChapterDownloader({
             signal,
           });
         }
-        return await translateTexts(entries, { from, to, signal });
+        return await translateTexts(entries, { from, to, signal, diagnostic });
       } catch (err) {
         if (err?.name === "AbortError") throw err;
         const rateLimited = isRateLimitError(err);
         if (!rateLimited || attempt >= MAX_TRANSLATE_RETRIES) throw err;
+        pipeline?.stopReaderWatch();
+        diagnostic?.retry(err, true);
         const delayMs = computeBackoffDelayMs(attempt, { isRateLimit: true });
         attempt += 1;
+        diagnostic?.mark(useLlm ? "retry" : "backoff");
         await sleepWithAbort(delayMs, signal);
+        diagnostic?.mark(useLlm ? "llm" : "local");
       }
     }
   }
 
+  async function recognizePage(rawSource, url, settings, signal, profile, lookaheadStats, googleConcurrent = false, previousGoogleLamaId) {
+    const deep = lookaheadStats ?? profile.deep;
+    const inputStart = deep && performance.now();
+    const baseCanvas = normalizeToCanvas(rawSource);
+    const scaled = downscale(baseCanvas);
+    elapsedMetric(deep, "input", inputStart);
+    const encodeStart = deep && performance.now();
+
+    let dataUrl = null;
+    try {
+      dataUrl = toDataUrl(scaled);
+    } catch {
+      dataUrl = null;
+    }
+    elapsedMetric(deep, "inputEncode", encodeStart);
+
+    const from = settings[PREFERENCE_KEY.FROM_LANG];
+    const bubblesOnly = Boolean(settings[PREFERENCE_KEY.BUBBLES_ONLY]);
+    const aiInpainting = settings[PREFERENCE_KEY.AI_INPAINTING] !== false;
+
+    const roundStart = deep && performance.now();
+    const ocrRes = await timed(profile, "ocr", () => raceWithAbort(
+      sendBackgroundMessage(MESSAGE.OFFSCREEN_OCR, {
+        dataUrl,
+        imageUrl: dataUrl ? undefined : url,
+        width: scaled.width,
+        height: scaled.height,
+        sourceLang: from,
+        bubblesOnly,
+        aiInpainting,
+        progressiveAiInpaint: true,
+        deepProfile: Boolean(deep),
+        ...(googleConcurrent ? { googleConcurrent, previousGoogleLamaId } : {}),
+      }),
+      signal,
+    ));
+    const ocr = ocrRes.result;
+    if (deep && ocr?.deep) {
+      const gateWait = ocr.googleConcurrency?.wait || 0;
+      // Waiting for the prior crop to start is neither OCR nor messaging.
+      if (gateWait) profile.ocr = Math.max(0, profile.ocr - gateWait);
+      const overhead = performance.now() - roundStart - ocr.deep.ocrWork - ocr.deep.queue - gateWait;
+      addMetric(deep, "bridge", Math.max(0, overhead));
+      mergeDeep(deep, ocr.deep);
+      if (lookaheadStats) addMetric(deep, "aheadPages");
+    }
+    return {
+      baseCanvas, ocr,
+      width: ocr?.sourceWidth || scaled.width,
+      height: ocr?.sourceHeight || scaled.height,
+    };
+  }
+
+  function requestRefinement(ocr, profile) {
+    // Keep only the outcome in the next slot, never the previous page image.
+    const job = ocr.googleLamaId ? (ocr.googleJobStats = {}) : null;
+    return ocr.inpaintJobId
+      ? sendBackgroundMessage(MESSAGE.OFFSCREEN_INPAINT_REFINE, {
+          inpaintJobId: ocr.inpaintJobId,
+        })
+          .then((res) => {
+            mergeDeep(profile.deep, res?.lamaDeep);
+            if (job) {
+              if (res?.googleLamaFailed) job.miss = "gtLamaError";
+              else if (res?.googleEmptyMask) job.miss = "gtEmptyMask";
+              else if (res?.lamaDeep?.lamaCrops) job.miss = "gtLamaEnded";
+              else if (res?.lamaDeep) job.miss = "gtNoCrop";
+            }
+            if (res?.googleLamaFailed) profile.googleSerial = 1;
+            if (res?.lamaMs) profile.lama = (profile.lama || 0) + res.lamaMs;
+            return res?.inpaintDataUrl || null;
+          })
+          .catch(() => {
+            if (job) {
+              job.miss = "gtLamaError";
+              profile.googleSerial = 1;
+            }
+            return null;
+          })
+      : null;
+  }
+
   async function processSinglePage({
+    pipeline,
+    googlePipeline,
+    diagnostic,
+    incoming,
+    outgoing,
+    prepared,
+    profile,
+    prefetchNext,
+    translationPacer,
     target,
     pageIndex,
     settings,
@@ -1437,7 +1640,7 @@ export function createChapterDownloader({
         activeEntries = restoredIndices?.size
           ? entries.filter((_, idx) => !restoredIndices.has(idx))
           : entries;
-        baseSource = await fetchTargetBaseSource(target, { fetchCleanBaseImage, loadImageElement, signal });
+        baseSource = await timed(profile, "image", () => fetchTargetBaseSource(target, { fetchCleanBaseImage, loadImageElement, signal, diagnostic }));
         inpaintSource = inpaintDataUrl ? await loadImageElement(inpaintDataUrl) : null;
         if (inpaintSource && restoredIndices?.size) {
           inpaintSource = buildPunchedInpaintCanvas(
@@ -1452,7 +1655,7 @@ export function createChapterDownloader({
         sourceHeight = metaH;
       } else if (existing.hasBubbles === false) {
         // Case B: Overlay finished with zero detected bubbles; bake clean image directly.
-        const rawSource = await fetchTargetBaseSource(target, { fetchCleanBaseImage, loadImageElement, signal });
+        const rawSource = await timed(profile, "image", () => fetchTargetBaseSource(target, { fetchCleanBaseImage, loadImageElement, signal, diagnostic }));
         const baseCanvas = normalizeToCanvas(rawSource);
         const scaled = downscale(baseCanvas);
         baseSource = baseCanvas;
@@ -1463,57 +1666,46 @@ export function createChapterDownloader({
       }
     }
 
+    if (baseSource && outgoing) outgoing.reason = "missOverlay";
+    if (baseSource && existing?.renderMeta) diagnostic?.add?.("gtOverlay");
     if (!baseSource) {
-      const rawSource = await fetchTargetBaseSource(target, { fetchCleanBaseImage, loadImageElement, signal });
-      if (signal?.aborted) throw abortError();
-
-      const baseCanvas = normalizeToCanvas(rawSource);
-      const scaled = downscale(baseCanvas);
-      baseSource = baseCanvas;
-
-      let dataUrl = null;
-      try {
-        dataUrl = toDataUrl(scaled);
-      } catch {
-        dataUrl = null;
+      let page;
+      if (signal.aborted) throw abortError();
+      if (prepared && target.prefetched?.url === liveImageUrl(target)) {
+        page = prepared;
+        delete target.prefetched;
+        profile.prefetchHits = (profile.prefetchHits || 0) + 1;
+        if (googlePipeline) profile.googleUsed = (profile.googleUsed || 0) + 1;
+        else incoming.used = true;
+      } else {
+        if (prepared) await prepared.refinePromise;
+        const rawSource = await timed(profile, "image", () => fetchTargetBaseSource(target, { fetchCleanBaseImage, loadImageElement, signal, diagnostic }));
+        if (signal.aborted) throw abortError();
+        prefetchNext?.();
+        diagnostic?.mark("ocr");
+        page = await recognizePage(rawSource, target.url, settings, signal, profile, undefined, Boolean(googlePipeline));
+        splitOcr(profile, page.ocr?.timings);
       }
-
-      const from = settings[PREFERENCE_KEY.FROM_LANG];
-      const to = settings[PREFERENCE_KEY.TO_LANG];
-      const useLlm = (settings[PREFERENCE_KEY.ENGINE_MODE] || "local") === "byok";
-      const bubblesOnly = Boolean(settings[PREFERENCE_KEY.BUBBLES_ONLY]);
-      const aiInpainting = settings[PREFERENCE_KEY.AI_INPAINTING] !== false;
-
-      const ocrRes = await raceWithAbort(
-        sendBackgroundMessage(MESSAGE.OFFSCREEN_OCR, {
-          dataUrl,
-          imageUrl: dataUrl ? undefined : target.url,
-          width: scaled.width,
-          height: scaled.height,
-          sourceLang: from,
-          bubblesOnly,
-          aiInpainting,
-          progressiveAiInpaint: true,
-        }),
-        signal,
-      );
-      const ocr = ocrRes.result;
-      if (signal?.aborted) throw abortError();
-
-      sourceWidth = ocr?.sourceWidth || scaled.width;
-      sourceHeight = ocr?.sourceHeight || scaled.height;
+      if (signal.aborted) throw abortError();
+      prefetchNext?.();
+      const { ocr } = page;
+      diagnostic?.observeOcr?.(ocr);
+      baseSource = page.baseCanvas;
+      sourceWidth = page.width;
+      sourceHeight = page.height;
 
       if (ocr?.bubbles?.length) {
         usedNetworkOcr = true;
-        const refinePromise = ocr.inpaintJobId
-          ? sendBackgroundMessage(MESSAGE.OFFSCREEN_INPAINT_REFINE, {
-              inpaintJobId: ocr.inpaintJobId,
-            })
-              .then((res) => res?.inpaintDataUrl || null)
-              .catch(() => null)
-          : null;
-
-        const translated = await translateWithRetries(ocr.bubbles, { useLlm, from, to, signal });
+        const from = settings[PREFERENCE_KEY.FROM_LANG];
+        const to = settings[PREFERENCE_KEY.TO_LANG];
+        const useLlm = settings[PREFERENCE_KEY.ENGINE_MODE] === "byok";
+        const refinePromise = page.refinePromise ?? requestRefinement(ocr, profile);
+        googlePipeline?.start(refinePromise, ocr.googleLamaId, ocr.googleJobStats);
+        await translationPacer?.start(useLlm ? DOWNLOAD_PACE_LLM_MS : DOWNLOAD_PACE_LOCAL_MS);
+        diagnostic?.mark(useLlm ? "llm" : "local");
+        const translate = () => timed(profile, useLlm ? "llm" : "local", () =>
+          translateWithRetries(ocr.bubbles, { useLlm, from, to, signal, diagnostic, pipeline }));
+        const translated = await (pipeline ? pipeline.translate(refinePromise, translate, outgoing, prefetchNext) : translate());
         if (signal?.aborted) throw abortError();
 
         if (useLlm && translated.length) {
@@ -1523,20 +1715,30 @@ export function createChapterDownloader({
           if (pagePairs.length) setChapterContext(pagePairs.slice(-6));
         }
 
-        const refinedUrl = refinePromise ? await raceWithAbort(refinePromise, signal) : null;
+        diagnostic?.mark("lama");
+        const refinedUrl = refinePromise ? await timed(profile, "refine", () => raceWithAbort(refinePromise, signal)) : null;
         const finalInpaintUrl = refinedUrl || ocr.inpaintDataUrl || null;
+        const inpaintDecodeStart = profile.deep && performance.now();
         inpaintSource = finalInpaintUrl ? await loadImageElement(finalInpaintUrl) : null;
+        elapsedMetric(profile.deep, "inpaintDecode", inpaintDecodeStart);
         activeEntries = translated;
       } else {
+        if (outgoing) outgoing.reason = "missTextless";
+        googlePipeline?.start(null);
         activeEntries = [];
         inpaintSource = null;
       }
     }
 
     if (signal?.aborted) throw abortError();
+    diagnostic?.mark("render");
     // FontFaceSet.ready also waits for the host's layout and unrelated fonts.
     const fontKey = settings?.[PREFERENCE_KEY.FONT_FAMILY];
-    if (activeEntries.length) await raceWithAbort(ensureFontsLoaded(fontKey), signal);
+    if (activeEntries.length) {
+      const fontStart = profile.deep && performance.now();
+      await raceWithAbort(ensureFontsLoaded(fontKey), signal);
+      elapsedMetric(profile.deep, "fonts", fontStart);
+    }
     const fontFamily = resolveFontFamily(fontKey);
     const fontSizeOverride = settings?.[PREFERENCE_KEY.FONT_SIZE];
     const maxDim = Math.max(sourceWidth, sourceHeight);
@@ -1544,7 +1746,9 @@ export function createChapterDownloader({
     const outWidth = Math.max(1, Math.round(sourceWidth * clampScale));
     const outHeight = Math.max(1, Math.round(sourceHeight * clampScale));
 
+    const renderStart = performance.now();
     const blob = await renderTranslatedImageBlob(baseSource, inpaintSource, activeEntries, {
+      deep: profile.deep,
       sourceWidth,
       sourceHeight,
       fontFamily,
@@ -1554,7 +1758,10 @@ export function createChapterDownloader({
     });
     if (signal?.aborted) throw abortError();
 
+    const encodeStart = profile.deep && performance.now();
     const { base64: blobBase64, mimeType } = await blobToBase64(blob);
+    recordRender(profile.deep, renderStart, encodeStart, blob);
+    profile.render = (profile.render || 0) + (performance.now() - renderStart);
     let coverBase64 = null;
     let coverMimeType = null;
     if (pageIndex === 0) {
@@ -1597,18 +1804,21 @@ export function createChapterDownloader({
   }
 
   async function processOriginalPage({
+    profile,
+    prefetchNext,
     target,
     pageIndex,
     signal,
     officialCoverPromise = null,
   }) {
     if (signal?.aborted) throw abortError();
-    const raw = await fetchOriginalPageData(target, {
+    const raw = await timed(profile, "image", () => fetchOriginalPageData(target, {
       fetchCleanBaseImage,
       loadImageElement,
       signal,
-    });
+    }));
     if (signal?.aborted) throw abortError();
+    prefetchNext?.();
 
     let decodedImg = raw.decodedImg;
     let outWidth =
@@ -1692,9 +1902,10 @@ export function createChapterDownloader({
     const { signal } = controller;
     lastError = "";
 
+    const profile = {};
     const emitProgress = (payload) => {
       onStateChange(payload);
-      onProgress?.(payload);
+      onProgress?.({ ...payload, profile: { ...profile, ...(profile.deep && { deep: { ...profile.deep } }) } });
     };
 
     const onBeforeUnload = (event) => {
@@ -1708,6 +1919,7 @@ export function createChapterDownloader({
     const run = async () => {
       const resolvedMode = resolveMode(mode);
       const isOriginal = resolvedMode === "original";
+      if (silentUnload && !isOriginal) profile.deep = {};
       const settings = isOriginal ? null : { ...await getSettings() };
       if (settings && targetLanguage) settings[PREFERENCE_KEY.TO_LANG] = targetLanguage;
       const fromLang = isOriginal ? "" : settings?.[PREFERENCE_KEY.FROM_LANG] || "auto";
@@ -1726,6 +1938,9 @@ export function createChapterDownloader({
       let finalStatus = "idle";
       let errorCode = "";
       let recoveryPage = 0;
+      let pipeline = null;
+      let googlePipeline = null;
+      let diagnostic;
       const unresolved = [];
       let aborted = false;
       let libraryStats = { chapterCount: 0, totalBytes: 0 };
@@ -1748,6 +1963,7 @@ export function createChapterDownloader({
 
         totalPages = expectedPages;
         const firstMissing = computeMissingPageIndices(expectedPages, savedIndices)[0] || 0;
+        const discoveryStart = performance.now();
         const numberedPages = silentUnload ? await mangaFirePageCount(signal) : 0;
         const targetsByNumber = numberedPages ? Array(numberedPages).fill(null) : null;
         let targets = targetsByNumber || await resumeReaderTargets(expectedPages, savedIndices, signal, manifest);
@@ -1811,6 +2027,7 @@ export function createChapterDownloader({
             if (targets.length) break;
           }
         }
+        profile.discovery = performance.now() - discoveryStart;
         if (targets.length < expectedPages) {
           totalPages = expectedPages;
           throw new Error(`Reader found only ${targets.length}/${expectedPages} pages. Retry when the chapter has loaded.`);
@@ -1884,14 +2101,80 @@ export function createChapterDownloader({
 
         let firstImageError = "";
         let consecutiveMisses = 0;
+        const imagePacer = silentUnload ? createPagePacer(profile, signal) : null;
+        const translationPacer = silentUnload ? createPagePacer(profile, signal) : null;
+        const google = !isOriginal && (settings?.[PREFERENCE_KEY.ENGINE_MODE] || "local") === "local";
+        const prefetch = numberedPages ? createReaderPrefetch(profile, signal, imagePacer, isOriginal, google) : null;
+        if (useLlm && prefetch) {
+          pipeline = createLlmOcrPipeline({
+            profile, signal, peek: prefetch.peek,
+            prepare: async (dataUrl, url, timings, canStartOcr) => {
+              if (!parseDataUrl(dataUrl)) throw new Error("Invalid prefetched image");
+              const source = await raceWithAbort(loadImageElement(dataUrl), signal);
+              if (signal.aborted) throw abortError();
+              if (!canStartOcr()) return null;
+              const page = await recognizePage(source, url, settings, signal, timings, profile.deep);
+              if (!page.ocr || signal.aborted) throw new Error("Lookahead OCR unavailable");
+              page.refinePromise = requestRefinement(page.ocr, profile);
+              return page;
+            },
+          });
+        }
+        if (prefetch && google) {
+          googlePipeline = createGoogleOcrPipeline({
+            profile, signal, peek: prefetch.peek,
+            decode: dataUrl => {
+              if (!parseDataUrl(dataUrl)) throw new Error("Invalid prefetched image");
+              return raceWithAbort(observeImageDecode(profile, loadImageElement(dataUrl)), signal);
+            },
+            recognize: (source, url, timings, previousId) =>
+              recognizePage(source, url, settings, signal, timings, profile.deep, true, previousId),
+            refine: ocr => requestRefinement(ocr, profile),
+          });
+        }
         const PAGE_MAX_RETRIES = 2;
+        let outgoing;
         for (let pos = 0; pos < missingIndices.length; pos += 1) {
           if (signal.aborted) throw abortError();
+          const incoming = outgoing;
+          outgoing = pipeline && pos + 1 < missingIndices.length ? {} : undefined;
           const pageIndex = missingIndices[pos];
+          if (pipeline) {
+            diagnostic?.finish();
+            diagnostic = startLlmPage(profile, pageIndex + 1, totalPages);
+          } else if (googlePipeline) {
+            diagnostic?.finish();
+            diagnostic = startGooglePage(profile, pageIndex + 1, totalPages, undefined, phase => {
+              if (signal.aborted) return;
+              onProgress?.({
+                phase, completedPages: savedCount, pageCount: totalPages,
+                profile: { ...profile, deep: { ...profile.deep } },
+              });
+            });
+          }
           let target = numberedPages
-            ? await loadMangaFirePage(pageIndex + 1, numberedPages, signal)
+            ? await timed(profile, "reader", () => loadMangaFirePage(pageIndex + 1, numberedPages, signal))
             : targets[pageIndex];
+          diagnostic?.mark("image");
+          let prefetched = await prefetch?.take(pageIndex, target);
+          diagnostic?.mark("wait");
+          let prepared = pipeline && await pipeline.take(pageIndex, target?.prefetched?.url);
+          if (googlePipeline) {
+            prepared = await raceWithAbort(googlePipeline.take(pageIndex, target?.prefetched?.url), signal);
+          }
+          diagnostic?.mark("reader");
+          if (prepared && incoming) incoming.reason = "missStale";
+          if (signal.aborted) throw abortError();
+          // A reader can recycle the slot during image fetch or lookahead OCR.
+          if (numberedPages && target && (!target.el.isConnected ||
+              (target.el.alt && target.el.alt !== `Page ${pageIndex + 1}`))) {
+            if (prepared) await prepared.refinePromise;
+            prepared = null;
+            target = await timed(profile, "reader", () => loadMangaFirePage(pageIndex + 1, numberedPages, signal));
+            prefetched = false;
+          }
           if (!target) {
+            if (outgoing) outgoing.reason = "missSkipped";
             unresolved.push(pageIndex + 1);
             recoveryPage ||= pageIndex + 1;
             if (numberedPages && ++consecutiveMisses >= 2) {
@@ -1917,20 +2200,40 @@ export function createChapterDownloader({
             }
           }
 
+          if (!prefetched) await imagePacer?.start(DOWNLOAD_PACE_LOCAL_MS);
+          const prefetchNext = prefetch
+            ? () => {
+                const reason = prefetch.start(missingIndices[pos + 1], target.url);
+                if (outgoing) outgoing.prefetch = reason;
+              }
+            : null;
           let usedNetworkOcr = false;
           let saveRes = null;
           let pageErr = null;
+          const contextBeforePage = pipeline ? getChapterContext() : null;
           for (let attempt = 0; attempt <= PAGE_MAX_RETRIES; attempt += 1) {
             if (signal.aborted) throw abortError();
             try {
+              diagnostic?.mark("image");
               const processed = isOriginal
                 ? await processOriginalPage({
+                    profile,
+                    prefetchNext,
                     target,
                     pageIndex,
                     signal,
                     officialCoverPromise: pageIndex === 0 ? officialCoverPromise : null,
                   })
                 : await processSinglePage({
+                    pipeline,
+                    googlePipeline: attempt === 0 ? googlePipeline : null,
+                    diagnostic,
+                    incoming,
+                    outgoing,
+                    prepared,
+                    profile,
+                    prefetchNext,
+                    translationPacer,
                     target,
                     pageIndex,
                     settings,
@@ -1940,14 +2243,32 @@ export function createChapterDownloader({
               if (signal.aborted) throw abortError();
               usedNetworkOcr = processed.usedNetworkOcr;
 
-              saveRes = await sendBackgroundMessage(MESSAGE.CHAPTER_DB_SAVE_PAGE, {
+              diagnostic?.mark("save");
+              saveRes = await timed(profile, "save", () => sendBackgroundMessage(MESSAGE.CHAPTER_DB_SAVE_PAGE, {
                 chapterId,
                 ...processed.pagePayload,
-              });
+              }));
               pageErr = null;
               break;
             } catch (err) {
               if (err?.name === "AbortError" || signal.aborted) throw err;
+              if (googlePipeline) {
+                if (!err.imageRetriesExhausted && attempt < PAGE_MAX_RETRIES) diagnostic.pageRetry();
+                diagnostic.mark("drain");
+                await raceWithAbort(googlePipeline.drain(), signal);
+                prepared = null;
+              }
+              if (pipeline) {
+                // Retry with the preceding page's context even after a render/save failure.
+                setChapterContext(contextBeforePage);
+                if (!err.imageRetriesExhausted && attempt < PAGE_MAX_RETRIES) {
+                  diagnostic.retry(err, isRateLimitError(err));
+                }
+                diagnostic.mark("drain");
+                await raceWithAbort(pipeline.suspend(), signal);
+                if (outgoing) outgoing.reason = "missRetry";
+                prepared = null;
+              }
               pageErr = err;
               if (fastResume && err.imageRetriesExhausted && !target.el && attempt < PAGE_MAX_RETRIES) {
                 const refreshed = await resumeReaderTargets(totalPages, savedIndices, signal, null);
@@ -1960,7 +2281,8 @@ export function createChapterDownloader({
               const waitMs = isRateLimitError(err)
                 ? 3000 * (attempt + 1)
                 : 1000 * (attempt + 1);
-              await sleepWithAbort(waitMs, signal);
+              diagnostic?.mark("retry");
+              await timed(profile, "retry", () => sleepWithAbort(waitMs, signal));
             }
           }
           if (pageErr) {
@@ -1975,6 +2297,11 @@ export function createChapterDownloader({
             );
           }
 
+          pipeline?.resume();
+          diagnostic?.finish();
+          profile.tabPages = (profile.tabPages || 0) + 1;
+          if (googlePipeline) profile.googlePages = (profile.googlePages || 0) + 1;
+          recordLookahead(profile, incoming);
           savedCount = Number(saveRes?.chapter?.completedPages) || savedCount + 1;
           totalBytes = Number(saveRes?.chapter?.totalBytes) || totalBytes;
           if (saveRes?.stats) {
@@ -1996,9 +2323,9 @@ export function createChapterDownloader({
             libraryBytes: libraryStats.totalBytes,
           });
 
-          if (pos + 1 < missingIndices.length) {
+          if (!silentUnload && pos + 1 < missingIndices.length) {
             const paceMs = usedNetworkOcr && useLlm ? DOWNLOAD_PACE_LLM_MS : DOWNLOAD_PACE_LOCAL_MS;
-            await sleepWithAbort(paceMs, signal);
+            await timed(profile, "pace", () => sleepWithAbort(paceMs, signal));
           }
         }
 
@@ -2017,6 +2344,7 @@ export function createChapterDownloader({
         });
         finalStatus = "complete";
       } catch (err) {
+        diagnostic?.finish();
         const isAbort = signal.aborted || err?.name === "AbortError";
         aborted = isAbort;
         const errorText = isAbort ? "" : String(err?.message || t("offlineDownloadFailed"));
@@ -2043,6 +2371,8 @@ export function createChapterDownloader({
           lastError = errorText;
         }
       } finally {
+        if (pipeline) await pipeline.disable();
+        if (googlePipeline) await googlePipeline.drain();
         if (!silentUnload) {
           window.removeEventListener("beforeunload", onBeforeUnload);
         }
@@ -2052,6 +2382,7 @@ export function createChapterDownloader({
       }
 
       return {
+        profile,
         ok: finalStatus === "complete" && !lastError,
         status: finalStatus,
         mode: resolvedMode,

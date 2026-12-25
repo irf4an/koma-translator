@@ -358,7 +358,23 @@ export function extractMarkedSegments(joinedOutput, expectedCount) {
   return out;
 }
 
-async function fetchTranslateJson(url, { method = "GET", body = null, signal } = {}) {
+function fetchTranslateJson(url, options, diagnostic) {
+  if (!diagnostic) return sendTranslateJson(url, options);
+  const endpoint = String(url).split("?")[0];
+  const route = endpoint === MYMEMORY_ENDPOINT ? "gtMemory"
+    : endpoint === ALT_SINGLE_ENDPOINT ? "gtAlt"
+    : endpoint === ENDPOINT ? "gtBatch"
+    : options.method === "POST" ? "gtContext" : "gtSingle";
+  // A one-text batch is the primary route. Multi-text batches follow a
+  // contextual attempt, and single/alternate/MyMemory routes are fallbacks.
+  if (route !== "gtContext" && (route !== "gtBatch" || url.searchParams.getAll("q").length > 1)) {
+    diagnostic.add("gtFallback");
+  }
+  return diagnostic.request(route, trace => sendTranslateJson(url, options, trace),
+    route === "gtBatch" ? url.searchParams.getAll("q").length : 0);
+}
+
+async function sendTranslateJson(url, { method = "GET", body = null, signal } = {}, trace) {
   if (signal?.aborted) throw new DOMException("aborted", "AbortError");
   const canUseBackground =
     typeof chrome !== "undefined" &&
@@ -366,6 +382,7 @@ async function fetchTranslateJson(url, { method = "GET", body = null, signal } =
     Boolean(chrome?.runtime?.id);
 
   if (canUseBackground) {
+    if (trace) trace.stage = "bridge";
     const res = await new Promise((resolve, reject) => {
       const onAbort = () => reject(new DOMException("aborted", "AbortError"));
       signal?.addEventListener("abort", onAbort, { once: true });
@@ -374,6 +391,7 @@ async function fetchTranslateJson(url, { method = "GET", body = null, signal } =
           target: "background",
           type: MESSAGE.TRANSLATE_FETCH,
           payload: {
+            ...(trace ? { googleDiagnostics: true } : {}),
             url: String(url),
             method,
             body: body != null ? String(body) : null,
@@ -384,7 +402,8 @@ async function fetchTranslateJson(url, { method = "GET", body = null, signal } =
           if (chrome.runtime.lastError) {
             reject(new Error(chrome.runtime.lastError.message));
           } else {
-            resolve(response || { ok: false, error: "No response from background translate" });
+            resolve(response || { ok: false, error: "No response from background translate",
+              ...(trace ? { googleError: "missing" } : {}) });
           }
         },
       );
@@ -395,11 +414,18 @@ async function fetchTranslateJson(url, { method = "GET", body = null, signal } =
 
   const init = { method, credentials: "omit", signal };
   if (method === "POST" && body != null) init.body = body;
+  if (trace) trace.stage = "network";
+  const start = trace && performance.now();
   const response = await fetch(url, init);
   if (!response.ok) {
     return { ok: false, status: response.status, error: `Translate HTTP ${response.status}` };
   }
-  return { ok: true, status: response.status, json: await response.json() };
+  if (trace) trace.stage = "body";
+  const headersAt = trace && performance.now();
+  const json = await response.json();
+  return { ok: true, status: response.status, json,
+    ...(trace && { googleTiming: { headers: headersAt - start, body: performance.now() - headersAt } }),
+  };
 }
 
 function toMyMemoryLang(code, fallback = "en") {
@@ -408,8 +434,9 @@ function toMyMemoryLang(code, fallback = "en") {
   return api;
 }
 
-async function translateWithMyMemory(texts, { from, to, signal }) {
+async function translateWithMyMemory(texts, { from, to, signal, diagnostic }) {
   if (Date.now() < myMemoryCooldownUntil) {
+    diagnostic?.add("gtCooldown");
     throw new Error("Translate HTTP 429 (MyMemory cooldown)");
   }
   const sl = toMyMemoryLang(from, "en");
@@ -424,7 +451,7 @@ async function translateWithMyMemory(texts, { from, to, signal }) {
     const url = new URL(MYMEMORY_ENDPOINT);
     url.searchParams.set("q", q);
     url.searchParams.set("langpair", langpair);
-    const res = await fetchTranslateJson(url, { signal });
+    const res = await fetchTranslateJson(url, { signal }, diagnostic);
     if (!res.ok) {
       if (res.status === 429) myMemoryCooldownUntil = Date.now() + MYMEMORY_COOLDOWN_MS;
       throw new Error(res.error || `Translate HTTP ${res.status || 0}`);
@@ -432,6 +459,7 @@ async function translateWithMyMemory(texts, { from, to, signal }) {
     const payload = res.json;
     const status = Number(payload?.responseStatus || 200);
     if (payload?.quotaFinished || status === 429) {
+      diagnostic?.add("gtQuota");
       myMemoryCooldownUntil = Date.now() + MYMEMORY_COOLDOWN_MS;
       throw new Error("Translate HTTP 429 (MyMemory quota)");
     }
@@ -450,6 +478,7 @@ async function translateWithMyMemory(texts, { from, to, signal }) {
       const packed = buildContextualDocument(chunk);
       const joined = await queryMyMemory(packed);
       const extracted = extractMarkedSegments(joined, chunk.length);
+      if (!extracted) diagnostic?.add("gtMarkerMiss");
       if (extracted) {
         out.push(...extracted);
       } else {
@@ -474,9 +503,10 @@ async function translateWithMyMemory(texts, { from, to, signal }) {
   return out;
 }
 
-async function translateContextualAltGet(texts, { from, to, signal }) {
+async function translateContextualAltGet(texts, { from, to, signal, diagnostic }) {
   if (Date.now() < altCooldownUntil) {
-    return translateWithMyMemory(texts, { from, to, signal });
+    diagnostic?.add("gtCooldown");
+    return translateWithMyMemory(texts, { from, to, signal, diagnostic });
   }
   const sl = toApiLang(from);
   const tl = toApiLang(to);
@@ -493,7 +523,7 @@ async function translateContextualAltGet(texts, { from, to, signal }) {
       url.searchParams.set("sl", sl);
       url.searchParams.set("tl", tl);
       url.searchParams.set("q", chunk[0]);
-      const res = await fetchTranslateJson(url, { signal });
+      const res = await fetchTranslateJson(url, { signal }, diagnostic);
       if (!res.ok) {
         if (res.status === 429) altCooldownUntil = Date.now() + ALT_COOLDOWN_MS;
         throw new Error(res.error || `Translate HTTP ${res.status || 0}`);
@@ -508,13 +538,14 @@ async function translateContextualAltGet(texts, { from, to, signal }) {
       url.searchParams.set("sl", sl);
       url.searchParams.set("tl", tl);
       url.searchParams.set("q", packed);
-      const res = await fetchTranslateJson(url, { signal });
+      const res = await fetchTranslateJson(url, { signal }, diagnostic);
       if (!res.ok) {
         if (res.status === 429) altCooldownUntil = Date.now() + ALT_COOLDOWN_MS;
         throw new Error(res.error || `Translate HTTP ${res.status || 0}`);
       }
       const joined = Array.isArray(res.json?.[0]) ? res.json[0].map((seg) => seg?.[0] || "").join("") : "";
       const extracted = extractMarkedSegments(joined, chunk.length);
+      if (!extracted) diagnostic?.add("gtMarkerMiss");
       if (extracted) {
         out.push(...extracted);
       } else {
@@ -525,7 +556,7 @@ async function translateContextualAltGet(texts, { from, to, signal }) {
           singleUrl.searchParams.set("sl", sl);
           singleUrl.searchParams.set("tl", tl);
           singleUrl.searchParams.set("q", text);
-          const singleRes = await fetchTranslateJson(singleUrl, { signal });
+          const singleRes = await fetchTranslateJson(singleUrl, { signal }, diagnostic);
           if (!singleRes.ok) {
             if (singleRes.status === 429) altCooldownUntil = Date.now() + ALT_COOLDOWN_MS;
             throw new Error(singleRes.error || `Translate HTTP ${singleRes.status || 0}`);
@@ -552,25 +583,30 @@ async function translateContextualAltGet(texts, { from, to, signal }) {
   } catch (error) {
     if (error?.name === "AbortError") throw error;
     // Tier 3 non-Google fallback when both Google endpoints are rate-limited or unreachable.
-    return translateWithMyMemory(texts, { from, to, signal });
+    return translateWithMyMemory(texts, { from, to, signal, diagnostic });
   }
 }
 
-async function translateContextualGoogle(texts, { from, to, signal }) {
+async function translateContextualGoogle(texts, { from, to, signal, diagnostic }) {
   if (texts.length <= 1) return null;
   const packed = buildContextualDocument(texts);
   const sl = toApiLang(from);
   const tl = toApiLang(to);
   if (Date.now() >= gtxCooldownUntil) {
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      if (attempt > 0) await sleep(700, signal);
+      if (attempt > 0) {
+        diagnostic?.retry();
+        diagnostic?.mark("backoff");
+        await sleep(700, signal);
+        diagnostic?.mark("local");
+      }
       try {
         const body = new URLSearchParams({ client: "gtx", sl, tl, dt: "t", q: packed });
         const res = await fetchTranslateJson(SINGLE_ENDPOINT, {
           method: "POST",
           body,
           signal,
-        });
+        }, diagnostic);
         if (!res.ok) {
           if (res.status === 429) {
             gtxCooldownUntil = Date.now() + GTX_COOLDOWN_MS;
@@ -583,6 +619,7 @@ async function translateContextualGoogle(texts, { from, to, signal }) {
         const joined = Array.isArray(payload?.[0]) ? payload[0].map((seg) => seg?.[0] || "").join("") : "";
         const extracted = extractMarkedSegments(joined, texts.length);
         if (extracted) return extracted;
+        diagnostic?.add("gtMarkerMiss");
         return null;
       } catch (error) {
         if (error?.name === "AbortError") throw error;
@@ -591,8 +628,9 @@ async function translateContextualGoogle(texts, { from, to, signal }) {
   }
   // If googleapis gtx is rate-limited (HTTP 429), immediately use translate.google.com client=at GET.
   if (Date.now() < gtxCooldownUntil) {
+    diagnostic?.add("gtCooldown");
     try {
-      return await translateContextualAltGet(texts, { from, to, signal });
+      return await translateContextualAltGet(texts, { from, to, signal, diagnostic });
     } catch (error) {
       if (error?.name === "AbortError") throw error;
     }
@@ -618,7 +656,7 @@ function sleep(ms, signal) {
   });
 }
 
-async function translateSingleFallback(texts, { from, to, signal }) {
+async function translateSingleFallback(texts, { from, to, signal, diagnostic }) {
   const sl = toApiLang(from);
   const tl = toApiLang(to);
   const useAlt = Date.now() < gtxCooldownUntil;
@@ -631,11 +669,11 @@ async function translateSingleFallback(texts, { from, to, signal }) {
     url.searchParams.set("sl", sl);
     url.searchParams.set("tl", tl);
     url.searchParams.set("q", text);
-    const res = await fetchTranslateJson(url, { signal });
+    const res = await fetchTranslateJson(url, { signal }, diagnostic);
     if (!res.ok) {
       if (res.status === 429 && !useAlt) {
         gtxCooldownUntil = Date.now() + GTX_COOLDOWN_MS;
-        return translateContextualAltGet(texts, { from, to, signal });
+        return translateContextualAltGet(texts, { from, to, signal, diagnostic });
       }
       throw new Error(res.error || `Translate HTTP ${res.status || 0}`);
     }
@@ -646,9 +684,10 @@ async function translateSingleFallback(texts, { from, to, signal }) {
   return out;
 }
 
-async function translateBatch(texts, { from, to, signal }) {
+async function translateBatch(texts, { from, to, signal, diagnostic }) {
   if (Date.now() < gtxCooldownUntil) {
-    return translateContextualAltGet(texts, { from, to, signal });
+    diagnostic?.add("gtCooldown");
+    return translateContextualAltGet(texts, { from, to, signal, diagnostic });
   }
   const url = new URL(ENDPOINT);
   url.searchParams.set("client", "gtx");
@@ -658,9 +697,14 @@ async function translateBatch(texts, { from, to, signal }) {
 
   let lastError = null;
   for (let attempt = 0; attempt < 3; attempt++) {
-    if (attempt > 0) await sleep(600 * attempt * attempt, signal);
+    if (attempt > 0) {
+      diagnostic?.retry();
+      diagnostic?.mark("backoff");
+      await sleep(600 * attempt * attempt, signal);
+      diagnostic?.mark("local");
+    }
     try {
-      const res = await fetchTranslateJson(url, { signal });
+      const res = await fetchTranslateJson(url, { signal }, diagnostic);
       if (res.ok) {
         const payload = res.json;
         if (!Array.isArray(payload)) throw new Error("Unexpected translate payload");
@@ -669,7 +713,7 @@ async function translateBatch(texts, { from, to, signal }) {
       lastError = new Error(res.error || `Translate HTTP ${res.status || 0}`);
       if (res.status === 429) {
         gtxCooldownUntil = Date.now() + GTX_COOLDOWN_MS;
-        return translateContextualAltGet(texts, { from, to, signal });
+        return translateContextualAltGet(texts, { from, to, signal, diagnostic });
       }
       if (res.status && res.status < 500) break;
     } catch (error) {
@@ -679,13 +723,14 @@ async function translateBatch(texts, { from, to, signal }) {
   }
   // Fallback to single endpoint if batched translate_a/t hits rate-limit or transient error.
   try {
-    return await translateSingleFallback(texts, { from, to, signal });
+    return await translateSingleFallback(texts, { from, to, signal, diagnostic });
   } catch (fallbackError) {
     throw lastError || fallbackError;
   }
 }
 
-export async function translateTexts(entries, { from, to, signal }) {
+export async function translateTexts(entries, { from, to, signal, diagnostic }) {
+  diagnostic?.input(entries);
   const results = [];
   let batch = [];
   let chars = 0;
@@ -728,9 +773,10 @@ export async function translateTexts(entries, { from, to, signal }) {
     let fetched = [];
     if (toFetchTexts.length) {
       fetched =
-        (await translateContextualGoogle(toFetchTexts, { from: detectedSrc, to, signal })) ||
-        (await translateBatch(toFetchTexts, { from: detectedSrc, to, signal }));
+        (await translateContextualGoogle(toFetchTexts, { from: detectedSrc, to, signal, diagnostic })) ||
+        (await translateBatch(toFetchTexts, { from: detectedSrc, to, signal, diagnostic }));
     }
+    diagnostic?.add("gtSfx", batch.length - toFetchTexts.length);
     const translated = prepared.slice();
     toFetchIdx.forEach((origIdx, fIdx) => {
       translated[origIdx] = fetched[fIdx] ?? "";

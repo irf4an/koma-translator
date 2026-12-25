@@ -489,7 +489,22 @@ export function scanSeriesChaptersFromDocument(doc, pageUrl = "") {
     const id = normalizeChapterId(absUrl);
     if (!id || id === seriesUrl) continue;
 
-    const rawText = getAnchorRawText(anchor);
+    let rawText = getAnchorRawText(anchor);
+    let version;
+    if (/(^|\.)mangafire\.to$/.test(siteHost)) {
+      // MangaFire concatenates adjacent chapter, badge and volume spans.
+      const text = String(anchor.textContent || "").trim();
+      const chapter = text.match(/^ch(?:apter)?\.?\s*#?(\d+(?:\.\d+)?)/i);
+      if (chapter) {
+        const suffix = text.slice(chapter[0].length).trim();
+        const badge = suffix.match(/^(unofficial|official)\b/i);
+        if (badge || /^ch\./i.test(text)) {
+          version = badge?.[1].toLowerCase() === "official" ? "Official" : "Unofficial";
+          const detail = suffix.slice(badge?.[0].length || 0).replace(/^[\s—–-]+/, "");
+          if (badge) rawText = ["Chapter " + chapter[1], version, detail].filter(Boolean).join(" — ");
+        }
+      }
+    }
     const dataNumAttr =
       getAttr(anchor, "data-number") ||
       getAttr(anchor?.parentElement, "data-number") ||
@@ -516,9 +531,11 @@ export function scanSeriesChaptersFromDocument(doc, pageUrl = "") {
         url: absUrl,
         number: chNum,
         rawText,
+        ...(version && { version }),
         domOrder: domIndex++,
       });
     } else {
+      if (version) existing.version = version;
       if (existing.number === null && chNum !== null) existing.number = chNum;
       if (isBetterLabelCandidate(rawText, existing.rawText)) {
         existing.rawText = rawText;
@@ -558,6 +575,7 @@ export function scanSeriesChaptersFromDocument(doc, pageUrl = "") {
     id: it.id,
     url: it.url,
     number: it.number,
+    ...(it.version && { version: it.version }),
     label: formatScannedChapterLabel(it.rawText, it.number, idx),
   }));
 
@@ -596,6 +614,7 @@ export function mergeScannedChapterLists(lists = []) {
           url: ch.url,
           number: typeof ch.number === "number" && Number.isFinite(ch.number) ? ch.number : null,
           label: String(ch.label || ""),
+          ...(ch.version && { version: ch.version }),
           order: order++,
         });
       } else {
@@ -625,7 +644,7 @@ export function mergeScannedChapterLists(lists = []) {
     });
   }
 
-  return items.map(({ id, url, number, label }) => ({ id, url, number, label }));
+  return items.map(({ order, ...chapter }) => chapter);
 }
 
 function isControlDisabled(el) {

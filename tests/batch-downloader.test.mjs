@@ -1,3 +1,7 @@
+import { groupGoogleOcr } from "../src/shared/google-resource-profile.js";
+import { formatProfile, splitOcr, recordLookahead, mergeProfile } from "../src/shared/batch-profile.js";
+import { recordOcrWork, mergeDeep } from "../src/shared/deep-profile.js";
+import { startLlmPage } from "../src/shared/llm-page-profile.js";
 import assert from "node:assert/strict";
 import { isLikelySeriesPageUrl } from "../src/content/chapter-gate.js";
 import {
@@ -6,6 +10,7 @@ import {
   parseChapterRangeSelection,
   scanAllSeriesChapters,
   scanSeriesChaptersFromDocument,
+  mergeScannedChapterLists,
 } from "../src/content/series-scanner.js";
 import {
   TAB_CLOSED_ERROR_CODE,
@@ -178,6 +183,14 @@ import { setUiLang, t } from "../src/shared/i18n.js";
     [1, 2, 3],
   );
   assert.equal(res.chapters[1].label, "Chapter 2 — Breeze");
+  anchors.push(
+    makeAnchor("/read/test/en/chapter-64-a", "Ch. 64Official-Vol 8", { parent: enList }),
+    makeAnchor("/read/test/en/chapter-64-b", "Ch. 64", { parent: enList }),
+  );
+  const mixed = scanSeriesChaptersFromDocument(mockDoc, "https://mangafire.to/title/test");
+  const copies = mergeScannedChapterLists([mixed.chapters]).filter(ch => ch.number === 64);
+  assert.deepEqual(copies.map(ch => ch.version).sort(), ["Official", "Unofficial"]);
+  assert.match(copies.find(ch => ch.version === "Official").label, /Chapter 64 — Official — Vol 8/);
 }
 
 // 5. createBatchManager: sequential execution, auto-skip saved, auto-continue on fail, cancel
@@ -233,6 +246,7 @@ import { setUiLang, t } from "../src/shared/i18n.js";
               jobId,
               chapterId,
               phase: "downloading",
+              profile: { tabPages: 5, image: 200, prefetchRequests: 4, prefetchHits: 3 },
               completedPages: 5,
               pageCount: 5,
             });
@@ -242,6 +256,7 @@ import { setUiLang, t } from "../src/shared/i18n.js";
               final: true,
               ok: true,
               status: "complete",
+              profile: { tabPages: 5, image: 200, save: 15, prefetchRequests: 4, prefetchHits: 3 },
               completedPages: 5,
               pageCount: 5,
             });
@@ -278,6 +293,11 @@ import { setUiLang, t } from "../src/shared/i18n.js";
   const finalState = manager.getState();
   assert.equal(finalState.status, "done");
   assert.equal(finalState.completedCount, 2);
+  assert.equal(finalState.profile.tabPages, 10);
+  assert.equal(finalState.profile.image, 400);
+  assert.equal(finalState.profile.save, 30);
+  assert.match(formatProfile(finalState.profile, 2000), /Prefetch used  6\/8/);
+  assert.match(formatProfile(finalState.profile, 2000), /Page pacing\s+0\.00 s/);
   assert.equal(finalState.skippedCount, 1);
   assert.equal(finalState.failedCount, 1);
   assert.deepEqual(
@@ -1121,6 +1141,9 @@ for (const results of [[55, 66], [55, 55, 55, 55, 55, 55], [55, 60, 61, 66], [65
     assert.equal(formatBatchErrorText({ error: "Rate limit" }), "Rate limit");
     assert.equal(formatBatchPhase({recovery:{page:8,attempt:2,limit:5}}), "Recovering page 8 · Attempt 2/5");
     assert.equal(formatBatchPhase({phase:"verifying"}), "Verifying pages");
+    assert.equal(formatBatchPhase({phase:"google:1:ocr"}), "Page 1 · OCR");
+    assert.match(formatBatchPhase({phase:"google:1:local:16:6:http403"}), /Last error HTTP 403/);
+    assert.equal(formatBatchPhase({phase:"google:1:local:16:6"}), "Page 1 · Translation · API ×16 · Retry ×6");
     assert.equal(formatRetryFailedCta(1), "Retry 1 failed");
     assert.equal(formatRetryFailedCta(3), "Retry 3 failed");
     assert.equal(formatRetryFailedCta(0), "Retry failed");
@@ -1137,6 +1160,155 @@ for (const results of [[55, 66], [55, 55, 55, 55, 55, 55], [55, 60, 61, 66], [65
   } finally {
     setUiLang("auto");
   }
+}
+
+{
+  const profile = { tabPages: 2, ocr: 1500, llm: 2200, lama: 1800, refine: 100 };
+  splitOcr(profile, { lines: 200, bubbles: 350, recognition: 700, mask: 50 });
+  assert.equal(profile.ocr, 200);
+  const report = formatProfile(profile, 4000);
+  assert.match(report, /2\.00 s\/page/);
+  assert.match(report, /Other time\s+0\.20 s/);
+  assert.match(report, /LaMa parallel \(total\)\s+1\.80 s/);
+  assert.ok(report.indexOf("LLM translation") < report.indexOf("Text detection"));
+  assert.match(formatProfile({ headlessPages: 2, image: 5000 }, 4000), /overlap/);
+  assert.doesNotMatch(formatProfile({}, 0), /NaN|Infinity/);
+  const parallel = formatProfile({
+    tabPages: 3, llm: 4000, pipelineWait: 500, aheadPages: 2, aheadOcr: 3500, ocrOverlap: 3000,
+  }, 5000);
+  assert.match(parallel, /Other time\s+0\.50 s/);
+  assert.match(parallel, /Wait for next OCR\s+0\.50 s/);
+  assert.match(parallel, /OCR during LLM\s+3\.00 s/);
+  assert.doesNotMatch(report, /Lookahead/);
+  assert.doesNotMatch(report, /Slowest pages/);
+  const job = {};
+  for (const number of [7, 8]) {
+    const worker = {};
+    const previous = {};
+    let now = 0;
+    for (let i = 1; i <= 7; i++) {
+      const page = startLlmPage(worker, i, 21, () => now);
+      page.mark("wait");
+      now += number === 8 && i === 7 ? 60000 : i * 10;
+      page.mark("llm");
+      if (i === 7) page.retry(new Error("HTTP 503 private dialogue"));
+      now += 1500;
+      page.finish();
+      page.finish();
+      mergeProfile(job, worker, previous, { number, position: number - 6 });
+    }
+    mergeProfile(job, worker, previous, { number, position: number - 6 });
+  }
+  assert.equal(job.slowPages.length, 5);
+  assert.equal(job.retry_llm, 2);
+  assert.equal(job.maxOcrWait, 60000);
+  assert.equal(job.maxLlmRequest, 1500);
+  const slow = formatProfile(job, 100000);
+  assert.match(slow, /Ch\. 8 · Page 7\/21 · 61\.50 s/);
+  assert.match(slow, /OCR wait 60\.00 s/);
+  assert.match(slow, /LLM \(5xx\)/);
+  assert.doesNotMatch(slow, /private dialogue/);
+  const combined = {};
+  for (const pages of [20, 21]) {
+    const chapter = {};
+    const previous = {};
+    recordLookahead(chapter, undefined);
+    for (let i = 1; i < pages; i++) {
+      recordLookahead(chapter, { used: i <= 15, reason: i === 16 ? "missBoth" : "missUnmounted" });
+      mergeProfile(combined, chapter, previous);
+    }
+    mergeProfile(combined, chapter, previous);
+  }
+  const diagnostics = formatProfile(combined, 273320);
+  assert.match(diagnostics, /Eligible transitions +39/);
+  assert.match(diagnostics, /Lookahead pages used +30/);
+  assert.match(diagnostics, /Missed opportunities +9/);
+  assert.match(diagnostics, /Next image not mounted +7/);
+  assert.match(diagnostics, /Image and LaMa pending +2/);
+  assert.match(formatProfile({ missTextless: 3 }, 1000, true), /Peluang terlewat +3/);
+  const late = {}, aggregate = {}, previousWatch = {};
+  recordLookahead(late, { watched: true, late: true, used: true });
+  recordLookahead(late, { watched: true, late: true, reason: "missImage" });
+  recordLookahead(late, { watched: true, reason: "missUnmounted" });
+  mergeProfile(aggregate, late, previousWatch);
+  mergeProfile(aggregate, late, previousWatch);
+  const watchReport = formatProfile(aggregate, 3000);
+  assert.match(watchReport, /Eligible transitions +3/);
+  assert.match(watchReport, /Reader watches +3/);
+  assert.match(watchReport, /Late prefetch started +2/);
+  assert.match(watchReport, /Late lookahead used +1/);
+  assert.match(watchReport, /No late prefetch +1/);
+  assert.doesNotMatch(report, /Reader watches/);
+  const google = {}, snapshot = {};
+  const local = { googlePages: 3, googleStarted: 2, googleUsed: 2, googleOcr: 3000,
+    googleOverlap: 2500, googleWait: 500, local: 1200,
+    googleCandidates: 2, googleConcurrentPages: 1, googleLamaOverlap: 850, googleGateWait: 20, googleSerial: 1 };
+  mergeProfile(google, local, snapshot);
+  mergeProfile(google, local, snapshot);
+  const googleReport = formatProfile(google, 2000);
+  assert.match(googleReport, /Lookahead used \/ started +2\/2/);
+  assert.match(googleReport, /Concurrent OCR pages \/ candidates +1\/2/);
+  assert.match(googleReport, /OCR during LaMa inference +0\.85 s/);
+  assert.match(googleReport, /LaMa start wait +0\.02 s/);
+  assert.match(googleReport, /Workers reverted to serial +1/);
+  assert.match(googleReport, /Google lookahead wait +0\.50 s/);
+  assert.match(googleReport, /Other time +0\.30 s/);
+  assert.doesNotMatch(googleReport, /OCR during LLM|LLM pipeline/);
+  assert.doesNotMatch(report, /Google Translate pipeline/);
+}
+
+// Split page and crop cohorts independently. Replayed snapshots must not double count.
+{
+  const batch = {}, worker = { googlePages: 2, deep: {}, gtEmptyMask: 1 }, snapshot = {};
+  const a = { ocrWork: 2000, ocrPages: 1, localLines: 400, google: { regionRead: 200, regionCalls: 2 } };
+  const b = { ocrWork: 1000, ocrPages: 1, localLines: 200, google: { regionRead: 10, regionCalls: 1 } };
+  groupGoogleOcr(a, 750);
+  groupGoogleOcr(b, 0);
+  mergeDeep(worker.deep, a);
+  mergeProfile(batch, worker, snapshot);
+  mergeDeep(worker.deep, b);
+  mergeDeep(worker.deep, { parallelCrops: 1, parallelInference: 3100 });
+  mergeProfile(batch, worker, snapshot);
+  mergeProfile(batch, worker, snapshot);
+  assert.equal(batch.deep.parallelPasses, 1);
+  assert.equal(batch.deep.serialPasses, 1);
+  assert.equal(batch.deep.parallelRegionRead, 200);
+  assert.equal(batch.deep.serialRegionRead, 10);
+  const report = formatProfile(batch, 5000);
+  assert.match(report, /Region per call \(ms\) +0\.0 \/ 100\.0/);
+  assert.match(report, /Empty LaMa mask +1/);
+  assert.match(report, /1 \/ 3\.10 s \/ 3\.10 s/);
+  assert.match(formatProfile(batch, 5000, true), /Tanpa overlap/);
+  assert.doesNotMatch(report, /NaN|Infinity/);
+  assert.doesNotMatch(formatProfile({ deep: { ocrPages: 1 }, llm: 1000 }, 5000), /Google resource/);
+}
+
+// Nested work can exceed wall time. Repeated worker snapshots must be idempotent.
+{
+  const batch = { tabPages: 3, render: 500 };
+  const previous = {};
+  const pass = { ocrWork: 1200, recRuns: 6, recRun: 400 };
+  recordOcrWork(pass, { bubbles: [{}, {}], timings: { recognition: 800 } });
+  const worker = { deep: { ...pass } };
+  mergeProfile(batch, worker, previous);
+  const first = batch.deep;
+  mergeDeep(worker.deep, { ...pass, aheadPages: 1, lamaJobs: 1, lamaTime: 2200, peakLama: 2200 });
+  mergeProfile(batch, worker, previous);
+  mergeProfile(batch, worker, previous);
+  mergeProfile(batch, { deep: { ocrPages: 1, ocrWork: 300, peakOcr: 300, peakLama: 40 } });
+  assert.equal(first.ocrPages, 1);
+  assert.equal(batch.deep.ocrWork, 2700);
+  assert.equal(batch.deep.bubbleCount, 4);
+  assert.equal(batch.deep.recognition, 1600);
+  assert.equal(batch.deep.peakOcr, 1200);
+  assert.equal(batch.deep.peakLama, 2200);
+  const report = formatProfile(batch, 1000);
+  assert.match(report, /Passes \/ lookahead +3 \/ 1/);
+  assert.match(report, /Paddle rec +0\.80 s \(12 calls\)/);
+  assert.match(report, /Other time +0\.50 s/);
+  assert.match(formatProfile(batch, 1000, true), /Profil detail/);
+  assert.doesNotMatch(report, /Infinity|NaN/);
+  assert.doesNotMatch(formatProfile({ tabPages: 1 }, 1000), /Deep profile/);
 }
 
 console.log(

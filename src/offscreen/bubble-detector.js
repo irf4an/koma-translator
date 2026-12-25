@@ -1,3 +1,5 @@
+import { detectorTimer } from "../shared/google-resource-profile.js";
+import { addMetric, elapsedMetric } from "../shared/deep-profile.js";
 // On-device ONNX AI comic speech-bubble & text-region detector.
 // Uses RT-DETR (ogkalu/comic-text-and-bubble-detector, detector-v4-s_int8.onnx, Apache-2.0)
 // via onnxruntime-web WASM. Classes: 0=bubble, 1=text_bubble, 2=text_free.
@@ -230,14 +232,17 @@ export function groupAiDetections(rawDets, width, height, { bubblesOnly = false 
   return regions;
 }
 
-async function runBubbleDetectorSlice(session, ort, sourceCanvas, width, tileY, tileH) {
+async function runBubbleDetectorSlice(session, ort, sourceCanvas, width, tileY, tileH, deep) {
+  const mark = deep?.google && detectorTimer(deep.google, "bubble");
   if (!scratchCanvas) scratchCanvas = document.createElement("canvas");
   scratchCanvas.width = INPUT_SIZE;
   scratchCanvas.height = INPUT_SIZE;
   const ctx = scratchCanvas.getContext("2d", { willReadFrequently: true });
   ctx.drawImage(sourceCanvas, 0, tileY, width, tileH, 0, 0, INPUT_SIZE, INPUT_SIZE);
+  mark?.("Canvas");
   const px = ctx.getImageData(0, 0, INPUT_SIZE, INPUT_SIZE).data;
 
+  mark?.("Read");
   const plane = INPUT_SIZE * INPUT_SIZE;
   if (!inputTensorBuf) inputTensorBuf = new Float32Array(3 * plane);
   const floatData = inputTensorBuf;
@@ -254,7 +259,12 @@ async function runBubbleDetectorSlice(session, ort, sourceCanvas, width, tileY, 
     orig_target_sizes: new ort.Tensor("int64", BigInt64Array.from([BigInt(width), BigInt(tileH)]), [1, 2]),
   };
 
+  mark?.("Tensor");
+  const bubbleRunStart = deep && performance.now();
   const out = await session.run(feeds);
+  mark?.("Run");
+  elapsedMetric(deep, "bubbleRun", bubbleRunStart);
+  addMetric(deep, "bubbleRuns");
   const labels = out.labels?.data;
   const boxes = out.boxes?.data;
   const scores = out.scores?.data;
@@ -273,22 +283,25 @@ async function runBubbleDetectorSlice(session, ort, sourceCanvas, width, tileY, 
       y2: boxes[i * 4 + 3],
     });
   }
+  mark?.("Post");
   return rawDets;
 }
 
-export async function detectComicBubbles(sourceCanvas, width, height, { bubblesOnly = false } = {}) {
+export async function detectComicBubbles(sourceCanvas, width, height, { bubblesOnly = false, deep } = {}) {
+  const modelReadyStart = deep && performance.now();
   const session = await ensureBubbleDetectorReady();
+  elapsedMetric(deep, "modelReady", modelReadyStart);
   const ort = globalThis.ort;
   const tiles = planVerticalTiles(width, height);
 
   if (tiles.length === 1) {
-    const rawDets = await runBubbleDetectorSlice(session, ort, sourceCanvas, width, 0, height);
+    const rawDets = await runBubbleDetectorSlice(session, ort, sourceCanvas, width, 0, height, deep);
     return groupAiDetections(rawDets, width, height, { bubblesOnly });
   }
 
   const tiledRaw = [];
   for (const tile of tiles) {
-    const sliceDets = await runBubbleDetectorSlice(session, ort, sourceCanvas, width, tile.y, tile.h);
+    const sliceDets = await runBubbleDetectorSlice(session, ort, sourceCanvas, width, tile.y, tile.h, deep);
     for (const det of sliceDets) {
       tiledRaw.push(mapTileRawDetection(det, tile));
     }

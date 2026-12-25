@@ -1,3 +1,5 @@
+import { detectorTimer } from "../shared/google-resource-profile.js";
+import { addMetric, elapsedMetric } from "../shared/deep-profile.js";
 // Local PaddleOCR (PP-OCRv5 mobile) ONNX inference engine via onnxruntime-web.
 // Runs page-level text line detection once per page and high-accuracy SVTR/CTC recognition
 // per line inside bubble cavities detected by ocr.js, with zero cloud cost.
@@ -138,7 +140,8 @@ export async function ensurePaddleReady(sourceLang = "auto") {
   await Promise.all([ensureDetReady(), ensureRecReady(recKind)]);
 }
 
-async function detectLinesOnSlice(session, ort, sourceCanvas, width, tileY, tileH) {
+async function detectLinesOnSlice(session, ort, sourceCanvas, width, tileY, tileH, deep, type) {
+  const mark = deep?.google && detectorTimer(deep.google, type);
   const maxSide = 800;
   const probThresh = DET_PROB_THRESH;
   const scale = Math.min(maxSide / Math.max(1, width), maxSide / Math.max(1, tileH), 1);
@@ -150,8 +153,10 @@ async function detectLinesOnSlice(session, ort, sourceCanvas, width, tileY, tile
   detScratchCanvas.height = detH;
   const dctx = detScratchCanvas.getContext("2d", { willReadFrequently: true });
   dctx.drawImage(sourceCanvas, 0, tileY, width, tileH, 0, 0, detW, detH);
+  mark?.("Canvas");
   const rgba = dctx.getImageData(0, 0, detW, detH).data;
 
+  mark?.("Read");
   const area = detW * detH;
   const tensorLen = 3 * area;
   if (!detTensorBuf || detTensorBuf.length < tensorLen) {
@@ -179,7 +184,12 @@ async function detectLinesOnSlice(session, ort, sourceCanvas, width, tileY, tile
   let outputs = null;
   let prob;
   try {
+    mark?.("Tensor");
+    const detRunStart = deep && performance.now();
     outputs = await session.run({ [inputName]: inputTensor });
+    mark?.("Run");
+    elapsedMetric(deep, "detRun", detRunStart);
+    addMetric(deep, "detRuns");
     prob = new Float32Array(outputs[outputName].data);
   } finally {
     inputTensor.dispose?.();
@@ -257,21 +267,24 @@ async function detectLinesOnSlice(session, ort, sourceCanvas, width, tileY, tile
     }
   }
 
+  mark?.("Post");
   return lines;
 }
 
-export async function detectPageLines(sourceCanvas, width, height) {
+export async function detectPageLines(sourceCanvas, width, height, deep, type = "page") {
+  const modelReadyStart = deep && performance.now();
   const session = await ensureDetReady();
+  elapsedMetric(deep, "modelReady", modelReadyStart);
   const ort = globalThis.ort;
   const tiles = planVerticalTiles(width, height);
 
   if (tiles.length === 1) {
-    return detectLinesOnSlice(session, ort, sourceCanvas, width, 0, height);
+    return detectLinesOnSlice(session, ort, sourceCanvas, width, 0, height, deep, type);
   }
 
   const allLines = [];
   for (const tile of tiles) {
-    const sliceLines = await detectLinesOnSlice(session, ort, sourceCanvas, width, tile.y, tile.h);
+    const sliceLines = await detectLinesOnSlice(session, ort, sourceCanvas, width, tile.y, tile.h, deep, type);
     for (const line of sliceLines) {
       allLines.push(mapTileLineBox(line, tile));
     }
@@ -282,9 +295,11 @@ export async function detectPageLines(sourceCanvas, width, height) {
 export async function recognizeLineBox(
   sourceCanvas,
   box,
-  { invert = false, recKind = "multi", glowCore = false } = {},
+  { invert = false, recKind = "multi", glowCore = false, deep } = {},
 ) {
+  const modelReadyStart = deep && performance.now();
   const { recSess, dict, recH } = await ensureRecReady(recKind);
+  elapsedMetric(deep, "modelReady", modelReadyStart);
   const ort = globalThis.ort;
 
   const padLeft = 4;
@@ -355,7 +370,10 @@ export async function recognizeLineBox(
   let numCls = 0;
   let logits = null;
   try {
+    const recRunStart = deep && performance.now();
     outputs = await recSess.run({ [inputName]: recInput });
+    elapsedMetric(deep, "recRun", recRunStart);
+    addMetric(deep, "recRuns");
     const out = outputs[outputName];
     [, seqLen, numCls] = out.dims;
     logits = new Float32Array(out.data);
@@ -400,7 +418,7 @@ export async function recognizeLineBox(
 export async function recognizeVerticalColumnBox(
   sourceCanvas,
   box,
-  { invert = false, glowTight = false } = {},
+  { invert = false, glowTight = false, deep } = {},
 ) {
   const padX = 2;
   const padY = 2;
@@ -603,7 +621,7 @@ export async function recognizeVerticalColumnBox(
   return recognizeLineBox(
     strip,
     { x: 0, y: 0, w: strip.width, h: strip.height },
-    { invert, recKind: "multi", glowCore: invert },
+    { invert, recKind: "multi", glowCore: invert, deep },
   );
 }
 
@@ -955,7 +973,7 @@ export async function recognizeClusterWithPaddle(
   sourceCanvas,
   pageLines,
   cluster,
-  { sourceLang = "auto", claimedLines = null, pageState = null } = {},
+  { sourceLang = "auto", claimedLines = null, pageState = null, deep } = {},
 ) {
   const cx1 = cluster.x - 2;
   const cy1 = cluster.y - 2;
@@ -1048,6 +1066,7 @@ export async function recognizeClusterWithPaddle(
     for (let ci = 0; ci < vertCols.length; ci += 1) {
       const colBox = vertCols[ci];
       let res = await recognizeVerticalColumnBox(sourceCanvas, colBox, {
+        deep,
         invert: isLightOnDark,
         glowTight: false,
       });
@@ -1055,6 +1074,7 @@ export async function recognizeClusterWithPaddle(
       // On glowing/low-contrast columns, test a tighter threshold and pick the stronger CJK reading.
       if (isLightOnDark || !res.text || res.confidence < 80) {
         const alt = await recognizeVerticalColumnBox(sourceCanvas, colBox, {
+          deep,
           invert: isLightOnDark,
           glowTight: true,
         }).catch(() => null);
@@ -1213,6 +1233,7 @@ export async function recognizeClusterWithPaddle(
     const primaryRecKind =
       sourceLang === "en" || pageState?.lockedRecKind === "en" || softAutoEn ? "en" : "multi";
     let res = await recognizeLineBox(sourceCanvas, lineBox, {
+      deep,
       invert: isLightOnDark,
       recKind: primaryRecKind,
     });
@@ -1224,6 +1245,7 @@ export async function recognizeClusterWithPaddle(
         sessionLatinStreak = 0;
       } else if (/[A-Za-z]/.test(res.text)) {
         const enRes = await recognizeLineBox(sourceCanvas, lineBox, {
+          deep,
           invert: isLightOnDark,
           recKind: "en",
         }).catch(() => null);
@@ -1254,6 +1276,7 @@ export async function recognizeClusterWithPaddle(
       const enLowConf = !compactEn || res.confidence < (softAutoEn ? 78 : 82) || suspiciouslyShort;
       if (enLowConf) {
         const multiRes = await recognizeLineBox(sourceCanvas, lineBox, {
+          deep,
           invert: isLightOnDark,
           recKind: "multi",
         }).catch(() => null);

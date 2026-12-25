@@ -1,3 +1,4 @@
+import { imageFailure, measureImageStep, observeImageDecode } from "../src/shared/google-network-profile.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -7,6 +8,7 @@ import {
   computeBackoffDelayMs,
   computeMissingPageIndices,
   createChapterDownloader,
+  createPagePacer,
   extractChapterMetadata,
   extractLazyImageUrl,
   fetchChapterImage,
@@ -16,6 +18,9 @@ import {
   partitionTargetsForGridFilter,
 } from "../src/content/chapter-downloader.js";
 import { filterCardGridItems } from "../src/content/chapter-gate.js";
+import { createLlmOcrPipeline } from "../src/content/llm-ocr-pipeline.js";
+import { createGoogleLamaWindow } from "../src/offscreen/google-lama-window.js";
+import { createGoogleOcrPipeline } from "../src/content/google-ocr-pipeline.js";
 import {
   chaptersForReading,
   findAdjacentChapters,
@@ -1377,6 +1382,33 @@ const readText = (relPath) => fs.readFileSync(path.join(ROOT, relPath), "utf8");
     assert.deepEqual(clicks, [64]);
     assert.equal(saved.at(-1), 63);
     assert.ok(!phases.includes("scanning"));
+
+    // Resume with a gap. Fetch the next missing page before committing this
+    // one, without fetching page 64 again or navigating the reader.
+    const sendResume = globalThis.chrome.runtime.sendMessage;
+    const events = [];
+    globalThis.document.querySelector = selector => {
+      const number = selector.match(/alt="Page (\d+)"/)?.[1];
+      return number ? slots[Number(number) - 1] : null;
+    };
+    globalThis.chrome.runtime.sendMessage = (msg, cb) => {
+      if (msg.type === MESSAGE.FETCH_IMAGE) {
+        const index = urls.indexOf(msg.payload.imageUrl);
+        events.push("fetch:" + index);
+        if (index === 62) return setTimeout(() => originalSend(msg, cb), 135);
+      }
+      if (msg.type === MESSAGE.CHAPTER_DB_SAVE_PAGE) events.push("save:" + msg.payload.pageIndex);
+      sendResume(msg, cb);
+    };
+    saved.splice(0, saved.length, ...Array.from({ length: 65 }, (_, i) => i).filter(i => i !== 62 && i !== 64));
+    const prefetched = await retry();
+    assert.equal(prefetched.ok, true, prefetched.error);
+    assert.deepEqual(events, ["fetch:62", "fetch:64", "save:62", "save:64"]);
+    assert.deepEqual(clicks, [64]);
+    assert.equal(prefetched.profile.prefetchHits, 1);
+    assert.equal(prefetched.profile.prefetchRequests, 1);
+    assert.equal(prefetched.profile.pace ?? 0, 0);
+    globalThis.chrome.runtime.sendMessage = sendResume;
     saved.splice(0, saved.length, 0, 1);
     globalThis.document.querySelector = () => null;
     const stalled = await retry();
@@ -1397,6 +1429,364 @@ const readText = (relPath) => fs.readFileSync(path.join(ROOT, relPath), "utf8");
     globalThis.getComputedStyle = prevGetComputedStyle;
     globalThis.Node = prevNode;
   }
+}
+
+// Google can decode during LaMa, including when translation ends first.
+// OCR remains single-slot, and both stale results and failed attempts fall back.
+{
+  const controller = new AbortController();
+  const profile = {};
+  const entry = { index: 3, url: "p4", result: Promise.resolve({ dataUrl: "bytes" }) };
+  const events = [];
+  let fail = false;
+  let release;
+  const lama = new Promise(resolve => { release = resolve; });
+  const pipeline = createGoogleOcrPipeline({
+    signal: controller.signal, profile, peek: () => entry,
+    decode: async data => { events.push("decode"); return data; },
+    recognize: async (data, url, timings) => {
+      events.push("ocr");
+      assert.equal(data, "bytes");
+      assert.equal(url, "p4");
+      if (fail) throw new Error("Mock OCR failure");
+      timings.ocr = 5;
+      return { ocr: { bubbles: [] } };
+    },
+    refine: () => null,
+  });
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  pipeline.start(lama);
+  pipeline.start(lama);
+  await tick();
+  assert.deepEqual(events, ["decode"]);
+  const next = pipeline.take(3, "p4");
+  release();
+  assert.deepEqual((await next).ocr.bubbles, []);
+  assert.deepEqual(events, ["decode", "ocr"]);
+  assert.equal(profile.googleStarted, 1);
+  assert.equal(await pipeline.take(3, "p4"), null);
+  pipeline.start(null);
+  assert.equal(await pipeline.take(3, "changed"), null);
+  pipeline.start(null);
+  assert.equal(await pipeline.take(4, "p4"), null);
+  pipeline.start(null);
+  await pipeline.drain();
+  assert.equal(await pipeline.take(3, "p4"), null);
+  fail = true;
+  pipeline.start(null);
+  assert.equal(await pipeline.take(3, "p4"), null);
+  assert.equal(profile.googleFailures, 1);
+  fail = false;
+  pipeline.start(null);
+  assert.ok(await pipeline.take(3, "p4"));
+  fail = true;
+  for (let i = 0; i < 4; i++) {
+    pipeline.start(null);
+    assert.equal(await pipeline.take(3, "p4"), null);
+  }
+  assert.equal(profile.googleFailures, 4);
+  const cancelled = createGoogleOcrPipeline({
+    signal: controller.signal, profile, peek: () => entry,
+    decode: async () => controller.abort(),
+    recognize: async () => assert.fail("OCR after cancellation"),
+  });
+  cancelled.start(null);
+  assert.equal(await cancelled.take(3, "p4"), null);
+  assert.equal(profile.googleFailures, 4);
+}
+
+// A Google job can release one OCR on submission of its last crop. Fallback
+// paths with no submitted inference must still release the waiting page.
+{
+  const skipped = createGoogleLamaWindow();
+  skipped.settled();
+  await skipped.ready;
+  skipped.observeOcr(performance.now());
+  assert.equal(skipped.hadOverlap, false);
+  assert.equal(skipped.overlap(0, performance.now()), 0);
+  const window = createGoogleLamaWindow();
+  const start = performance.now();
+  let ready = false;
+  window.ready.then(() => { ready = true; });
+  await Promise.resolve();
+  assert.equal(ready, false);
+  window.submitted();
+  await window.ready;
+  assert.equal(ready, true);
+  const during = performance.now();
+  assert.equal(window.overlap(during, during + 5), 5);
+  window.settled();
+  const after = performance.now();
+  assert.equal(window.overlap(after, after + 10), 0);
+  assert.ok(window.overlap(start, after) <= after - start);
+}
+
+{
+  const profile = {};
+  const calls = [];
+  const entry = { index: 1, url: "next", result: Promise.resolve({ dataUrl: "bytes" }) };
+  const pipeline = createGoogleOcrPipeline({
+    profile, signal: new AbortController().signal, peek: () => entry,
+    decode: async value => value,
+    recognize: async (_, url, timings, id) => {
+      calls.push(id);
+      if (id === "broken") throw new Error("Concurrent OCR failed");
+      timings.ocr = 100;
+      return { ocr: id ? { googleConcurrency: { wait: 10, overlap: 75 } } : {} };
+    },
+    refine: () => null,
+  });
+  let done;
+  const lama = new Promise(r => { done = r; });
+  pipeline.start(lama, "first");
+  pipeline.start(lama, "duplicate");
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(calls, ["first"]);
+  done();
+  assert.ok(await pipeline.take(1, "next"));
+  assert.equal(profile.googleLamaOverlap, 75);
+  assert.equal(profile.googleGateWait, 10);
+  assert.equal(profile.googleConcurrentPages, 1);
+  pipeline.start(lama, "broken");
+  assert.equal(await pipeline.take(1, "next"), null);
+  assert.equal(profile.googleSerial, 1);
+  const retry = new Promise(r => { done = r; });
+  pipeline.start(retry, "serial");
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(calls, ["first", "broken"]);
+  done();
+  assert.ok(await pipeline.take(1, "next"));
+  assert.deepEqual(calls, ["first", "broken", undefined]);
+  assert.equal(profile.googleCandidates, 2);
+  assert.equal(profile.gtPrepFailed, 1);
+  const stats = {};
+  const empty = createGoogleOcrPipeline({
+    profile: stats, signal: new AbortController().signal, peek: () => entry,
+    decode: async value => value, recognize: async () => ({ ocr: {} }), refine: () => null,
+  });
+  const info = {};
+  empty.start(lama, "empty", info);
+  info.miss = "gtEmptyMask";
+  await empty.take(1, "next");
+  await empty.drain();
+  assert.equal(stats.gtEmptyMask, 1);
+  empty.start(lama, "late", { miss: "gtLamaEnded" });
+  await empty.drain();
+  assert.equal(stats.gtLamaEnded, 1);
+}
+
+// Only a prefetched page can enter OCR, after the previous LaMa and before
+// translation completes. Do not let failed speculative work reject the translation.
+{
+  const controller = new AbortController();
+  const profile = {};
+  const entry = { index: 4, url: "page5", result: Promise.resolve({ dataUrl: "image5" }) };
+  let calls = 0;
+  let releaseRefinement;
+  const refinement = new Promise(resolve => { releaseRefinement = resolve; });
+  let fail = false;
+  const pipeline = createLlmOcrPipeline({
+    profile, signal: controller.signal, peek: () => entry,
+    prepare: async (data, url, timings) => {
+      calls++;
+      if (fail) throw new Error("OCR unavailable");
+      timings.ocr = 1;
+      return { data, url, refinePromise: Promise.resolve() };
+    },
+  });
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  const translated = await pipeline.translate(refinement, async () => {
+    await tick();
+    assert.equal(calls, 0);
+    releaseRefinement();
+    await tick();
+    assert.equal(calls, 1);
+    return "translation";
+  });
+  assert.equal(translated, "translation");
+  assert.equal(profile.ocrOverlap, 1);
+  assert.equal((await pipeline.take(4, "page5")).data, "image5");
+  assert.equal(await pipeline.take(4, "page5"), null);
+  const stale = {};
+  await pipeline.translate(null, tick, stale);
+  assert.equal(await pipeline.take(4, "updated-url"), null);
+  assert.equal(stale.reason, "missStale");
+  await pipeline.translate(null, tick);
+  assert.equal(await pipeline.take(6, "page5"), null);
+  fail = true;
+  const failed = {};
+  await pipeline.translate(null, tick, failed);
+  assert.equal(await pipeline.take(4, "page5"), null);
+  assert.equal(failed.reason, "missFailure");
+  assert.equal(profile.pipelineFailures, 1);
+  fail = false;
+  await pipeline.translate(null, tick);
+  assert.equal((await pipeline.take(4, "page5")).data, "image5");
+  await pipeline.translate(null, tick);
+  await pipeline.suspend();
+  await pipeline.suspend();
+  assert.equal(await pipeline.take(4, "page5"), null);
+  const retry = {};
+  await pipeline.translate(null, tick, retry);
+  assert.equal(retry.reason, "missRetry");
+  pipeline.resume();
+  pipeline.resume();
+  assert.equal(profile.suspensions, 1);
+  assert.equal(profile.recoveries, 1);
+  await pipeline.translate(null, tick);
+  assert.equal((await pipeline.take(4, "page5")).data, "image5");
+  fail = true;
+  for (let i = 0; i < 3; i++) {
+    await pipeline.translate(null, tick);
+    assert.equal(await pipeline.take(4, "page5"), null);
+    assert.equal(profile.pipelineTrips || 0, i === 2 ? 1 : 0);
+  }
+  pipeline.resume();
+  const disabled = {};
+  await pipeline.translate(null, tick, disabled);
+  assert.equal(disabled.reason, "missDisabled");
+  assert.equal(calls, 10);
+  const cancelled = createLlmOcrPipeline({
+    profile, signal: controller.signal, peek: () => entry, prepare: () => { calls++; },
+  });
+  await cancelled.translate(null, async () => controller.abort());
+  assert.equal(await cancelled.take(4, "page5"), null);
+  assert.equal(calls, 10);
+}
+
+// Distinguish blockers at translation completion even when both resolve later.
+for (const reason of ["missImage", "missLama", "missBoth", "missFetch", "missUnmounted", "missEarly"]) {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const image = { dataUrl: "image" };
+  const entry = {
+    index: 1, url: "p2",
+    result: ["missImage", "missBoth"].includes(reason) ? gate.then(() => image)
+      : Promise.resolve(reason === "missFetch" ? { error: new Error("403") } : image),
+  };
+  const pipeline = createLlmOcrPipeline({
+    signal: new AbortController().signal, profile: {},
+    peek: () => reason === "missUnmounted" ? null : entry,
+    prepare: () => assert.fail("Should not start OCR after the translation window"),
+  });
+  const transition = { prefetch: "missUnmounted" };
+  const lama = ["missLama", "missBoth"].includes(reason) ? gate : null;
+  const translate = reason === "missEarly" ? () => "done" : () => new Promise(resolve => setImmediate(resolve));
+  await pipeline.translate(lama, translate, transition);
+  release();
+  assert.equal(await pipeline.take(1, "p2"), null);
+  assert.equal(transition.reason, reason);
+}
+
+// A late image must use the existing one-page slot without extending the LLM
+// request, starting OCR before LaMa, or leaving an observer across retries.
+{
+  const savedObserver = globalThis.MutationObserver;
+  const savedDocument = globalThis.document;
+  let notify, observing;
+  globalThis.document = { documentElement: {} };
+  globalThis.MutationObserver = class {
+    constructor(callback) { notify = callback; }
+    observe() { observing = true; }
+    disconnect() { observing = false; }
+  };
+  try {
+    for (const scenario of ["late", "absent", "retry", "abort", "lateDecode", "error"]) {
+      const controller = new AbortController();
+      let entry, mounted = false, requests = 0, preparations = 0, release;
+      const gate = new Promise(resolve => { release = resolve; });
+      const transition = { prefetch: "missUnmounted" };
+      const pipeline = createLlmOcrPipeline({
+        profile: {}, signal: controller.signal, peek: () => entry,
+        prepare: async (data, url, timings, canStart) => {
+          if (scenario === "lateDecode") await gate;
+          if (!canStart()) return null;
+          preparations++;
+          timings.ocr = 1;
+          return { data };
+        },
+      });
+      const probe = () => {
+        if (!mounted) return;
+        requests++;
+        entry = { index: 3, url: "p4", result: Promise.resolve({ dataUrl: "bytes" }) };
+      };
+      const task = pipeline.translate(scenario === "late" ? gate : null, async () => {
+        assert.equal(observing, true);
+        if (scenario === "abort") controller.abort();
+        if (scenario === "retry") pipeline.stopReaderWatch();
+        if (scenario === "error") throw new Error("mock LLM failed");
+        if (scenario !== "absent") mounted = true;
+        notify();
+        notify();
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(preparations, 0);
+        if (scenario === "late") {
+          release();
+          await new Promise(resolve => setImmediate(resolve));
+          assert.equal(preparations, 1);
+        }
+        return "translated";
+      }, transition, probe);
+      if (scenario === "error") await assert.rejects(task, /mock LLM failed/);
+      else assert.equal(await task, "translated");
+      assert.equal(observing, false);
+      release();
+      mounted = true;
+      notify();
+      const page = await pipeline.take(3, "p4");
+      assert.equal(requests, ["late", "lateDecode"].includes(scenario) ? 1 : 0);
+      assert.equal(page?.data, scenario === "late" ? "bytes" : undefined);
+      if (scenario === "absent") assert.equal(transition.reason, "missUnmounted");
+      if (scenario === "lateDecode") assert.equal(transition.reason, "missEarly");
+    }
+  } finally {
+    globalThis.document = savedDocument;
+    globalThis.MutationObserver = savedObserver;
+  }
+}
+
+// Only the remaining interval is slept. Image and translation starts are independent.
+{
+  const controller = new AbortController();
+  let now = 0;
+  const waits = [];
+  const sleep = async ms => { waits.push(ms); now += ms; };
+  const image = createPagePacer({}, controller.signal, () => now, sleep);
+  const llm = createPagePacer({}, controller.signal, () => now, sleep);
+  await image.start(120);
+  await llm.start(350);
+  now = 80;
+  assert.equal(image.tryStart(120), false);
+  await image.start(120);
+  now = 250;
+  assert.equal(image.tryStart(120), true);
+  await llm.start(350);
+  now = 1100;
+  await llm.start(350);
+  assert.deepEqual(waits, [40, 100]);
+  controller.abort();
+  assert.equal(image.tryStart(120), false);
+  await assert.rejects(image.start(120), { name: "AbortError" });
+}
+
+// Image diagnostics keep the exact fetch and decode promises and count failures once.
+{
+  const pending = Promise.resolve("bytes");
+  const trace = {}, profile = {};
+  assert.equal(measureImageStep(trace, "headers", pending), pending);
+  await pending;
+  assert.equal(trace.attempts, 1);
+  assert.ok(trace.headers >= 0);
+  const rejected = Promise.reject(new Error("bad image"));
+  assert.equal(observeImageDecode(profile, rejected), rejected);
+  await assert.rejects(rejected, /bad image/);
+  assert.equal(profile.gnDecodeError, 1);
+  assert.equal(imageFailure(new Error("Image fetch HTTP 429")), "gnHttp429");
+  assert.equal(imageFailure(new DOMException("timeout", "TimeoutError")), "gnTimeout");
+  assert.equal(imageFailure(new DOMException("cancel", "AbortError")), "gnAbort");
+  assert.equal(imageFailure(new TypeError("Failed to fetch")), "gnNetwork");
+  assert.equal(imageFailure(new Error("Invalid reader image")), "gnInvalid");
 }
 
 // Reader refresh wins over both the discovery snapshot and a stale lazy attribute.
@@ -1432,6 +1822,20 @@ const readText = (relPath) => fs.readFileSync(path.join(ROOT, relPath), "utf8");
     assert.deepEqual(proxyUrls, [stale]);
     assert.deepEqual(restores, [[4, 500]]);
 
+    const profile = {};
+    const readPrefetch = (prefetched) => fetchChapterImage({ kind: "img", el: img, url: fresh, prefetched }, {
+      signal: new AbortController().signal,
+      sleepFn: async ms => { waits.push(ms); },
+    });
+    await readPrefetch({ url: fresh, error: new Error("HTTP 429"), profile });
+    assert.equal(waits.pop(), 3000);
+    assert.deepEqual(proxyUrls, [stale]);
+    assert.equal(await readPrefetch({ url: stale, dataUrl: "data:image/jpeg;base64,YmFk", profile }),
+      "data:image/jpeg;base64,cmF3");
+    assert.equal(waits.pop(), 1500);
+    assert.equal(profile.prefetchHits, undefined);
+    assert.equal(proxyUrls.pop(), fresh);
+
     globalThis.fetch = async () => new Response(null, { status: 403 });
     let tainted = true;
     globalThis.document = { createElement: () => ({
@@ -1446,6 +1850,26 @@ const readText = (relPath) => fs.readFileSync(path.join(ROOT, relPath), "utf8");
     assert.deepEqual(proxyUrls.slice(1), [fresh, fresh, fresh]);
     tainted = false;
     assert.equal(await load(), "data:image/png;base64,cmF3");
+
+    const observed = {};
+    globalThis.chrome.runtime.sendMessage = (msg, cb) => {
+      assert.equal(msg.payload.googleImageDiagnostics, true);
+      cb({ ok: false, error: "Image fetch HTTP 403", imageFailure: "gnHttp403",
+        imageTrace: { attempts: 2, headers: 350 } });
+    };
+    globalThis.fetch = async () => new Response("raw", {headers: {"Content-Type":"image/jpeg"}});
+    const data = await fetchChapterImage({ kind: "img", el: img, url: fresh }, {
+      signal: new AbortController().signal, sleepFn: async () => {},
+      diagnostic: { imageInfo: { profile: observed, page: 36, source: "foreground" }, retry() {} },
+    });
+    assert.equal(data, "data:image/jpeg;base64,cmF3");
+    assert.equal(observed.gnImages, 2);
+    assert.equal(observed.gnReader, 1);
+    assert.equal(observed.gnAttempts, 3);
+    assert.equal(observed.gnBytes, 3);
+    assert.equal(observed.gnHttp403, 1);
+    assert.ok(observed.gnHeaders >= 350);
+    assert.doesNotMatch(JSON.stringify(observed), /cdn\.ex|cmF3/);
   } finally {
     Object.assign(globalThis, { window, chrome, fetch, document });
   }
