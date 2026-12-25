@@ -4,6 +4,9 @@ import { PREFERENCE_KEY, STATUS, TARGET_LANGS } from "../shared/consts.js";
 import { normalizeChapterMode } from "../shared/chapter-db.js";
 import { t } from "../shared/i18n.js";
 import { normalizeUiTheme, UI_THEME_CSS } from "../shared/ui-theme.js";
+import { KOMA_EMBLEM } from "../shared/koma-emblem.js";
+import { drawerIcon } from "./drawer-icons.js";
+import { BATCH_STYLE } from "./batch-style.js";
 import { resolveBubbleOverlaps } from "./layout.js";
 import { layoutBubble, layoutPageBubbles } from "./typography.js";
 
@@ -254,87 +257,132 @@ const CSS = `${UI_THEME_CSS}
 }
 .mt-drawer-card {
   box-sizing: border-box;
-  width: 204px;
-  max-height: 96vh;
-  overflow-y: auto;
-  padding: 10px 11px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
   background: var(--mt-ui-paper);
-  color: var(--mt-ui-ink);
-  border: 2px solid var(--mt-ui-ink);
-  box-shadow: 3px 3px var(--mt-ui-ink);
 }
-.mt-drawer-field {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
+.mt-reader-drawer {
+  --reader-line: 2px solid #111;
+  --reader-shadow: 3px 3px #111;
+  width: max-content;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  direction: ltr;
 }
-.mt-drawer-label {
+.mt-reader-card {
+  width: min(269px, 100vw - 36px);
+  max-height: calc(100dvh - 16px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  padding: 0 15px 15px 12px;
+  border: var(--reader-line);
+  border-radius: 0 14px 14px 0;
+  box-shadow: 4px 4px #101010;
+  font: 13px/1.35 "Segoe UI", system-ui, sans-serif;
+  text-align: left;
+  text-transform: none;
+  letter-spacing: normal;
+  color: #111;
+}
+.mt-reader-drawer[data-open="0"] .mt-reader-card { box-shadow: none; }
+.mt-reader-card > * { flex: none; }
+.mt-reader-card [hidden] { display: none !important; }
+.mt-reader-card :is(button, label, select, input, strong, span) {
+  all: unset;
+  box-sizing: border-box;
+}
+.mt-reader-card svg { display: block; flex: none; }
+.mt-reader-head, .mt-reader-card .mt-drawer-field, .mt-drawer-size-label {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  font-size: 11px;
-  font-weight: 750;
-  color: var(--mt-ui-muted);
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+  gap: 7px;
 }
-.mt-drawer-select {
+.mt-reader-head { height: 53px; overflow: hidden; gap: 8px; }
+.mt-reader-head > svg { width: 29px; height: 25px; }
+.mt-reader-head strong { font-size: 17px; font-weight: 850; letter-spacing: -.6px; }
+.mt-reader-head .mt-reader-sumi {
+  width: 66px;
+  height: 52px;
+  align-self: end;
+  margin-left: auto;
+  background: center 70% / 100% auto no-repeat;
+  pointer-events: none;
+}
+.mt-reader-drawer[data-open="1"] .mt-reader-sumi { background-image: var(--mt-reader-sprite); }
+.mt-reader-settings {
+  padding: 0 11px;
+  background: white;
+  border: var(--reader-line);
+  border-radius: 11px;
+  box-shadow: var(--reader-shadow);
+  font-weight: 600;
+}
+.mt-reader-card .mt-reader-settings > * + * { border-top: 1px solid #d2cfca; }
+.mt-reader-card .mt-drawer-field { position: relative; height: 43px; }
+.mt-reader-card .mt-drawer-select {
+  appearance: none;
+  align-items: center;
+  min-width: 0;
+  flex: 1;
+  height: 100%;
+  padding-right: 20px;
+  text-align: right;
+  text-overflow: ellipsis;
+  font-weight: 750;
+  letter-spacing: -.18px;
+  cursor: pointer;
+}
+.mt-reader-card .mt-drawer-select option { background: white; color: #111; }
+.mt-drawer-field svg:last-child { position: absolute; right: 0; pointer-events: none; }
+.mt-drawer-size { padding: 10px 0 8px; }
+.mt-drawer-size-label span:first-child { width: 17px; font-size: 15px; font-weight: 750; line-height: 1; letter-spacing: -1px; }
+.mt-drawer-size-label span:last-child { margin-left: auto; font-weight: 750; }
+.mt-reader-settings > :has(:disabled) { opacity: .5; }
+.mt-reader-card .mt-drawer-range {
+  appearance: none;
+  display: block;
   width: 100%;
+  height: 22px;
+  margin-top: 6px;
+  cursor: pointer;
+}
+.mt-drawer-range::-webkit-slider-runnable-track {
   box-sizing: border-box;
-  min-height: 34px;
-  padding: 6px 9px;
-  border-radius: 0;
-  border: 1px solid var(--mt-ui-ink);
-  background: var(--mt-ui-surface);
-  color: var(--mt-ui-ink);
-  font: inherit;
-  font-weight: 650;
-  cursor: pointer;
+  height: 7px;
+  border: 1.5px solid #111;
+  border-radius: 6px;
+  background: linear-gradient(to right, var(--mt-ui-primary) var(--mt-size-pct), #f0edf0 var(--mt-size-pct));
 }
-.mt-drawer :focus-visible {
-  outline: 2px solid var(--mt-ui-accent);
-  outline-offset: 2px;
+.mt-drawer-range::-webkit-slider-thumb {
+  appearance: none;
+  box-sizing: border-box;
+  width: 18px;
+  height: 18px;
+  margin-top: -6.5px;
+  border: var(--reader-line);
+  border-radius: 50%;
+  background: var(--mt-ui-primary);
+  box-shadow: 1px 1px #111;
 }
-.mt-drawer-size { border-top: 1px solid var(--mt-ui-ink); margin-top: 8px; padding-top: 8px; }
-.mt-drawer-size .mt-drawer-label { text-transform: none; font-size: 12px; letter-spacing: normal; color: var(--mt-ui-ink); }
-.mt-drawer-size .mt-drawer-label > :last-child { color: var(--mt-ui-accent); }
-.mt-drawer-range {
-  width: 100%;
-  margin: 2px 0 0;
-  accent-color: var(--mt-ui-accent);
-  cursor: pointer;
-}
-.mt-drawer-ticks {
-  display: flex;
-  justify-content: space-between;
-  font-size: 10px;
-  color: var(--mt-ui-muted);
-}
-.mt-drawer-ticks .is-auto {
-  color: var(--mt-ui-accent);
-  font-weight: 750;
-}
+.mt-reader-card :is(input, select):disabled { cursor: default; }
 .mt-drawer-offline {
-  border-top: 1px solid var(--mt-ui-ink);
-  margin-top: 4px;
-  padding-top: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 40px;
+  gap: 9px 10px;
+  margin-top: 14px;
 }
+.mt-drawer-offline > :is(.mt-drawer-offline-status, .mt-drawer-progress) { grid-column: 1 / -1; }
 .mt-drawer-offline-status {
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 650;
   color: var(--mt-ui-muted);
-  line-height: 1.3;
-  word-break: break-word;
+  overflow-wrap: anywhere;
+  text-align: center;
 }
-.mt-drawer-offline-status[data-error="1"] {
-  color: var(--mt-ui-accent);
-}
+.mt-drawer-offline-status[data-error="1"] { color: #941d37; }
 .mt-drawer-progress {
   width: 100%;
   height: 6px;
@@ -349,50 +397,37 @@ const CSS = `${UI_THEME_CSS}
   background: var(--mt-ui-accent);
   transition: width .15s ease;
 }
-.mt-drawer-btn-row {
+.mt-drawer-btn-row { display: flex; gap: 6px; }
+.mt-reader-card .mt-drawer-btn {
   display: flex;
-  gap: 5px;
-}
-.mt-drawer-btn {
-  all: unset;
-  box-sizing: border-box;
-  flex: 1;
-  min-height: 30px;
-  padding: 5px 6px;
-  display: inline-flex;
   align-items: center;
   justify-content: center;
-  text-align: center;
-  font: inherit;
-  font-size: 11px;
-  font-weight: 700;
-  color: var(--mt-ui-ink);
-  background: var(--mt-ui-surface);
-  border: 1px solid var(--mt-ui-ink);
+  gap: 6px;
+  flex: 1 0 auto;
+  min-height: 40px;
+  background: white;
+  border: var(--reader-line);
+  border-radius: 9px;
+  box-shadow: var(--reader-shadow);
+  font-weight: 750;
+  letter-spacing: -.14px;
   cursor: pointer;
   user-select: none;
-  white-space: nowrap;
 }
-.mt-drawer-btn:hover { background: var(--mt-ui-wash); }
-.mt-drawer-btn:disabled { opacity: 0.55; cursor: wait; }
-.mt-drawer-btn--primary {
-  background: var(--mt-ui-accent);
-  color: var(--mt-ui-surface);
-  border-color: var(--mt-ui-ink);
+.mt-drawer-btn-row .mt-drawer-btn:not(:only-child) { font-size: 11.5px; }
+.mt-reader-card .mt-drawer-btn--primary { background: var(--mt-ui-primary); }
+.mt-reader-drawer :focus-visible { outline: 3px solid #2455c4; outline-offset: 2px; }
+.mt-reader-drawer .mt-drawer-select:focus-visible { outline-offset: -3px; }
+@media (prefers-reduced-motion: no-preference) {
+  .mt-reader-card .mt-drawer-btn { transition: transform 90ms, box-shadow 90ms; }
+  .mt-reader-card .mt-drawer-btn:active { transform: translate(2px, 2px); box-shadow: 1px 1px #111; }
 }
-.mt-drawer-btn--primary:hover {
-  background: var(--mt-ui-accent);
-  filter: brightness(0.92);
+@media (max-width: 300px) {
+  .mt-reader-card { padding-inline: 8px 11px; font-size: 12px; }
+  .mt-reader-head .mt-reader-sumi { width: 50px; height: 40px; }
+  .mt-drawer-field svg:first-child, .mt-drawer-size-label span:first-child { display: none !important; }
+  .mt-drawer-btn-row:has(> :nth-child(2)) { flex-wrap: wrap; }
 }
-.mt-drawer-btn--library {
-  width: 100%;
-  flex: none;
-  min-height: 28px;
-  font-size: 10.5px;
-  color: var(--mt-ui-ink);
-  background: var(--mt-ui-wash);
-}
-.mt-drawer-btn--library:hover { background: var(--mt-ui-surface); }
 .mt-drawer-tab {
   all: unset;
   box-sizing: border-box;
@@ -401,544 +436,28 @@ const CSS = `${UI_THEME_CSS}
   display: flex;
   align-items: center;
   justify-content: center;
-  background: var(--mt-ui-accent);
-  color: var(--mt-ui-surface);
+  background: var(--mt-ui-primary);
+  color: #111;
   font: 800 11.5px/1 system-ui, -apple-system, "Segoe UI", sans-serif;
   letter-spacing: 0.16em;
   text-transform: uppercase;
   -webkit-font-smoothing: antialiased;
   writing-mode: vertical-rl;
   text-orientation: mixed;
-  border: 2px solid var(--mt-ui-ink);
+  border: 2px solid black;
   border-left: 0;
-  box-shadow: 3px 3px var(--mt-ui-ink);
+  border-radius: 0 9px 9px 0;
+  box-shadow: 3px 3px black;
   cursor: pointer;
   user-select: none;
   transition: background .15s;
 }
 .mt-drawer-tab:hover { filter: brightness(0.92); }
-.mt-drawer-tab:focus-visible { outline-offset: -4px; outline-color: var(--mt-ui-surface); }
+.mt-drawer-tab:focus-visible { outline-offset: -4px; }
 
-.mt-batch-card {
-  width: 340px;
-  max-height: min(82dvh, 620px);
-  padding: 14px;
-  border-radius: 0 10px 10px 0;
-  border: 1px solid color-mix(in srgb, var(--mt-ui-ink) 18%, transparent);
-  border-left: 0;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.14);
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-.mt-batch-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 10px;
-  padding-bottom: 10px;
-  border-bottom: 1px solid color-mix(in srgb, var(--mt-ui-ink) 12%, transparent);
-}
-.mt-batch-head-info {
-  min-width: 0;
-  flex: 1 1 auto;
-}
-.mt-batch-series-title {
-  margin: 0;
-  font: 800 15px/1.25 system-ui, -apple-system, "Segoe UI", sans-serif;
-  color: var(--mt-ui-ink);
-  text-wrap: balance;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-.mt-batch-meta {
-  margin: 3px 0 0;
-  font: 600 11px/1.3 system-ui, -apple-system, "Segoe UI", sans-serif;
-  color: var(--mt-ui-muted);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.mt-batch-rescan {
-  all: unset;
-  box-sizing: border-box;
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 28px;
-  padding: 0 9px;
-  border-radius: 6px;
-  border: 1px solid color-mix(in srgb, var(--mt-ui-ink) 18%, transparent);
-  background: var(--mt-ui-surface);
-  color: var(--mt-ui-muted);
-  font: 600 11.5px/1 system-ui, -apple-system, "Segoe UI", sans-serif;
-  cursor: pointer;
-  transition: background-color 120ms ease-out, color 120ms ease-out, border-color 120ms ease-out;
-}
-.mt-batch-rescan:hover:not(:disabled) {
-  background: var(--mt-ui-wash);
-  color: var(--mt-ui-ink);
-  border-color: color-mix(in srgb, var(--mt-ui-ink) 32%, transparent);
-}
-.mt-batch-rescan:disabled { opacity: 0.45; cursor: not-allowed; }
-.mt-batch-rescan:focus-visible { outline: 2px solid var(--mt-ui-accent); outline-offset: 2px; }
-.mt-batch-empty {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 8px 0 4px;
-}
-.mt-batch-empty-note {
-  margin: 0;
-  font: 600 11.5px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
-  color: var(--mt-ui-muted);
-  text-wrap: pretty;
-}
-.mt-batch-toolbar {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.mt-batch-target:not([hidden]) {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 2px 0 10px;
-  border-bottom: 1px solid color-mix(in srgb, var(--mt-ui-ink) 12%, transparent);
-  color: var(--mt-ui-muted);
-  font: 600 11.5px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
-}
-.mt-batch-target .mt-drawer-select {
-  border-radius: 6px;
-  border-color: color-mix(in srgb, var(--mt-ui-ink) 28%, transparent);
-  font-size: 13px;
-}
-.mt-batch-target .mt-drawer-select:hover:enabled {
-  border-color: var(--mt-ui-accent);
-}
-.mt-batch-target .mt-drawer-select:disabled {
-  cursor: default;
-  color: var(--mt-ui-muted);
-}
-.mt-batch-target-error {
-  color: var(--mt-ui-accent);
-  text-wrap: pretty;
-}
-.mt-batch-mode-seg {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 2px;
-  padding: 2px;
-  border-radius: 6px;
-  border: 1px solid color-mix(in srgb, var(--mt-ui-ink) 16%, transparent);
-  background: var(--mt-ui-wash);
-}
-.mt-batch-mode-btn {
-  all: unset;
-  box-sizing: border-box;
-  height: 26px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 4px;
-  font: 650 11.5px/1 system-ui, -apple-system, "Segoe UI", sans-serif;
-  color: var(--mt-ui-muted);
-  cursor: pointer;
-  user-select: none;
-  transition: background-color 120ms ease-out, color 120ms ease-out;
-}
-.mt-batch-mode-btn:hover:not(:disabled):not(.is-active) {
-  color: var(--mt-ui-ink);
-}
-.mt-batch-mode-btn.is-active {
-  background: var(--mt-ui-accent);
-  color: var(--mt-ui-surface);
-}
-.mt-batch-mode-btn:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-.mt-batch-mode-btn:focus-visible {
-  outline: 2px solid var(--mt-ui-accent);
-  outline-offset: 1px;
-}
-.mt-batch-select-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font: 500 11.5px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif;
-  color: var(--mt-ui-muted);
-  font-variant-numeric: tabular-nums;
-}
-.mt-batch-select-left {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-.mt-batch-master-btn {
-  all: unset;
-  box-sizing: border-box;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  border-radius: 4px;
-}
-.mt-batch-master-btn:disabled { opacity: 0.45; cursor: not-allowed; }
-.mt-batch-master-btn:focus-visible { outline: 2px solid var(--mt-ui-accent); outline-offset: 2px; }
-.mt-batch-sel-summary {
-  white-space: nowrap;
-}
-.mt-batch-sel-num {
-  color: var(--mt-ui-ink);
-  font-weight: 700;
-}
-.mt-batch-link-group {
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-}
-.mt-batch-link {
-  all: unset;
-  box-sizing: border-box;
-  padding: 2px 4px;
-  border-radius: 4px;
-  font: 600 11.5px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif;
-  color: var(--mt-ui-muted);
-  cursor: pointer;
-  transition: color 120ms ease-out, background-color 120ms ease-out;
-}
-.mt-batch-link:hover {
-  color: var(--mt-ui-accent);
-  background: color-mix(in srgb, var(--mt-ui-accent) 10%, transparent);
-}
-.mt-batch-link:focus-visible { outline: 2px solid var(--mt-ui-accent); outline-offset: 1px; }
-.mt-batch-range {
-  all: unset;
-  box-sizing: border-box;
-  width: 100%;
-  height: 32px;
-  padding: 0 10px;
-  border-radius: 6px;
-  border: 1px solid color-mix(in srgb, var(--mt-ui-ink) 18%, transparent);
-  background: var(--mt-ui-surface);
-  color: var(--mt-ui-ink);
-  font: 500 12px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif;
-  font-variant-numeric: tabular-nums;
-  transition: border-color 120ms ease-out, box-shadow 120ms ease-out;
-}
-.mt-batch-range::placeholder {
-  color: color-mix(in srgb, var(--mt-ui-muted) 80%, transparent);
-}
-.mt-batch-range:focus {
-  border-color: var(--mt-ui-accent);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--mt-ui-accent) 18%, transparent);
-}
-.mt-batch-list {
-  flex: 1 1 auto;
-  min-height: 36px;
-  max-height: 320px;
-  overflow-y: auto;
-  border-radius: 8px;
-  border: 1px solid color-mix(in srgb, var(--mt-ui-ink) 16%, transparent);
-  background: var(--mt-ui-surface);
-}
-.mt-batch-row {
-  all: unset;
-  box-sizing: border-box;
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  padding: 8px 10px;
-  border-bottom: 1px solid color-mix(in srgb, var(--mt-ui-ink) 8%, transparent);
-  cursor: pointer;
-  background: transparent;
-  transition: background-color 120ms ease-out;
-}
-.mt-batch-row:last-child { border-bottom: 0; }
-.mt-batch-row:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--mt-ui-accent) 8%, var(--mt-ui-surface));
-}
-.mt-batch-row:hover:not(:disabled):not(.is-selected) .mt-batch-check-box {
-  border-color: var(--mt-ui-accent);
-  background: color-mix(in srgb, var(--mt-ui-accent) 12%, var(--mt-ui-surface));
-}
-.mt-batch-row.is-selected {
-  background: color-mix(in srgb, var(--mt-ui-accent) 12%, var(--mt-ui-surface));
-}
-.mt-batch-row.is-selected:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--mt-ui-accent) 17%, var(--mt-ui-surface));
-}
-.mt-batch-row:disabled { cursor: default; }
-.mt-batch-row:focus-visible {
-  outline: 2px solid var(--mt-ui-accent);
-  outline-offset: -2px;
-}
-.mt-batch-check-box {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 16px;
-  height: 16px;
-  flex: none;
-  border-radius: 4px;
-  border: 1.5px solid color-mix(in srgb, var(--mt-ui-ink) 32%, transparent);
-  background: var(--mt-ui-surface);
-  color: transparent;
-  transition: background-color 120ms ease-out, border-color 120ms ease-out;
-}
-.mt-batch-row.is-selected .mt-batch-check-box,
-.mt-batch-master-btn[data-state="checked"] .mt-batch-check-box,
-.mt-batch-master-btn[data-state="mixed"] .mt-batch-check-box {
-  background: var(--mt-ui-accent);
-  border-color: var(--mt-ui-accent);
-  color: #ffffff;
-}
-.mt-batch-row-num {
-  min-width: 24px;
-  text-align: right;
-  flex: none;
-  font: 600 11.5px/1 system-ui, -apple-system, "Segoe UI", sans-serif;
-  color: var(--mt-ui-muted);
-  font-variant-numeric: tabular-nums;
-}
-.mt-batch-row.is-selected .mt-batch-row-num {
-  color: var(--mt-ui-accent);
-  font-weight: 700;
-}
-.mt-batch-row-label {
-  flex: 1 1 auto;
-  min-width: 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  font: 500 12.5px/1.3 system-ui, -apple-system, "Segoe UI", sans-serif;
-  color: var(--mt-ui-ink);
-  font-variant-numeric: tabular-nums;
-}
-.mt-batch-row.is-saved .mt-batch-row-label {
-  color: var(--mt-ui-muted);
-}
-.mt-batch-row.is-selected .mt-batch-row-label {
-  color: var(--mt-ui-ink);
-  font-weight: 700;
-}
-.mt-batch-pill {
-  flex: none;
-  padding: 2px 6px;
-  border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--mt-ui-ink) 18%, transparent);
-  font: 700 9.5px/1.3 system-ui, -apple-system, "Segoe UI", sans-serif;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  color: var(--mt-ui-muted);
-  background: var(--mt-ui-paper);
-}
-.mt-batch-pill.is-done,
-.mt-batch-pill.is-saved {
-  color: #15803d;
-  border-color: color-mix(in srgb, #15803d 42%, transparent);
-  background: #f0fdf4;
-}
-.mt-batch-pill.is-downloading {
-  color: var(--mt-ui-accent);
-  border-color: color-mix(in srgb, var(--mt-ui-accent) 45%, transparent);
-  background: color-mix(in srgb, var(--mt-ui-accent) 8%, var(--mt-ui-surface));
-}
-.mt-batch-pill.is-failed {
-  color: #b91c1c;
-  border-color: color-mix(in srgb, #b91c1c 42%, transparent);
-  background: #fef2f2;
-}
-.mt-batch-note {
-  margin: 0;
-  padding: 6px 9px;
-  border-radius: 6px;
-  border: 1px solid color-mix(in srgb, var(--mt-ui-ink) 14%, transparent);
-  background: var(--mt-ui-paper);
-  color: var(--mt-ui-muted);
-  font: 500 10.5px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif;
-}
-.mt-batch-footer {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding-top: 8px;
-  border-top: 1px solid color-mix(in srgb, var(--mt-ui-ink) 12%, transparent);
-}
-.mt-batch-hint {
-  margin: 0;
-  font: 500 10.5px/1.25 system-ui, -apple-system, "Segoe UI", sans-serif;
-  color: var(--mt-ui-muted);
-  text-align: center;
-}
-.mt-batch-status {
-  font: 600 11px/1.3 system-ui, -apple-system, "Segoe UI", sans-serif;
-  color: var(--mt-ui-ink);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.mt-batch-timer:not([hidden]) {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  color: var(--mt-ui-muted);
-  font: 500 12px/1.3 system-ui, sans-serif;
-  font-variant-numeric: tabular-nums;
-}
-.mt-batch-timer strong {
-  color: var(--mt-ui-ink);
-  font-size: 14px;
-}
-.mt-batch-profile {
-  font: 600 12px/1.4 system-ui, sans-serif;
-  color: var(--mt-ui-ink);
-}
-.mt-batch-profile summary {
-  cursor: pointer;
-  color: var(--mt-ui-accent);
-}
-.mt-batch-profile pre {
-  max-height: min(30dvh, 220px);
-  overflow: auto;
-  white-space: pre-wrap;
-  user-select: text;
-  margin: 6px 0;
-  padding: 8px;
-  background: color-mix(in srgb, var(--mt-ui-accent) 6%, transparent);
-  border-radius: 6px;
-  font: 11px/1.5 ui-monospace, Consolas, monospace;
-}
-.mt-batch-tab-notice {
-  margin: 0;
-  padding: 6px 9px;
-  border-radius: 6px;
-  border: 1px solid color-mix(in srgb, var(--mt-ui-accent) 28%, transparent);
-  background: color-mix(in srgb, var(--mt-ui-accent) 8%, var(--mt-ui-surface));
-  color: var(--mt-ui-ink);
-  font: 500 10.5px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif;
-  text-wrap: pretty;
-}
-.mt-batch-error-box {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  padding: 8px 9px;
-  border-radius: 7px;
-  border: 1px solid color-mix(in srgb, #b91c1c 30%, transparent);
-  background: #fef2f2;
-}
-.mt-batch-error-detail {
-  margin: 0;
-  font: 500 10.5px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
-  color: #b91c1c;
-  word-break: break-word;
-  text-wrap: pretty;
-}
-.mt-batch-retry-btn {
-  all: unset;
-  box-sizing: border-box;
-  width: 100%;
-  min-height: 28px;
-  padding: 0 10px;
-  border-radius: 6px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  font: 700 11px/1 system-ui, -apple-system, "Segoe UI", sans-serif;
-  font-variant-numeric: tabular-nums;
-  border: 1px solid color-mix(in srgb, #b91c1c 45%, transparent);
-  background: var(--mt-ui-surface);
-  color: #b91c1c;
-  cursor: pointer;
-  transition: background-color 120ms ease-out, border-color 120ms ease-out;
-}
-.mt-batch-retry-btn:hover:not(:disabled) {
-  background: #fee2e2;
-  border-color: color-mix(in srgb, #b91c1c 65%, transparent);
-}
-.mt-batch-retry-btn:disabled { opacity: 0.5; cursor: not-allowed; }
-.mt-batch-retry-btn:focus-visible { outline: 2px solid #b91c1c; outline-offset: 2px; }
-.mt-batch-primary-btn {
-  all: unset;
-  box-sizing: border-box;
-  width: 100%;
-  min-height: 38px;
-  padding: 0 14px;
-  border-radius: 8px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 7px;
-  font: 700 13px/1 system-ui, -apple-system, "Segoe UI", sans-serif;
-  font-variant-numeric: tabular-nums;
-  border: 1px solid color-mix(in srgb, var(--mt-ui-ink) 14%, transparent);
-  background: var(--mt-ui-wash);
-  color: var(--mt-ui-muted);
-  cursor: not-allowed;
-  opacity: 0.78;
-  transition: background-color 140ms ease-out, color 140ms ease-out, border-color 140ms ease-out, filter 120ms ease-out;
-}
-.mt-batch-primary-btn.is-ready {
-  background: var(--mt-ui-accent);
-  border-color: var(--mt-ui-accent);
-  color: #ffffff;
-  cursor: pointer;
-  opacity: 1;
-}
-.mt-batch-primary-btn.is-ready:hover:not(:disabled) {
-  filter: brightness(0.93);
-}
-.mt-batch-primary-btn.is-cancel {
-  background: var(--mt-ui-surface);
-  border-color: color-mix(in srgb, #b91c1c 45%, transparent);
-  color: #b91c1c;
-  cursor: pointer;
-  opacity: 1;
-}
-.mt-batch-primary-btn.is-cancel:hover:not(:disabled) {
-  background: #fef2f2;
-}
-.mt-batch-primary-btn:disabled:not(.is-ready):not(.is-cancel) {
-  cursor: not-allowed;
-}
-.mt-batch-primary-btn:focus-visible { outline: 2px solid var(--mt-ui-accent); outline-offset: 2px; }
-.mt-batch-library-btn {
-  all: unset;
-  box-sizing: border-box;
-  width: 100%;
-  min-height: 30px;
-  padding: 0 10px;
-  border-radius: 6px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  font: 600 11.5px/1 system-ui, -apple-system, "Segoe UI", sans-serif;
-  font-variant-numeric: tabular-nums;
-  color: var(--mt-ui-muted);
-  background: transparent;
-  border: 1px solid color-mix(in srgb, var(--mt-ui-ink) 12%, transparent);
-  cursor: pointer;
-  transition: background-color 120ms ease-out, color 120ms ease-out;
-}
-.mt-batch-library-btn:hover {
-  background: var(--mt-ui-wash);
-  color: var(--mt-ui-ink);
-}
-.mt-batch-library-btn:focus-visible { outline: 2px solid var(--mt-ui-accent); outline-offset: 2px; }
+${BATCH_STYLE}
 @media (prefers-reduced-motion: reduce) {
-  .mt-drawer, .mt-drawer-tab, .mt-drawer-progress-fill, .mt-batch-check-box, .mt-batch-row, .mt-batch-primary-btn, .mt-batch-retry-btn, .mt-batch-rescan, .mt-batch-library-btn, .mt-batch-link, .mt-batch-range { transition: none; }
+  .mt-drawer, .mt-drawer-tab, .mt-drawer-progress-fill { transition: none; }
 }
 `;
 
@@ -1796,17 +1315,38 @@ export function createSideDrawer(
   } = {},
 ) {
   const drawer = document.createElement("aside");
-  drawer.className = "mt-drawer";
+  drawer.className = "mt-drawer mt-reader-drawer";
   drawer.dataset.open = "0";
-  const setTheme = (theme) => { drawer.dataset.mtTheme = normalizeUiTheme(theme); };
-  setTheme(settings[PREFERENCE_KEY.UI_THEME]);
-
   const card = document.createElement("div");
-  card.className = "mt-drawer-card";
+  card.className = "mt-drawer-card mt-reader-card";
   card.id = "mt-reader-controls";
   card.inert = true;
 
-  const makeSelectField = (labelKey, options, value, onChange) => {
+  const header = document.createElement("div");
+  header.className = "mt-reader-head";
+  header.innerHTML = KOMA_EMBLEM;
+  header.firstElementChild.setAttribute("aria-hidden", "true");
+  const heading = document.createElement("strong");
+  heading.textContent = t("sectionReaderTools");
+  const sumi = document.createElement("span");
+  sumi.className = "mt-reader-sumi";
+  sumi.setAttribute("aria-hidden", "true");
+  header.append(heading, sumi);
+
+  // Reuse the reading pose on the lower part of the active popup sprite.
+  const setTheme = (theme) => {
+    const id = normalizeUiTheme(theme);
+    if (drawer.dataset.mtTheme === id) return;
+    drawer.dataset.mtTheme = id;
+    const asset = `img/sumi-popup-${id}.webp`;
+    const url = chrome.runtime?.getURL?.(asset) ?? "/" + asset;
+    drawer.style.setProperty("--mt-reader-sprite", `url("${url}")`);
+  };
+  setTheme(settings[PREFERENCE_KEY.UI_THEME]);
+
+  const controls = document.createElement("div");
+  controls.className = "mt-reader-settings";
+  const makeSelectField = (labelKey, icon, options, value, onChange) => {
     const wrap = document.createElement("label");
     wrap.className = "mt-drawer-field";
     const title = document.createElement("span");
@@ -1822,12 +1362,13 @@ export function createSideDrawer(
     }
     select.value = value;
     select.addEventListener("change", () => onChange(select.value));
-    wrap.append(title, select);
+    wrap.append(drawerIcon(icon), title, select, drawerIcon("chevron", 15));
     return { wrap, title, select };
   };
 
   const toField = makeSelectField(
     "drawerTo",
+    "translated",
     TARGET_LANGS,
     settings[PREFERENCE_KEY.TO_LANG],
     onToChange,
@@ -1835,23 +1376,26 @@ export function createSideDrawer(
   let currentViewMode = "translated";
   const viewField = makeSelectField(
     "drawerView",
+    "original",
     [
       ["translated", t("viewTranslated")],
       ["original", t("viewOriginal")],
     ],
     "translated",
     (mode) => {
-      currentViewMode = normalizeChapterMode(mode);
-      renderOffline();
+      setViewMode(mode);
       onViewChange?.(currentViewMode);
     },
   );
 
   // Font size slider: value 7 means Auto; 8..24 means exact max pixel size.
   const sizeWrap = document.createElement("div");
-  sizeWrap.className = "mt-drawer-field mt-drawer-size";
+  sizeWrap.className = "mt-drawer-size";
   const sizeLabelRow = document.createElement("div");
-  sizeLabelRow.className = "mt-drawer-label";
+  sizeLabelRow.className = "mt-drawer-size-label";
+  const fontIcon = document.createElement("span");
+  fontIcon.textContent = "Aa";
+  fontIcon.setAttribute("aria-hidden", "true");
   const sizeLabel = document.createElement("span");
   sizeLabel.textContent = t("fontSize");
   const sizeReadout = document.createElement("span");
@@ -1862,13 +1406,6 @@ export function createSideDrawer(
   range.max = "24";
   range.step = "1";
   range.setAttribute("aria-label", t("fontSize"));
-  const ticks = document.createElement("div");
-  ticks.className = "mt-drawer-ticks";
-  const tickAuto = document.createElement("span");
-  tickAuto.textContent = t("fontSizeAuto");
-  const tickMax = document.createElement("span");
-  tickMax.textContent = "24";
-  ticks.append(tickAuto, tickMax);
 
   const syncSliderDisplay = (rawSize) => {
     const num = typeof rawSize === "number" && rawSize >= 8 && rawSize <= 24 ? Math.round(rawSize) : 7;
@@ -1876,30 +1413,29 @@ export function createSideDrawer(
     const isAuto = num <= 7;
     sizeReadout.textContent = isAuto ? t("fontSizeAuto") : `${num}px`;
     range.setAttribute("aria-valuetext", sizeReadout.textContent);
-    tickAuto.classList.toggle("is-auto", isAuto);
+    range.style.setProperty("--mt-size-pct", `${((num - 7) / 17) * 100}%`);
   };
   syncSliderDisplay(settings[PREFERENCE_KEY.FONT_SIZE]);
 
-  let saveTimer = null;
+  const sliderSize = () => range.valueAsNumber <= 7 ? "auto" : range.valueAsNumber;
   range.addEventListener("input", () => {
-    const val = Number(range.value);
-    const next = val <= 7 ? "auto" : val;
+    const next = sliderSize();
     syncSliderDisplay(next);
     onFontSizeChange(next, { persist: false });
-    clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => onFontSizeChange(next, { persist: true }), 180);
   });
+  range.addEventListener("change", () => onFontSizeChange(sliderSize(), { persist: true }));
 
-  sizeLabelRow.append(sizeLabel, sizeReadout);
-  sizeWrap.append(sizeLabelRow, range, ticks);
+  sizeLabelRow.append(fontIcon, sizeLabel, sizeReadout);
+  sizeWrap.append(sizeLabelRow, range);
+  controls.append(toField.wrap, viewField.wrap, sizeWrap);
 
   const offlineWrap = document.createElement("div");
   offlineWrap.className = "mt-drawer-offline";
-  const offlineTitle = document.createElement("span");
-  offlineTitle.className = "mt-drawer-label";
-  offlineTitle.textContent = t("offlineChapter");
+  offlineWrap.setAttribute("role", "group");
+  offlineWrap.setAttribute("aria-label", t("offlineChapter"));
   const offlineStatus = document.createElement("div");
   offlineStatus.className = "mt-drawer-offline-status";
+  offlineStatus.setAttribute("role", "status");
   offlineStatus.hidden = true;
   const offlineProgress = document.createElement("div");
   offlineProgress.className = "mt-drawer-progress";
@@ -1912,11 +1448,12 @@ export function createSideDrawer(
   const libraryBtn = document.createElement("button");
   libraryBtn.type = "button";
   libraryBtn.className = "mt-drawer-btn mt-drawer-btn--library";
+  libraryBtn.append(drawerIcon("library", 21));
   libraryBtn.addEventListener("click", (event) => {
     event.preventDefault();
     onOpenLibrary?.();
   });
-  offlineWrap.append(offlineTitle, offlineStatus, offlineProgress, offlineActions, libraryBtn);
+  offlineWrap.append(offlineStatus, offlineProgress, offlineActions, libraryBtn);
 
   let offlineState = {
     status: "idle",
@@ -1936,7 +1473,8 @@ export function createSideDrawer(
     btn.className = primary ? "mt-drawer-btn mt-drawer-btn--primary" : "mt-drawer-btn";
     if (action) btn.dataset.offlineAction = action;
     if (mode) btn.dataset.offlineMode = mode;
-    btn.textContent = label;
+    if (action === "download") btn.append(drawerIcon("download", 18));
+    btn.append(label);
     btn.addEventListener("click", (event) => {
       event.preventDefault();
       onClick?.();
@@ -1949,7 +1487,6 @@ export function createSideDrawer(
     const activeMode =
       st.status === "idle" ? currentViewMode : normalizeChapterMode(st.mode || currentViewMode);
     const modeLabel = activeMode === "original" ? t("viewOriginal") : t("viewTranslated");
-    offlineTitle.textContent = t("offlineChapter");
     offlineActions.textContent = "";
     offlineStatus.dataset.error = st.error ? "1" : "0";
     offlineStatus.title = st.error || "";
@@ -2011,8 +1548,17 @@ export function createSideDrawer(
       );
     }
 
-    libraryBtn.textContent = `${t("offlineLibraryShort")} (${st.libraryCount} · ${formatDrawerMb(st.libraryBytes)})`;
+    const unit = st.libraryCount === 1 ? "chapter" : t("readerChaptersCount");
+    libraryBtn.title = `${t("offlineLibrary")} · ${st.libraryCount} ${unit} · ${formatDrawerMb(st.libraryBytes)}`;
+    libraryBtn.setAttribute("aria-label", libraryBtn.title);
   };
+
+  function setViewMode(mode) {
+    currentViewMode = normalizeChapterMode(mode);
+    viewField.select.value = currentViewMode;
+    toField.select.disabled = range.disabled = currentViewMode === "original";
+    renderOffline();
+  }
 
   const setOfflineState = (nextState = {}) => {
     const rawStatus = nextState?.status;
@@ -2036,13 +1582,13 @@ export function createSideDrawer(
 
   renderOffline();
 
-  card.append(toField.wrap, viewField.wrap, sizeWrap, offlineWrap);
+  card.append(header, controls, offlineWrap);
 
   const tab = document.createElement("button");
   tab.type = "button";
   tab.className = "mt-drawer-tab";
   tab.textContent = "MANGA";
-  tab.title = t("popupTitle");
+  tab.title = heading.textContent;
   tab.setAttribute("aria-controls", card.id);
   tab.setAttribute("aria-expanded", "false");
   const setOpen = (open) => {
@@ -2069,11 +1615,7 @@ export function createSideDrawer(
         syncSliderDisplay(nextSettings[PREFERENCE_KEY.FONT_SIZE]);
         setTheme(nextSettings[PREFERENCE_KEY.UI_THEME]);
       }
-      if (viewMode) {
-        currentViewMode = normalizeChapterMode(viewMode);
-        viewField.select.value = currentViewMode;
-        renderOffline();
-      }
+      if (viewMode) setViewMode(viewMode);
     },
     refreshLabels() {
       toField.title.textContent = t("drawerTo");
@@ -2082,10 +1624,10 @@ export function createSideDrawer(
       viewField.select.options[1].textContent = t("viewOriginal");
       sizeLabel.textContent = t("fontSize");
       range.setAttribute("aria-label", t("fontSize"));
-      tickAuto.textContent = t("fontSizeAuto");
-      tab.title = t("popupTitle");
-      const val = Number(range.value);
-      syncSliderDisplay(val <= 7 ? "auto" : val);
+      heading.textContent = t("sectionReaderTools");
+      tab.title = heading.textContent;
+      offlineWrap.setAttribute("aria-label", t("offlineChapter"));
+      syncSliderDisplay(sliderSize());
       renderOffline();
     },
     hide() {
@@ -2095,7 +1637,6 @@ export function createSideDrawer(
       drawer.hidden = false;
     },
     destroy() {
-      clearTimeout(saveTimer);
       drawer.remove();
     },
   };

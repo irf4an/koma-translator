@@ -1,4 +1,4 @@
-// Token-efficient 1-page JSON LLM text translator for hybrid "Local OCR + LLM Translate" mode.
+// Token-efficient 1-page JSON LLM text translator for hybrid "LLM Translate" mode.
 // Supports Groq (Free Tier), Gemini (Google AI), OpenRouter, Ollama (Local), OpenAI, and Custom
 // OpenAI-compatible endpoints. Zero image/vision upload; strict errors (no silent Google fallback).
 import { BYOK_PROVIDERS } from "../shared/consts.js";
@@ -529,7 +529,7 @@ export async function runByokTextTranslate({
   const cfg = resolveProviderConfig(provider, model, baseUrl);
   const key = String(apiKey || "").trim();
   if (cfg.requiresKey && !key) {
-    throw new Error(`${cfg.label} API key is not configured (Settings -> Local OCR + LLM Translate)`);
+    throw new Error(`${cfg.label} API key is not configured (Settings -> LLM Translate)`);
   }
 
   const callProvider = (batchTexts) => {

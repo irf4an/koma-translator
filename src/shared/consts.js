@@ -98,8 +98,8 @@ export const PREFERENCE_KEY = {
 };
 
 export const ENGINE_MODES = [
-  ["local", "Local OCR + Google Translate"],
-  ["byok", "Local OCR + LLM Translate"],
+  ["local", "Google Translate"],
+  ["byok", "LLM Translate"],
 ];
 
 // [code, label, defaultModel, apiKeyUrl, defaultBaseUrl, requiresKey]
@@ -135,7 +135,7 @@ export const DEFAULT_VALUE = {
   [PREFERENCE_KEY.BUBBLES_ONLY]: false,
   [PREFERENCE_KEY.AI_INPAINTING]: true,
   [PREFERENCE_KEY.SYSTEM_LANGUAGE]: "auto",
-  [PREFERENCE_KEY.UI_THEME]: "classic",
+  [PREFERENCE_KEY.UI_THEME]: "koma-pop",
   [PREFERENCE_KEY.ENGINE_MODE]: "local",
   [PREFERENCE_KEY.BYOK_PROVIDER]: "groq",
   [PREFERENCE_KEY.BYOK_API_KEY]: "",

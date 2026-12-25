@@ -810,33 +810,48 @@ function indexedReaderTargets(targets, count) {
   return null;
 }
 
-// MangaFire virtualizes its reader. The progress bar retains every page number
-// even when only the current page and its immediate neighbors have images.
-async function mangaFirePageCount(signal) {
+// MangaFire virtualizes its reader. The progress bar and page slots retain every
+// page number even when only the current page and its immediate neighbors have images.
+async function mangaFirePageCount(signal, expectedPages = 0) {
   if (!/(^|\.)mangafire\.to$/i.test(location.hostname)) return 0;
+  let best = 0;
   for (const delay of [0, 150, 350, 750, 1500, 2500]) {
     if (delay) await sleepWithAbort(delay, signal);
     const buttons = [...document.querySelectorAll("button.reader-progress__segment")];
     if (buttons.length && buttons.every((button, i) =>
-      button.getAttribute("aria-label") === `Page ${i + 1} of ${buttons.length}`)) return buttons.length;
+      button.getAttribute("aria-label") === `Page ${i + 1} of ${buttons.length}`)) {
+      best = Math.max(best, buttons.length);
+      if (!expectedPages || best >= expectedPages) return best;
+    }
+    const slots = [...document.querySelectorAll(".reader-page[data-index]")];
+    if (slots.length && slots.every((slot, i) => slot.getAttribute("data-index") === String(i))) {
+      best = Math.max(best, slots.length);
+      if (!expectedPages || best >= expectedPages) return best;
+    }
   }
-  return 0;
+  return best;
 }
 
 export async function loadMangaFirePage(number, count, signal) {
-  const find = () => {
+  const find = ({ allowPendingUrl = document.hidden } = {}) => {
     const img = document.querySelector(`img.reader-page__image[alt="Page ${number}"]`);
-    if (!img?.isConnected) return null;
-    const loaded = loadedPageUrl(img);
-    if (loaded) return { kind: "img", el: img, url: loaded };
-    // The browser can defer lazy decoding indefinitely in a collapsed tab.
-    // Fetch the exact numbered page through the existing credentialed proxy.
-    if (document.hidden) {
-      const url = extractLazyImageUrl(img, location.href);
-      if (/^https?:\/\//i.test(url) && !isPlaceholderImageUrl(url)) {
-        return { kind: "img", el: img, url };
-      }
+    if (img?.isConnected) {
+      const loaded = loadedPageUrl(img);
+      if (loaded) return { kind: "img", el: img, url: loaded };
       if (img.loading === "lazy") img.loading = "eager";
+      // The browser can defer lazy decoding in hidden tabs or stall on a visible img.
+      // Fetch the exact numbered page through the existing credentialed proxy.
+      if (allowPendingUrl) {
+        const url = extractLazyImageUrl(img, location.href);
+        if (/^https?:\/\//i.test(url) && !isPlaceholderImageUrl(url)) {
+          return { kind: "img", el: img, url };
+        }
+      }
+    }
+    const slotEl = document.querySelector(`.reader-page[data-index="${number - 1}"]`);
+    const canvas = slotEl?.querySelector?.("canvas");
+    if (canvas?.isConnected && isCanvasPopulated(canvas)) {
+      return { kind: "canvas", el: canvas, url: "" };
     }
     return null;
   };
@@ -846,28 +861,33 @@ export async function loadMangaFirePage(number, count, signal) {
   const segment = (n) => document.querySelector(
     `button.reader-progress__segment[aria-label="Page ${n} of ${count}"]`
   );
-  const button = segment(number);
-  button?.click();
-  const slot = document.hidden && document.querySelector(`.reader-page[data-index="${number - 1}"]`);
-  if (!button && !slot) return null;
-  // Long strip keeps zero-based slots but mounts images only near the viewport.
-  // Hidden tabs can defer smooth scrolling and native scroll notifications.
-  if (slot) {
-    slot.scrollIntoView({ block: "center", behavior: "instant" });
-    for (let el = slot.parentElement; el; el = el.parentElement) {
-      el.dispatchEvent(new Event("scroll"));
+  const scrollSlot = (slotEl) => {
+    if (!slotEl || slotEl.isConnected === false) return;
+    slotEl.scrollIntoView?.({ block: "center", behavior: "instant" });
+    for (let el = slotEl.parentElement; el; el = el.parentElement) {
+      el.dispatchEvent?.(new Event("scroll"));
     }
-    window.dispatchEvent(new Event("scroll"));
-    window.dispatchEvent(new Event("resize"));
-  }
+    window.dispatchEvent?.(new Event("scroll"));
+    window.dispatchEvent?.(new Event("resize"));
+  };
+  const button = segment(number);
+  const slot = document.querySelector(`.reader-page[data-index="${number - 1}"]`);
+  if (!button && !slot) return null;
+  button?.click();
+  // Long strip keeps zero-based slots but mounts images only near the viewport.
+  // Jump directly to the slot so both visible and hidden tabs mount the image.
+  if (slot) scrollSlot(slot);
   const immediate = find();
   if (immediate) return immediate;
   return new Promise((resolve, reject) => {
+    let retryBack = null;
     const finish = (target) => {
       clearTimeout(timeout);
       clearTimeout(retry);
+      clearTimeout(retryBack);
       observer.disconnect();
       document.removeEventListener("load", check, true);
+      document.removeEventListener("error", checkError, true);
       signal.removeEventListener("abort", abort);
       if (signal.aborted) reject(abortError());
       else resolve(target);
@@ -876,19 +896,44 @@ export async function loadMangaFirePage(number, count, signal) {
       const target = find();
       if (target) finish(target);
     };
+    const checkError = (event) => {
+      const node = event?.target;
+      if (node?.matches?.(`img.reader-page__image[alt="Page ${number}"]`)) {
+        const fallback = find({ allowPendingUrl: true });
+        if (fallback) finish(fallback);
+      }
+    };
     const abort = () => finish(null);
     // A nearby jump can remount the same image when the reader ignores
     // a click on its already-selected page. Only accept the requested alt.
     const retry = setTimeout(() => {
-      if (!signal.aborted && count > 1) segment(number < count ? number + 1 : number - 1)?.click();
+      if (signal.aborted) return;
+      const liveSlot = document.querySelector(`.reader-page[data-index="${number - 1}"]`);
+      if (liveSlot && liveSlot.isConnected !== false) {
+        scrollSlot(liveSlot);
+        const pending = find({ allowPendingUrl: true });
+        if (pending) {
+          finish(pending);
+          return;
+        }
+      }
+      if (count > 1) {
+        segment(number < count ? number + 1 : number - 1)?.click();
+        retryBack = setTimeout(() => {
+          if (signal.aborted) return;
+          segment(number)?.click();
+          if (liveSlot && liveSlot.isConnected !== false) scrollSlot(liveSlot);
+        }, 400);
+      }
     }, 2500);
-    const timeout = setTimeout(() => finish(find()), 6500);
+    const timeout = setTimeout(() => finish(find({ allowPendingUrl: true })), 6500);
     const observer = new MutationObserver(check);
     observer.observe(document.documentElement, {
       subtree: true, childList: true, attributes: true,
       attributeFilter: ["alt", "src", "srcset", "data-src"],
     });
     document.addEventListener("load", check, true);
+    document.addEventListener("error", checkError, true);
     signal.addEventListener("abort", abort, { once: true });
   });
 }
@@ -978,63 +1023,79 @@ async function discoverAllChapterTargets(signal, {
     const maxSteps = 420;
     const bottomRetryDelays = [250, 350, 450, 550];
     // For a nearly complete strip, sweep only the remaining tail and a small
-    // overlap. The final count is still checked before mapping any page.
+    // overlap first. If earlier virtualized/lazy pages were skipped, fall back
+    // to a clean full top-to-bottom sweep so page order and count stay exact.
     const tail = firstMissing > 2 && expectedPages > firstMissing;
-    let y = tail ? Math.max(0, getScrollHeight() - getClientHeight()) *
+    const tailStartY = tail ? Math.max(0, getScrollHeight() - getClientHeight()) *
       (firstMissing - 2) / expectedPages : 0;
 
-    for (let stepIdx = 0; stepIdx < maxSteps; stepIdx += 1) {
-      if (signal?.aborted) throw abortError();
-      const ch = getClientHeight();
-      const sh = getScrollHeight();
-      if (sh <= ch + 120 && stepIdx > 0) break;
+    const runSweep = async (startY, { stopAtExpected = false } = {}) => {
+      let y = startY;
+      for (let stepIdx = 0; stepIdx < maxSteps; stepIdx += 1) {
+        if (signal?.aborted) throw abortError();
+        const ch = getClientHeight();
+        const sh = getScrollHeight();
+        if (sh <= ch + 120 && stepIdx > 0) break;
 
-      setScrollTop(y);
-      await sleepWithAbort(130, signal);
+        setScrollTop(y);
+        await sleepWithAbort(130, signal);
 
-      const snapshot = snapshotTargetsWithOrder(collectChapterTargets(), scrollContainer);
-      const prevLen = discovered.length;
-      discovered = mergeDiscoveredTargets(discovered, snapshot);
-      if (tail && discovered.length === expectedPages) break;
-      if (!scrollContainer && discovered.length) {
-        scrollContainer = findReaderScrollContainer(discovered.map((entry) => entry.target));
-      }
-      if (discovered.length !== prevLen || (backgroundMode && stepIdx % 5 === 0)) {
-        onScanProgress?.(discovered.length);
-      }
-
-      const nextSh = getScrollHeight();
-      const step = backgroundMode
-        ? Math.max(1000, Math.round(ch * 1.5))
-        : Math.max(360, Math.round(ch * 0.85));
-      if (y + ch >= nextSh - 24) {
-        let expanded = false;
-        for (const delayMs of bottomRetryDelays) {
-          setScrollTop(Math.max(0, getScrollHeight() - ch));
-          await sleepWithAbort(delayMs, signal);
-          const lateSnapshot = snapshotTargetsWithOrder(collectChapterTargets(), scrollContainer);
-          const latePrevLen = discovered.length;
-          discovered = mergeDiscoveredTargets(discovered, lateSnapshot);
-          if (!scrollContainer && discovered.length) {
-            scrollContainer = findReaderScrollContainer(discovered.map((entry) => entry.target));
-          }
-          if (discovered.length !== latePrevLen || backgroundMode) {
-            onScanProgress?.(discovered.length);
-          }
-          const grewSh = getScrollHeight();
-          if (grewSh > nextSh + 40 || discovered.length > latePrevLen) {
-            y = Math.min(Math.max(0, nextSh - ch) + step, Math.max(0, grewSh - ch));
-            expanded = true;
-            break;
-          }
+        const snapshot = snapshotTargetsWithOrder(collectChapterTargets(), scrollContainer);
+        const prevLen = discovered.length;
+        discovered = mergeDiscoveredTargets(discovered, snapshot);
+        if (stopAtExpected && discovered.length >= expectedPages) break;
+        if (!scrollContainer && discovered.length) {
+          scrollContainer = findReaderScrollContainer(discovered.map((entry) => entry.target));
         }
-        if (expanded) continue;
-        break;
+        if (discovered.length !== prevLen || (backgroundMode && stepIdx % 5 === 0)) {
+          onScanProgress?.(discovered.length);
+        }
+
+        const nextSh = getScrollHeight();
+        const step = backgroundMode
+          ? Math.max(1000, Math.round(ch * 1.5))
+          : Math.max(360, Math.round(ch * 0.85));
+        if (y + ch >= nextSh - 24) {
+          let expanded = false;
+          for (const delayMs of bottomRetryDelays) {
+            setScrollTop(Math.max(0, getScrollHeight() - ch));
+            await sleepWithAbort(delayMs, signal);
+            const lateSnapshot = snapshotTargetsWithOrder(collectChapterTargets(), scrollContainer);
+            const latePrevLen = discovered.length;
+            discovered = mergeDiscoveredTargets(discovered, lateSnapshot);
+            if (!scrollContainer && discovered.length) {
+              scrollContainer = findReaderScrollContainer(discovered.map((entry) => entry.target));
+            }
+            if (discovered.length !== latePrevLen || backgroundMode) {
+              onScanProgress?.(discovered.length);
+            }
+            const grewSh = getScrollHeight();
+            if (grewSh > nextSh + 40 || discovered.length > latePrevLen) {
+              y = Math.min(Math.max(0, nextSh - ch) + step, Math.max(0, grewSh - ch));
+              expanded = true;
+              break;
+            }
+          }
+          if (expanded) continue;
+          break;
+        }
+        y += step;
       }
-      y += step;
+    };
+
+    await runSweep(tailStartY, { stopAtExpected: tail });
+
+    let fullSweepRan = !tail;
+    if (tail && discovered.length < expectedPages) {
+      setScrollTop(0);
+      await sleepWithAbort(130, signal);
+      discovered = mergeDiscoveredTargets([], snapshotTargetsWithOrder(collectChapterTargets(), scrollContainer));
+      onScanProgress?.(discovered.length);
+      await runSweep(0, { stopAtExpected: false });
+      fullSweepRan = true;
     }
 
-    const slots = findScrollSweepSlots().filter((el) => !tail ||
+    const slots = findScrollSweepSlots().filter((el) => fullSweepRan ||
       el.getBoundingClientRect().bottom >= 0).slice(0, 60);
     if (slots.length) {
       for (const el of slots) {
@@ -1964,7 +2025,7 @@ export function createChapterDownloader({
         totalPages = expectedPages;
         const firstMissing = computeMissingPageIndices(expectedPages, savedIndices)[0] || 0;
         const discoveryStart = performance.now();
-        const numberedPages = silentUnload ? await mangaFirePageCount(signal) : 0;
+        const numberedPages = await mangaFirePageCount(signal, expectedPages);
         const targetsByNumber = numberedPages ? Array(numberedPages).fill(null) : null;
         let targets = targetsByNumber || await resumeReaderTargets(expectedPages, savedIndices, signal, manifest);
         const fastResume = !numberedPages && Boolean(targets);
@@ -2104,7 +2165,9 @@ export function createChapterDownloader({
         const imagePacer = silentUnload ? createPagePacer(profile, signal) : null;
         const translationPacer = silentUnload ? createPagePacer(profile, signal) : null;
         const google = !isOriginal && (settings?.[PREFERENCE_KEY.ENGINE_MODE] || "local") === "local";
-        const prefetch = numberedPages ? createReaderPrefetch(profile, signal, imagePacer, isOriginal, google) : null;
+        const prefetch = silentUnload && numberedPages
+          ? createReaderPrefetch(profile, signal, imagePacer, isOriginal, google)
+          : null;
         if (useLlm && prefetch) {
           pipeline = createLlmOcrPipeline({
             profile, signal, peek: prefetch.peek,

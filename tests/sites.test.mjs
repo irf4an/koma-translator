@@ -5,6 +5,8 @@ import { fileURLToPath } from "node:url";
 
 import { DEFAULT_VALUE, PREFERENCE_KEY } from "../src/shared/consts.js";
 import { setUiLang, t } from "../src/shared/i18n.js";
+import { DEFAULT_UI_THEME, UI_THEMES, normalizeUiTheme } from "../src/shared/ui-theme.js";
+import { currentComicSite } from "../src/shared/sites-hub.js";
 import {
   BUILTIN_SITES,
   RAW_SOURCE_LANGS,
@@ -33,6 +35,14 @@ import {
 } from "../src/shared/storage.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+{
+  const sites = [{ host: "example.com" }, { host: "reader.example.com" }];
+  assert.equal(currentComicSite(sites, "www.EXAMPLE.com"), sites[0]);
+  assert.equal(currentComicSite(sites, "cdn.reader.example.com"), sites[1]);
+  assert.equal(currentComicSite(sites, "notexample.com"), null);
+  assert.equal(currentComicSite(sites, ""), null);
+}
 const readText = (relPath) => fs.readFileSync(path.join(ROOT, relPath), "utf8");
 
 function createChromeMock(initialSync = {}, initialLocal = {}) {
@@ -453,7 +463,14 @@ function createChromeMock(initialSync = {}, initialLocal = {}) {
   assert.match(popupHtml, /id=["']root["']/);
 
   const sidepanelHtml = readText("src/sidepanel/sidepanel.html");
-  assert.match(sidepanelHtml, /data-mt-theme=["']classic["']/);
+  assert.equal(DEFAULT_VALUE[PREFERENCE_KEY.UI_THEME], DEFAULT_UI_THEME);
+  assert.equal(DEFAULT_UI_THEME, "koma-pop");
+  for (const id of ["classic", "shounen", "shoujo", "cherry-soda", "blue-hour", undefined, "unknown"]) {
+    assert.equal(normalizeUiTheme(id), DEFAULT_UI_THEME);
+  }
+  assert.equal(new Set(UI_THEMES.map(theme => theme.id)).size, 4);
+  for (const { id } of UI_THEMES) assert.equal(normalizeUiTheme(id), id);
+  assert.match(sidepanelHtml, /data-mt-theme=["']koma-pop["']/);
   assert.ok(sidepanelHtml.includes("sidepanel.css"));
   assert.match(sidepanelHtml, /id=["']root["']/);
   assert.ok(sidepanelHtml.includes("sidepanel.bundle.js"));
@@ -608,7 +625,7 @@ function createChromeMock(initialSync = {}, initialLocal = {}) {
 
     const env = createChromeMock({
       [PREFERENCE_KEY.SYSTEM_LANGUAGE]: "en",
-      [PREFERENCE_KEY.UI_THEME]: "classic",
+      [PREFERENCE_KEY.UI_THEME]: "koma-pop",
       [PREFERENCE_KEY.ALLOW_LIST]: [],
       [PREFERENCE_KEY.PINNED_SITES]: [],
       [PREFERENCE_KEY.HIDDEN_SITES]: [],
@@ -624,12 +641,12 @@ function createChromeMock(initialSync = {}, initialLocal = {}) {
     listeners[0](
       {
         [PREFERENCE_KEY.SYSTEM_LANGUAGE]: { oldValue: "en", newValue: "id" },
-        [PREFERENCE_KEY.UI_THEME]: { oldValue: "classic", newValue: "shounen" },
+        [PREFERENCE_KEY.UI_THEME]: { oldValue: "koma-pop", newValue: "matcha" },
       },
       "sync",
     );
 
-    assert.equal(globalThis.document.documentElement.dataset.mtTheme, "shounen");
+    assert.equal(globalThis.document.documentElement.dataset.mtTheme, "matcha");
     const rows = findAll(root, (n) => n.className === "site-row");
     assert.equal(rows.length, BUILTIN_SITES.length, "all built-in comic sites must render as clean rows");
     assert.equal(findAll(root, (n) => n.className === "status-on").length, 0, "rows must not show ON pills");
@@ -638,6 +655,15 @@ function createChromeMock(initialSync = {}, initialLocal = {}) {
     const tabs = findAll(root, (n) => n.tagName === "BUTTON" && n.className.split(" ").includes("filter-tab"));
     assert.equal(tabs.length, 5, "single-row filter bar must have 5 category tabs");
     assert.equal(tabs[0].textContent, "Semua", "first tab must translate to Indonesian");
+    tabs[2].onclick();
+    assert.equal(tabs[2].getAttribute("aria-pressed"), "true");
+    assert.equal(findAll(root, (n) => n.className === "site-row").length,
+      BUILTIN_SITES.filter((site) => site.category === "manhwa").length);
+    const search = findAll(root, (n) => n.type === "search")[0];
+    search.oninput({ target: { value: "not-in-catalog" } });
+    assert.equal(findAll(root, (n) => n.className === "empty-state").length, 1);
+    findAll(root, (n) => n.className === "empty-reset-btn")[0].onclick();
+    assert.equal(findAll(root, (n) => n.className === "site-row").length, BUILTIN_SITES.length);
   } finally {
     globalThis.document = prevDocument;
     globalThis.chrome = prevChrome;

@@ -19,12 +19,15 @@ await rm(outdir, { recursive: true, force: true });
 await mkdir(outdir, { recursive: true });
 
 for (const [name, entry] of entries) {
+  const popup = name === "popup";
   const result = await build({
     entrypoints: [path.join(root, entry)],
     outdir,
-    naming: `${name}.bundle.js`,
+    naming: { entry: `${name}.bundle.js`, chunk: "popup-[name].js" },
     target: "browser",
-    format: "iife",
+    // The popup can import its settings UI on demand. Injected scripts stay self-contained.
+    format: popup ? "esm" : "iife",
+    splitting: popup,
     minify: true,
     sourcemap: "none",
   });

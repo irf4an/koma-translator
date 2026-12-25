@@ -1,0 +1,1 @@
+export const KOMA_EMBLEM = `<svg viewBox="0 0 54 46" stroke="black" stroke-width="2.7" stroke-linejoin="round" stroke-linecap="round"><path d="M31 14C53 10 59 37 42 39l-2 5-9-5C12 38 12 17 31 14Z" fill="var(--mt-ui-secondary)"/><path fill="white" d="M16 4C40-3 46 22 29 27L18 29l-7 7-1-7C-3 24 0 7 16 4Z"/><path d="m10 15 16-4m-15 9 10-2"/></svg>`;

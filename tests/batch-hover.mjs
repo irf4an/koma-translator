@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import assert from "node:assert/strict";
 import { chromium } from "playwright-core";
 
@@ -19,7 +20,8 @@ try {
     });
   });
   await page.goto("https://example.test/title/example");
-  await page.evaluate(async () => {
+  const popupHtml = await readFile("src/popup/popup.html", "utf8");
+  await page.evaluate(async (html) => {
     window.chrome.i18n = { getUILanguage: () => "en" };
     window.chrome.runtime = { sendMessage: (_, cb) => cb({ ok: true, savedIds: [] }) };
     window.chrome.tabs = { query: async () => [{ url: location.href }] };
@@ -38,8 +40,7 @@ try {
         },
       },
     };
-    const root = document.createElement("div");
-    root.id = "root";
+    const root = new DOMParser().parseFromString(html, "text/html").getElementById("root");
     root.hidden = true;
     document.body.append(root);
     await import("/src/popup/main.js");
@@ -49,12 +50,33 @@ try {
     window.drawer = createBatchDrawer(ensureRoot(), { toLang: "id" });
     chrome.storage.onChanged.addListener(({ toLang }) => window.drawer.setTargetLanguage(toLang.newValue));
     window.drawer.open();
-  });
+  }, popupHtml);
   await page.locator(".mt-batch-empty button").click();
   const target = page.locator(".mt-batch-target select");
   const popup = page.locator("#root select[data-setting='toLang']");
   await popup.waitFor({ state: "attached" });
   await target.waitFor();
+  const actions = page.locator(".mt-batch-link-group button");
+  await page.setViewportSize({ width: 360, height: 640 });
+  assert.deepEqual(await actions.evaluateAll((buttons) => buttons.map(b => b.offsetHeight)), [38, 38, 38]);
+  await actions.nth(0).click();
+  assert.equal(await page.locator(".mt-batch-row").first().getAttribute("aria-checked"), "true");
+  await actions.nth(1).click();
+  assert.equal(await page.locator(".mt-batch-row").first().getAttribute("aria-checked"), "false");
+  await actions.nth(2).click();
+  await page.locator(".mt-batch-rescan:enabled").waitFor();
+  assert.equal(await page.locator(".mt-batch-head button").count(), 0);
+  const tab = page.locator(".mt-batch-drawer .mt-drawer-tab");
+  await tab.click();
+  assert.equal(await tab.getAttribute("aria-expanded"), "false");
+  await tab.click();
+  assert.equal(await tab.getAttribute("aria-expanded"), "true");
+  await target.press("Escape");
+  assert.equal(await tab.getAttribute("aria-expanded"), "false");
+  assert.ok(await tab.evaluate(el => el === document.activeElement));
+  await tab.click();
+  await page.setViewportSize({ width: 1280, height: 720 });
+  console.log("PASS narrow drawer selection controls, rescan, MANGA toggle and Escape");
   assert.equal(await target.inputValue(), "id");
   const options = (field) => field.locator("option").evaluateAll((nodes) => nodes.map((n) => [n.value, n.text]));
   assert.deepEqual(await options(target), await options(popup));
@@ -84,6 +106,8 @@ try {
     window.drawer.syncBatchState({ status: "running", seriesUrl: location.href, mode: "translated", toLang: "ms", items: [] });
   });
   assert.equal(await target.isDisabled(), true);
+  assert.equal(await actions.count(), 3);
+  assert.ok(await actions.evaluateAll(buttons => buttons.every(b => b.disabled)));
   await popup.selectOption("id", { force: true });
   assert.equal(await target.inputValue(), "ms");
   await page.evaluate(() => window.drawer.syncBatchState({ status: "idle", items: [] }));

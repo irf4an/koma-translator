@@ -15,8 +15,7 @@ export const LOCAL_ONLY_KEYS = new Set([
   PREFERENCE_KEY.CUSTOM_SITES,
 ]);
 
-export async function getSettings() {
-  const allKeys = Object.keys(DEFAULT_VALUE);
+export async function getSettings(allKeys = Object.keys(DEFAULT_VALUE)) {
   const syncKeys = allKeys.filter((k) => !LOCAL_ONLY_KEYS.has(k));
   const localKeys = allKeys.filter((k) => LOCAL_ONLY_KEYS.has(k));
   const [syncStored, localStored] = await Promise.all([
@@ -25,7 +24,7 @@ export async function getSettings() {
   ]);
   return {
     ...DEFAULT_VALUE,
-    [PREFERENCE_KEY.TO_LANG]: inferDefaultTargetLang(),
+    [PREFERENCE_KEY.TO_LANG]: syncStored[PREFERENCE_KEY.TO_LANG] ?? inferDefaultTargetLang(),
     ...syncStored,
     ...localStored,
   };
