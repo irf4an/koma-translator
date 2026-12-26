@@ -540,14 +540,14 @@ function createLibraryWelcome() {
   ]);
 }
 
-async function populateFeatureDetails(container, key) {
+async function populateFeatureDetails(heading, container, key) {
   // Only hydrate this card. Search or navigation may replace it during the read.
   const meta = await getSeriesMeta(key).catch(() => null);
   if (!container.isConnected || !meta) return;
 
   const facts = [meta.format, meta.year, localizeSeriesStatus(meta.status)].filter(Boolean);
   if (facts.length) {
-    container.append(el("div", { className: "feature-facts" },
+    heading.append(el("div", { className: "feature-facts" },
       facts.map((fact) => el("span", {}, String(fact)))));
   }
 
@@ -597,8 +597,9 @@ function createLibraryFeature(series) {
   const readable = chapter && isChapterComplete(chapter);
   const openSeries = () => navigateToSeries(series.key);
   const cover = createSeriesCover(series);
+  const heading = el("div", { className: "feature-heading" }, [el("h2", {}, series.title)]);
   const details = el("div", { className: "feature-details" });
-  void populateFeatureDetails(details, series.key);
+  void populateFeatureDetails(heading, details, series.key);
   const actions = el("div", { className: "feature-actions" }, [
     readable ? el("button", { type: "button", onclick: () => navigateToChapter(chapter.id) },
       [svgIcon(ICON.book), resume ? localizedExtra("continueReading") : t("offlineRead")]) : null,
@@ -613,10 +614,10 @@ function createLibraryFeature(series) {
       ]),
       el("div", { className: "feature-copy" }, [
         el("span", { className: "feature-label" }, t("readerLatestSeries")),
-        el("h2", {}, series.title),
+        heading,
         details,
+        actions,
       ]),
-      actions,
     ]),
   ]);
 }
