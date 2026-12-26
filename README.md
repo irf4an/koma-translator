@@ -27,8 +27,8 @@
 ---
 
 ## Showcase
+https://github.com/user-attachments/assets/bef1a22a-643a-4f85-be87-29758a3a29d8
 
-https://github.com/user-attachments/assets/6555099a-501a-4134-bef3-d14a8af311f7
 
 ---
 
