@@ -1,6 +1,7 @@
 // Contextual whole-page translation: Chrome built-in Translator API (if available locally)
 // with fallback to contextual 1-page Google Translate POST packing + multi-query fallback.
 import { MAX_BATCH_CHARS, MAX_CONTEXT_CHARS, LANG_CODE, MESSAGE } from "../shared/consts.js";
+import { retryAfterMs } from "../shared/live-retry-after.js";
 
 const ENDPOINT = "https://translate.googleapis.com/translate_a/t";
 const SINGLE_ENDPOINT = "https://translate.googleapis.com/translate_a/single";
@@ -12,6 +13,20 @@ const MYMEMORY_COOLDOWN_MS = 10 * 60 * 1000;
 let gtxCooldownUntil = 0;
 let altCooldownUntil = 0;
 let myMemoryCooldownUntil = 0;
+// Live-only deadlines in reporting order: GTX, Google alt, MyMemory.
+// The ordinary provider cooldowns are shared with other translation paths.
+const liveUntil = [0, 0, 0];
+function cooling(diagnostic, service, ordinaryUntil) {
+  return Date.now() < (diagnostic?.liveLimit ? Math.max(ordinaryUntil, liveUntil[service]) : ordinaryUntil);
+}
+export function liveGoogleCooldowns() {
+  const now = Date.now();
+  return [gtxCooldownUntil, altCooldownUntil, myMemoryCooldownUntil]
+    .map((end, i) => Math.max(0, Math.max(end, liveUntil[i]) - now));
+}
+export function googleTranslationCoolingDown() {
+  return Date.now() < Math.max(gtxCooldownUntil, liveUntil[0]);
+}
 const LATIN_LETTER = /[A-Za-z\u00c0-\u024f]/g;
 const UPPER_LATIN = /[A-Z\u00c0-\u00d6\u00d8-\u00de]/g;
 const LATIN_TARGET = /^(en|id|ms|fr|de|es|pt|it|nl|tr|pl|vi|tl|sv)$/;
@@ -370,11 +385,16 @@ function fetchTranslateJson(url, options, diagnostic) {
   if (route !== "gtContext" && (route !== "gtBatch" || url.searchParams.getAll("q").length > 1)) {
     diagnostic.add("gtFallback");
   }
-  return diagnostic.request(route, trace => sendTranslateJson(url, options, trace),
+  const onRetryAfter = diagnostic.liveLimit ? ms => {
+    if (!Number.isSafeInteger(ms) || ms <= 0) return;
+    const service = route === "gtMemory" ? 2 : route === "gtAlt" ? 1 : 0;
+    liveUntil[service] = Math.max(liveUntil[service], Date.now() + ms);
+  } : null;
+  return diagnostic.request(route, trace => sendTranslateJson(url, options, trace, onRetryAfter),
     route === "gtBatch" ? url.searchParams.getAll("q").length : 0);
 }
 
-async function sendTranslateJson(url, { method = "GET", body = null, signal } = {}, trace) {
+async function sendTranslateJson(url, { method = "GET", body = null, signal } = {}, trace, liveRetryAfter) {
   if (signal?.aborted) throw new DOMException("aborted", "AbortError");
   const canUseBackground =
     typeof chrome !== "undefined" &&
@@ -392,6 +412,7 @@ async function sendTranslateJson(url, { method = "GET", body = null, signal } = 
           type: MESSAGE.TRANSLATE_FETCH,
           payload: {
             ...(trace ? { googleDiagnostics: true } : {}),
+            ...(liveRetryAfter ? { liveRecovery: true } : {}),
             url: String(url),
             method,
             body: body != null ? String(body) : null,
@@ -409,6 +430,7 @@ async function sendTranslateJson(url, { method = "GET", body = null, signal } = 
       );
     });
     if (signal?.aborted) throw new DOMException("aborted", "AbortError");
+    if (res?.status === 429 && res.retryAfterMs) liveRetryAfter?.(res.retryAfterMs);
     return res;
   }
 
@@ -418,6 +440,11 @@ async function sendTranslateJson(url, { method = "GET", body = null, signal } = 
   const start = trace && performance.now();
   const response = await fetch(url, init);
   if (!response.ok) {
+    if (liveRetryAfter && response.status === 429) {
+      const ms = retryAfterMs(response.headers?.get("Retry-After"));
+      liveRetryAfter(ms);
+      return { ok: false, status: 429, error: "Translate HTTP 429", retryAfterMs: ms };
+    }
     return { ok: false, status: response.status, error: `Translate HTTP ${response.status}` };
   }
   if (trace) trace.stage = "body";
@@ -435,7 +462,8 @@ function toMyMemoryLang(code, fallback = "en") {
 }
 
 async function translateWithMyMemory(texts, { from, to, signal, diagnostic }) {
-  if (Date.now() < myMemoryCooldownUntil) {
+  if (cooling(diagnostic, 2, myMemoryCooldownUntil)) {
+    diagnostic?.liveLimit?.(2, "cooldown");
     diagnostic?.add("gtCooldown");
     throw new Error("Translate HTTP 429 (MyMemory cooldown)");
   }
@@ -459,6 +487,7 @@ async function translateWithMyMemory(texts, { from, to, signal, diagnostic }) {
     const payload = res.json;
     const status = Number(payload?.responseStatus || 200);
     if (payload?.quotaFinished || status === 429) {
+      diagnostic?.liveLimit?.(2, "quota");
       diagnostic?.add("gtQuota");
       myMemoryCooldownUntil = Date.now() + MYMEMORY_COOLDOWN_MS;
       throw new Error("Translate HTTP 429 (MyMemory quota)");
@@ -504,7 +533,8 @@ async function translateWithMyMemory(texts, { from, to, signal, diagnostic }) {
 }
 
 async function translateContextualAltGet(texts, { from, to, signal, diagnostic }) {
-  if (Date.now() < altCooldownUntil) {
+  if (cooling(diagnostic, 1, altCooldownUntil)) {
+    diagnostic?.liveLimit?.(1, "cooldown");
     diagnostic?.add("gtCooldown");
     return translateWithMyMemory(texts, { from, to, signal, diagnostic });
   }
@@ -592,7 +622,7 @@ async function translateContextualGoogle(texts, { from, to, signal, diagnostic }
   const packed = buildContextualDocument(texts);
   const sl = toApiLang(from);
   const tl = toApiLang(to);
-  if (Date.now() >= gtxCooldownUntil) {
+  if (!cooling(diagnostic, 0, gtxCooldownUntil)) {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       if (attempt > 0) {
         diagnostic?.retry();
@@ -627,7 +657,8 @@ async function translateContextualGoogle(texts, { from, to, signal, diagnostic }
     }
   }
   // If googleapis gtx is rate-limited (HTTP 429), immediately use translate.google.com client=at GET.
-  if (Date.now() < gtxCooldownUntil) {
+  if (cooling(diagnostic, 0, gtxCooldownUntil)) {
+    diagnostic?.liveLimit?.(0, "cooldown");
     diagnostic?.add("gtCooldown");
     try {
       return await translateContextualAltGet(texts, { from, to, signal, diagnostic });
@@ -659,7 +690,10 @@ function sleep(ms, signal) {
 async function translateSingleFallback(texts, { from, to, signal, diagnostic }) {
   const sl = toApiLang(from);
   const tl = toApiLang(to);
-  const useAlt = Date.now() < gtxCooldownUntil;
+  const useAlt = cooling(diagnostic, 0, gtxCooldownUntil);
+  if (useAlt && diagnostic?.liveLimit && cooling(diagnostic, 1, altCooldownUntil)) {
+    return translateContextualAltGet(texts, { from, to, signal, diagnostic });
+  }
   const out = [];
   for (const text of texts) {
     if (signal?.aborted) throw new DOMException("aborted", "AbortError");
@@ -685,7 +719,8 @@ async function translateSingleFallback(texts, { from, to, signal, diagnostic }) 
 }
 
 async function translateBatch(texts, { from, to, signal, diagnostic }) {
-  if (Date.now() < gtxCooldownUntil) {
+  if (cooling(diagnostic, 0, gtxCooldownUntil)) {
+    diagnostic?.liveLimit?.(0, "cooldown");
     diagnostic?.add("gtCooldown");
     return translateContextualAltGet(texts, { from, to, signal, diagnostic });
   }
@@ -812,7 +847,7 @@ export async function translateTexts(entries, { from, to, signal, diagnostic }) 
 // Hybrid "Local OCR + LLM Translate": sends 1-page compact bubble text JSON to the background
 // BYOK LLM client with optional previous-page context. Strict error policy (never silently
 // falls back to Google Translate on rate limits, auth errors, or network failure).
-export async function translateTextsWithByok(entries, { from, to, previousContext = [], signal } = {}) {
+export async function translateTextsWithByok(entries, { from, to, previousContext = [], signal, liveReader = false, onLiveRequests } = {}) {
   if (!Array.isArray(entries) || !entries.length) return [];
   if (signal?.aborted) throw new DOMException("aborted", "AbortError");
 
@@ -843,11 +878,14 @@ export async function translateTextsWithByok(entries, { from, to, previousContex
     }
     const onAbort = () => reject(new DOMException("aborted", "AbortError"));
     signal?.addEventListener("abort", onAbort, { once: true });
+    const sent = onLiveRequests && performance.now();
     chrome.runtime.sendMessage(
       {
         target: "background",
         type: MESSAGE.BYOK_TRANSLATE,
         payload: {
+          ...(liveReader && { liveReader: true }),
+          ...(onLiveRequests && { liveDiagnostics: true }),
           texts: prepared,
           sourceLang: detectedSrc,
           targetLang: toApiLang(to),
@@ -856,6 +894,9 @@ export async function translateTextsWithByok(entries, { from, to, previousContex
       },
       (res) => {
         signal?.removeEventListener("abort", onAbort);
+        if (res?.liveRequests && onLiveRequests) {
+          onLiveRequests(res.liveRequests, { ...res.liveMetrics, rpc: performance.now() - sent });
+        }
         if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
         else if (!res?.ok) reject(new Error(res?.error || "LLM translation failed"));
         else resolve(res.result);

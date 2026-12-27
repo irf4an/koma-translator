@@ -1,4 +1,5 @@
 import { addMetric, elapsedMetric } from "../shared/deep-profile.js";
+import { liveResources } from "./live-google-resources.js";
 // Hybrid Selective Local AI Inpainting using LaMa-Manga INT8 ONNX (Apache-2.0).
 // Model: Liiesl/lama-manga-onnx-quant (lama-manga_int8.onnx, ~57 MB, derived from mayocream/lama-manga-onnx).
 // Runs strictly on-device via onnxruntime-web (WebGPU) ONLY for complex non-bubble,
@@ -49,14 +50,19 @@ function waitForOcrIdle() {
   return new Promise((resolve) => ocrIdleWaiters.push(resolve));
 }
 
-function scheduleLamaTask(fn, { priority = "high" } = {}) {
+function scheduleLamaTask(fn, { priority = "high", live } = {}) {
   return new Promise((resolve) => {
     const task = { fn, resolve };
+    if (live) {
+      task.live = live;
+      task.endWait = liveResources.queued(live, pendingLamaTasks.length);
+    }
     if (priority === "high") pendingLamaTasks.unshift(task);
     else pendingLamaTasks.push(task);
     // Drop stale off-screen jobs beyond the 2-slot cap so they keep their fast Phase 1 inpaint.
     while (pendingLamaTasks.length > MAX_QUEUED_LAMA_TASKS) {
       const dropped = pendingLamaTasks.pop();
+      dropped?.endWait?.(true);
       dropped?.resolve(null);
     }
     drainLamaQueue();
@@ -68,15 +74,21 @@ async function drainLamaQueue() {
   lamaBusy = true;
   try {
     while (pendingLamaTasks.length) {
+      if (activeOcrCount) liveResources.setBlocker("ocr");
       await waitForOcrIdle();
+      liveResources.setBlocker(null);
       const task = pendingLamaTasks.shift();
       if (!task) continue;
+      task.endWait?.(false);
+      liveResources.setBlocker("task");
       let result = null;
       try {
         result = await task.fn();
       } catch {
+        if (task.live) task.live.error = 1;
         result = null;
       }
+      liveResources.setBlocker(null);
       task.resolve(result);
     }
   } finally {
@@ -535,12 +547,14 @@ export async function runLamaInpaintCrops(data, lums, width, height, aiItems, ou
   if (!aiItems?.length) return handled;
 
   const { deep } = opts;
+  const live = deep?.liveGoogle;
   const planStart = deep && performance.now();
   const maskEntries = aiItems
     .map((item) => buildTightAiMask(data, lums, width, height, item))
     .filter((entry) => entry.maskedPixels > 0);
   elapsedMetric(deep, "lamaPrep", planStart);
   if (!maskEntries.length) {
+    if (live) live.emptyMask = 1;
     if (opts.googleWindow) opts.googleWindow.emptyMask = true;
     return handled;
   }
@@ -555,6 +569,7 @@ export async function runLamaInpaintCrops(data, lums, width, height, aiItems, ou
     const lamaInitStart = deep && performance.now();
     const sess = await ensureLamaReady();
     elapsedMetric(deep, "lamaInit", lamaInitStart);
+    if (live && !sess) live.noModel = 1;
     if (!sess) return null;
     const ort = globalThis.ort;
     if (!inputBuf) inputBuf = new Float32Array(4 * plane);
@@ -566,6 +581,7 @@ export async function runLamaInpaintCrops(data, lums, width, height, aiItems, ou
       const idleStart = deep && performance.now();
       await waitForOcrIdle();
       elapsedMetric(deep, "lamaQueue", idleStart);
+      if (live) elapsedMetric(live, "cropIdle", idleStart);
       const tensorStart = deep && performance.now();
       let masked = 0;
       const { wx0, wy0, winSize, entries } = crop;
@@ -636,19 +652,23 @@ export async function runLamaInpaintCrops(data, lums, width, height, aiItems, ou
       const runStart = deep && performance.now();
       let postStart;
       try {
+        if (live) liveResources.setInference(live);
         const inference = sess.run({ [inName]: inputTensor });
         finalWindow?.submitted();
         res = await inference;
         postStart = deep && performance.now();
+        if (live) liveResources.setInference(null);
         const outTensor = res[outName];
         const rawOut = outTensor?.data;
         if (rawOut && rawOut.length >= 3 * plane) {
           outData = new Float32Array(rawOut);
-        }
+        } else if (live) live.invalidOutput = 1;
       } catch (err) {
+        if (live) live.inferenceError = 1;
         if (opts.googleWindow) opts.googleWindow.failed = true;
         console.warn("[manga-translator] LaMa-Manga inference error on crop; falling back:", err);
       } finally {
+        if (live && postStart == null) liveResources.setInference(null);
         finalWindow?.settled();
         inputTensor.dispose?.();
         res?.[outName]?.dispose?.();
@@ -666,7 +686,7 @@ export async function runLamaInpaintCrops(data, lums, width, height, aiItems, ou
       results.push({ crop, outData });
     }
     return results;
-  });
+  }, { live });
 
   if (!cropOutputs) return handled;
   const compositeStart = deep && performance.now();

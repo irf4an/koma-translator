@@ -2,7 +2,7 @@ import { elapsedMetric } from "../shared/deep-profile.js";
 // Overlay bubbles drawn on top of each detected image, plus the status badge.
 import { PREFERENCE_KEY, STATUS, TARGET_LANGS } from "../shared/consts.js";
 import { normalizeChapterMode } from "../shared/chapter-db.js";
-import { t } from "../shared/i18n.js";
+import { t, uiLang } from "../shared/i18n.js";
 import { normalizeUiTheme, UI_THEME_CSS } from "../shared/ui-theme.js";
 import { KOMA_EMBLEM } from "../shared/koma-emblem.js";
 import { drawerIcon } from "./drawer-icons.js";
@@ -289,6 +289,15 @@ const CSS = `${UI_THEME_CSS}
 }
 .mt-reader-drawer[data-open="0"] .mt-reader-card { box-shadow: none; }
 .mt-reader-card > * { flex: none; }
+.mt-live-profile { margin-top: 12px; font-size: 12px; }
+.mt-live-profile summary { cursor: pointer; font-weight: 700; padding: 4px 0; }
+.mt-live-profile textarea {
+  display: block; box-sizing: border-box; width: 100%; height: min(32dvh, 205px);
+  resize: none; margin: 6px 0 9px; padding: 7px; border: 1px solid #aaa; border-radius: 7px;
+  background: white; color: #111; font: 11px/1.5 monospace; overflow-wrap: anywhere;
+}
+.mt-live-actions { display: flex; gap: 6px; }
+.mt-live-actions .mt-drawer-btn { min-height: 32px; padding: 3px; }
 .mt-reader-card [hidden] { display: none !important; }
 .mt-reader-card :is(button, label, select, input, strong, span) {
   all: unset;
@@ -1298,6 +1307,60 @@ export async function renderTranslatedImageBlob(
   });
 }
 
+// Render snapshots only on user interaction. Never poll or mutate the reader
+// while pages are being processed.
+function createLiveReport(profile) {
+  const panel = document.createElement("details");
+  panel.className = "mt-live-profile";
+  const title = document.createElement("summary");
+  const output = document.createElement("textarea");
+  output.readOnly = true;
+  output.spellcheck = false;
+  const actions = document.createElement("div");
+  actions.className = "mt-live-actions";
+  const label = (en, id) => uiLang() === "id" ? id : en;
+  function button(action) {
+    const el = document.createElement("button");
+    el.type = "button";
+    el.className = "mt-drawer-btn";
+    el.addEventListener("click", action);
+    actions.append(el);
+    return el;
+  }
+  function refresh() {
+    title.textContent = label("Live performance", "Performa langsung");
+    output.setAttribute("aria-label", title.textContent);
+    if (!panel.open) return;
+    const report = profile.report();
+    output.value = report || label("No live attempts yet.", "Belum ada proses terjemahan.");
+    update.textContent = label("Refresh", "Perbarui");
+    copy.textContent = label("Copy report", "Salin laporan");
+    reset.textContent = "Reset";
+    reset.disabled = copy.disabled = !report;
+  }
+  const update = button(refresh);
+  const copy = button(async () => {
+    refresh();
+    if (copy.disabled) return;
+    try {
+      await navigator.clipboard.writeText(output.value);
+      copy.textContent = label("Copied", "Tersalin");
+    } catch {
+      output.focus();
+      output.select();
+      copy.textContent = label("Copy manually", "Salin manual");
+    }
+  });
+  const reset = button(() => {
+    profile.reset();
+    refresh();
+  });
+  panel.append(title, output, actions);
+  panel.addEventListener("toggle", refresh);
+  refresh();
+  return { panel, refresh };
+}
+
 export function createSideDrawer(
   root,
   settings,
@@ -1312,6 +1375,7 @@ export function createSideDrawer(
     onOfflineExportCbz = () => {},
     onOfflineClear = () => {},
     onOpenLibrary = () => {},
+    liveProfile,
   } = {},
 ) {
   const drawer = document.createElement("aside");
@@ -1583,6 +1647,8 @@ export function createSideDrawer(
   renderOffline();
 
   card.append(header, controls, offlineWrap);
+  const report = liveProfile && createLiveReport(liveProfile);
+  if (report) card.append(report.panel);
 
   const tab = document.createElement("button");
   tab.type = "button";
@@ -1593,6 +1659,7 @@ export function createSideDrawer(
   tab.setAttribute("aria-expanded", "false");
   const setOpen = (open) => {
     drawer.dataset.open = open ? "1" : "0";
+    if (open) report?.refresh();
     card.inert = !open;
     tab.setAttribute("aria-expanded", String(open));
   };
@@ -1618,6 +1685,7 @@ export function createSideDrawer(
       if (viewMode) setViewMode(viewMode);
     },
     refreshLabels() {
+      report?.refresh();
       toField.title.textContent = t("drawerTo");
       viewField.title.textContent = t("drawerView");
       viewField.select.options[0].textContent = t("viewTranslated");

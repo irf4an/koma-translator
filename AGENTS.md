@@ -1,12 +1,19 @@
 # Koma Translator
 
-Read [docs/ocr-and-sites-notes.md](docs/ocr-and-sites-notes.md) before editing OCR, inpainting, reader detection, site support, or downloads. It covers implementation details, known gaps, and verification commands.
+Read [docs/ocr-and-sites-notes.md](docs/ocr-and-sites-notes.md) before editing live translation, OCR, inpainting, reader detection, site support, or downloads. It covers the live reader through L8 and batch downloads through 2C.4.
 
 ## Locate the execution path
 
-- Live translation uses `pumpWindow` and `handleTarget` in `src/content/main.js`. Its viewport lookahead is independent of batch prefetch.
+- Live translation uses `pumpWindow` and `handleTarget` in `src/content/main.js`. Both engines use `live-google-window.js` and `live-google-pipeline.js` with independent session state. Check both engines when editing these modules.
 - Tab downloads use `src/content/chapter-downloader.js`. The Google and BYOK pipelines require a numbered MangaFire batch reader. Keep their scheduling and diagnostics separate.
 - Headless downloads use `src/background/headless-downloader.js` and the offscreen page processor. Original mode preserves image bytes and bypasses OCR and translation.
+
+## Live reader invariants
+
+- Select the viewport anchor, up to two pages ahead and one behind. Image prefetch can reach three pages ahead. Limit each engine to one prefetched image and one speculative OCR job. Keep translation, context updates and overlays in foreground order.
+- Prefer the translation cache. Revalidate the selected source, dimensions, cache key and encoded bytes after a wait. Live LLM OCR can follow an index shift only for the same connected element and unique URL. Discard stale work on navigation or cancellation.
+- Keep Google service cooldowns separate from image cooldowns. For LLM, wait for tracked LaMa jobs before speculative OCR and preserve the 350 ms minimum interval between live translation starts, including manual retries.
+- Use `liveReader` for live BYOK prompt and retry policy. Keep `liveDiagnostics` observational. Batch translation and connection tests retain their own behavior. Recognition fallback and Paddle batching projections must leave inference unchanged.
 
 ## Preserve behavior
 
@@ -16,4 +23,6 @@ Read [docs/ocr-and-sites-notes.md](docs/ocr-and-sites-notes.md) before editing O
 
 ## Verify changes
 
-Run `bun run build` and `npm run test:unit` for extension changes. For language or storage changes, also run `node tests/chapter-language.mjs`. Check `git diff --cached --check` before committing. Generated bundles live in `dist/` and are rebuilt from source.
+- Run `bun run build` and `npm run test:unit` for extension changes. Generated bundles live in `dist/` and are rebuilt from source.
+- For live reader changes, run `node tests/live-google-reader.mjs` for both engines, `node tests/live-ocr-resources.mjs` for OCR parity and `node tests/reader-drawer.mjs` for report controls. The optional `npm run bench:live-llm` replay uses simulated provider replies.
+- For language or storage changes, also run `node tests/chapter-language.mjs`. Check `git diff --cached --check` before committing.

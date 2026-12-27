@@ -1,4 +1,6 @@
 import { groupGoogleOcr } from "../shared/google-resource-profile.js";
+import { liveResources } from "./live-google-resources.js";
+import { linkFallbackBubble, countFinalFallbacks } from "./live-recognition.js";
 import { createGoogleLamaWindow } from "./google-lama-window.js";
 import { addMetric, elapsedMetric, recordOcrWork, recordRender } from "../shared/deep-profile.js";
 import { timed, splitOcr } from "../shared/batch-profile.js";
@@ -1453,6 +1455,7 @@ function enqueuePendingAiInpaint(job, lamaDeep, googleConcurrent) {
   const start = performance.now();
   const googleWindow = googleConcurrent ? createGoogleLamaWindow() : null;
   const promise = runPendingAiInpaintJob(job, { deep: lamaDeep, googleWindow }).catch(() => {
+    if (lamaDeep?.liveGoogle) lamaDeep.liveGoogle.error = 1;
     if (googleWindow) googleWindow.failed = true;
     return null;
   }).then(inpaintDataUrl => {
@@ -1465,6 +1468,7 @@ function enqueuePendingAiInpaint(job, lamaDeep, googleConcurrent) {
 
 export async function ocrImage({
   googleConcurrent = false,
+  liveGoogleRegionReadback = false,
   deep,
   headlessProfile,
   dataUrl,
@@ -1516,6 +1520,7 @@ export async function ocrImage({
   }
 
   addMetric(deep, "lineCount", paddleLines?.length || 0);
+  const rec = deep?.liveRec;
   let aiRegions = null;
   if (useAiBubbleEngine) {
     try {
@@ -1523,6 +1528,7 @@ export async function ocrImage({
       // dark-panel monologues and punctuated floating dialogue are verified after OCR,
       // while wall posters, stickers, and ambient signs remain skipped.
       aiRegions = await timed(timings, "bubbles", () => detectComicBubbles(canvas, width, height, { bubblesOnly: false, deep }));
+      addMetric(rec, "regions", aiRegions?.length || 0);
       if (bubblesOnly && aiRegions?.length) {
         aiRegions = aiRegions.filter((r) => r.kind === "bubble" || r.score >= 0.65);
       }
@@ -1602,8 +1608,9 @@ export async function ocrImage({
             if (!localDetCanvas) localDetCanvas = document.createElement("canvas");
             localDetCanvas.width = sw * up;
             localDetCanvas.height = sh * up;
-            // Google batch OCR reads these crops back while LaMa can be using WebGPU.
-            const lctx = googleConcurrent
+            // Hint only the page-local crop canvas. Live Google reads these
+            // pixels during LaMa too, independently of the batch scheduler.
+            const lctx = googleConcurrent || liveGoogleRegionReadback
               ? localDetCanvas.getContext("2d", { willReadFrequently: true })
               : localDetCanvas.getContext("2d");
             lctx.drawImage(canvas, sx, sy, sw, sh, 0, 0, localDetCanvas.width, localDetCanvas.height);
@@ -1769,7 +1776,25 @@ export async function ocrImage({
   const claimedLines = new Set();
   const pageState = { lockedRecKind: null, latinHits: 0 };
 
+  // Clusters are processed sequentially. Charge only calls made since this
+  // cluster started, including rescues, to its first rejection reason.
+  let callsBefore, runBefore, altBefore, altMsBefore;
+  function rejected(reason) {
+    if (!rec) return;
+    addMetric(rec, reason);
+    addMetric(rec, "rejectedCalls", (deep.recRuns || 0) - callsBefore);
+    addMetric(rec, "rejectedMs", (deep.recRun || 0) - runBefore);
+    addMetric(rec, "altRejected", (rec.alternate || 0) - altBefore);
+    addMetric(rec, "altRejectedMs", (rec.alternateMs || 0) - altMsBefore);
+  }
+
   const processCluster = async (cluster) => {
+    if (rec) {
+      callsBefore = deep.recRuns || 0;
+      runBefore = deep.recRun || 0;
+      altBefore = rec.alternate || 0;
+      altMsBefore = rec.alternateMs || 0;
+    }
     addMetric(deep, "clusterCount");
     // Skip light-on-dark clusters that heavily overlap an already-accepted dark-on-light bubble
     // (e.g. white halo outlines around black text on dark night skies).
@@ -1782,7 +1807,7 @@ export async function ocrImage({
         const iy = Math.max(0, Math.min(cy2, b.y + b.height) - Math.max(cluster.y, b.y));
         return (ix * iy) / cArea >= 0.35;
       });
-      if (overlapsDark) return;
+      if (overlapsDark) return rejected("overlap");
     }
 
     let crop = { pad: 0, scale: 1 };
@@ -1815,6 +1840,8 @@ export async function ocrImage({
           cluster.aiKind === "text_free" &&
           (!pRes?.words?.length || curBestConf < 68 || (isCjkSource && !curHasCjk));
         if (needsInvertRescue) {
+          addMetric(rec, "rescue");
+          const priorRuns = rec && (deep.recRuns || 0);
           const altCluster = { ...cluster, mode: "light-on-dark" };
           const altRes = await recognizeClusterWithPaddle(canvas, activePaddleLines, altCluster, {
             deep,
@@ -1822,6 +1849,7 @@ export async function ocrImage({
             claimedLines,
             pageState,
           }).catch(() => null);
+          if (rec) addMetric(rec, "rescueCalls", (deep.recRuns || 0) - priorRuns);
           const altHasCjk = Boolean(altRes?.words?.some((w) => CJK.test(w.text || "")));
           const altBestConf = altRes?.words?.length
             ? Math.max(...altRes.words.map((w) => Number(w.confidence) || 0))
@@ -1830,6 +1858,7 @@ export async function ocrImage({
             altRes?.words?.length &&
             ((isCjkSource && altHasCjk && !curHasCjk && altBestConf >= 60) || altBestConf >= curBestConf + 10);
           if (altWins) {
+            addMetric(rec, "rescueUsed");
             cluster.mode = "light-on-dark";
             pRes = altRes;
           }
@@ -1844,7 +1873,7 @@ export async function ocrImage({
         allowTesseractFallback = true;
       }
     }
-    if (skipCluster) return;
+    if (skipCluster) return rejected("claimed");
 
     if (!rawWords.length && allowTesseractFallback && !cluster.fromPaddleFallback) {
       const tessStart = deep && performance.now();
@@ -1900,12 +1929,12 @@ export async function ocrImage({
       }
       elapsedMetric(deep, "tessTime", tessStart);
     }
-    if (!rawWords.length) return;
+    if (!rawWords.length) return rejected("empty");
     const { cleanWords: words, effectiveConfidence: confidence, rawNoiseRatio } = sanitizeClusterWords(
       rawWords,
       cluster.isMargin,
     );
-    if (!words.length) return;
+    if (!words.length) return rejected("filtered");
     // Reject trailing isolated single-digit noise sucked in from thought-bubble dots (e.g. "chocolates 4").
     const text = cleanBubbleText(words).replace(/\s+[0-9]$/, "").trim();
 
@@ -1933,12 +1962,12 @@ export async function ocrImage({
       const enclosedFallback = !cluster.isMargin && !isOpenPanel;
       const minConf = enclosedFallback ? 68 : 84;
       const maxNoise = enclosedFallback ? 0.22 : 0.12;
-      if (confidence < minConf || rawNoiseRatio >= maxNoise) return;
+      if (confidence < minConf || rawNoiseRatio >= maxNoise) return rejected("noise");
     }
-    if (isLikelySfx(text, isOpenPanel)) return;
+    if (isLikelySfx(text, isOpenPanel)) return rejected("sfx");
     // Reject katakana/artwork noise misread as short words + digits in open panels (e.g. "wer 7. wer 7").
-    if (isOpenPanel && /\b[A-Za-z]{1,4}\s+\d\b/.test(text) && confidence < 86) return;
-    if (!isPlausibleText(text, confidence, isOpenPanel, style, rawNoiseRatio)) return;
+    if (isOpenPanel && /\b[A-Za-z]{1,4}\s+\d\b/.test(text) && confidence < 86) return rejected("noise");
+    if (!isPlausibleText(text, confidence, isOpenPanel, style, rawNoiseRatio)) return rejected("noise");
 
     const tight = tightenClusterToWords(cluster, words, crop.pad, crop.scale);
     if (tight.mode === "dark-on-light") {
@@ -1959,7 +1988,7 @@ export async function ocrImage({
     // Always apply smart poster/sign filter first (skips wall posters, clipped signs, stickers),
     // trusting high-confidence AI speech bubble detections.
     if (!isAiSpeechBubble && isLikelyPosterOrSign(cluster, tight, text, confidence, style, isOpenPanel, rawNoiseRatio)) {
-      return;
+      return rejected("sign");
     }
 
     const haloSurround = style === "halo" ? analyzeOuterSurround(data, lums, width, height, tight) : null;
@@ -1990,7 +2019,7 @@ export async function ocrImage({
         (isCjkText
           ? text.replace(/\s+/g, "").length >= 4
           : wordCount >= 3 && alphaLen >= 10 && /[!?…,.'’]/.test(text));
-      if (!isEnclosedBubble && !isDarkPanelMonologue && !isFloatingDialogue) return;
+      if (!isEnclosedBubble && !isDarkPanelMonologue && !isFloatingDialogue) return rejected("panel");
     }
 
     // For clean enclosed bubbles, erase all original cluster blobs (including tiny ellipses "..." or
@@ -2099,7 +2128,7 @@ export async function ocrImage({
           (existing.text === text && overlapRatio(existing, box) > 0.08),
       )
     ) {
-      return;
+      return rejected("duplicate");
     }
 
     const slant = estimateSlant(tight, width);
@@ -2152,12 +2181,14 @@ export async function ocrImage({
       lineBoxes: paddleLineBoxes,
     });
     rawParts.push(text);
+    if (rec) linkFallbackBubble(rawWords, words, bubbles.at(-1));
     // Commit claimed DBNet lines ONLY after the bubble is actually accepted so rejected
     // artwork clusters can never steal lines from a real enclosed speech bubble.
     for (const l of matchedPaddleLines) claimedLines.add(l);
   };
 
   elapsedMetric(deep, "grouping", groupingStart);
+  addMetric(rec, "primary", allClusters.length);
   const recognitionStart = performance.now();
   for (const cluster of allClusters) {
     await processCluster(cluster);
@@ -2177,12 +2208,15 @@ export async function ocrImage({
       width,
       height,
     );
+    addMetric(rec, "fallback", fallbackClusters.length);
     for (const cluster of fallbackClusters) {
       await processCluster(cluster);
     }
   }
 
   timings.recognition = performance.now() - recognitionStart;
+  // Align this existing cluster interval with the reader's performance clock.
+  if (deep?.liveLlmRecognition) rec.startTime = performance.timeOrigin + recognitionStart;
   // Sound effects (SFX) are intentionally excluded from translation so panel artwork remains clean.
 
   if (bubbles.length > 0) {
@@ -2204,6 +2238,7 @@ export async function ocrImage({
           b.glyphHeight >= Math.round(prelimMedH * 1.75) &&
           wordCount <= 2;
         if (isOversizedHaloSign) {
+          addMetric(rec, "postFilter");
           bubbles.splice(i, 1);
           accepted.splice(i, 1);
           rawParts.splice(i, 1);
@@ -2213,6 +2248,7 @@ export async function ocrImage({
   }
 
   if (bubbles.length > 0) {
+    if (rec) countFinalFallbacks(rec, bubbles);
     // Refine enclosed bubble geometry with lobe-aware contour profiles before sorting,
     // then enforce a final wall-clearance pass so spiky/tailed boxes never bleed onto art or SFX.
     const contoursStart = deep && performance.now();
@@ -2332,7 +2368,8 @@ export async function ocrImage({
         inpaintRefinePromise = timed(headlessProfile ?? {}, "lama", () =>
           runPendingAiInpaintJob(pendingAiJob, { returnCanvas: true, deep })).catch(() => null);
       } else if (progressiveAiInpaint) {
-        inpaintJobId = enqueuePendingAiInpaint(pendingAiJob, deep ? {} : undefined, googleConcurrent);
+        const lamaDeep = deep?.liveGoogle ? { liveGoogle: {} } : deep ? {} : undefined;
+        inpaintJobId = enqueuePendingAiInpaint(pendingAiJob, lamaDeep, googleConcurrent);
       } else {
         const refined = await runPendingAiInpaintJob(pendingAiJob);
         if (refined) inpaintDataUrl = refined;
@@ -2436,11 +2473,13 @@ function runOcrExclusive(fn, deep, concurrent) {
     elapsedMetric(deep, "queue", queuedAt);
     const workStart = deep && performance.now();
     concurrent?.window.observeOcr(workStart);
+    if (deep?.liveGoogle) liveResources.setOcr(deep.google);
     beginOcrActivity();
     try {
       return await fn();
     } finally {
       endOcrActivity();
+      if (deep?.liveGoogle) liveResources.setOcr(null);
       elapsedMetric(deep, "ocrWork", workStart);
       if (concurrent) {
         concurrent.overlap = concurrent.window.overlap(workStart, performance.now());
@@ -2598,7 +2637,19 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message.type === MESSAGE.OFFSCREEN_OCR) {
     const deep = message.payload?.deepProfile ? {} : null;
     const googleConcurrent = Boolean(deep && message.payload?.googleConcurrent);
-    if (googleConcurrent) deep.google = {};
+    // Reuse the detector stopwatches only. Live pages never enter the batch
+    // concurrency gate or opt into its region canvas settings.
+    if (deep && !googleConcurrent && message.payload.liveDiagnostics && message.payload.liveGoogleResources) {
+      deep.liveGoogle = true;
+      const source = message.payload.sourceLang ?? "auto";
+      deep.liveRec = { sourceAuto: Number(source === "auto"), sourceEn: Number(source === "en") };
+    } else if (deep && !googleConcurrent && message.payload.liveDiagnostics && message.payload.liveLlmRecognition) {
+      // Only the passive recognition counters. Keep the normal LLM canvas and LaMa paths.
+      deep.liveLlmRecognition = true;
+      deep.liveLlmBatch = {};
+      deep.liveRec = {};
+    }
+    if (googleConcurrent || deep?.liveGoogle) deep.google = {};
     const prior = googleConcurrent && pendingInpaintJobs.get(message.payload.previousGoogleLamaId);
     const concurrent = prior?.googleWindow ? { window: prior.googleWindow } : null;
     const run = () => runOcrExclusive(

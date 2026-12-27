@@ -7,6 +7,7 @@ import {
   runByokTextTranslate,
 } from "../src/background/byok.js";
 import { ENGINE_MODES, BYOK_PROVIDERS } from "../src/shared/consts.js";
+import { liveRetryDelay, preferFullPrompt, useCompactPrompt } from "../src/background/live-llm-policy.js";
 import { glossaryFingerprint, parseGlossary, selectRelevantGlossary } from "../src/shared/glossary.js";
 
 // 1. Engine labels & 6 provider presets match specification.
@@ -202,10 +203,17 @@ await assert.rejects(
                 },
               ],
             };
+      payload.usageMetadata = { promptTokenCount: 420, candidatesTokenCount: 100 + callCount,
+        cachedContentTokenCount: 0, thoughtsTokenCount: 8, extra: "PRIVATE" };
       return { ok: true, status: 200, json: async () => payload, text: async () => JSON.stringify(payload) };
     };
 
+    const liveRequests = [];
+    const liveMetrics = {};
     const res = await runByokTextTranslate({
+      liveReader: true,
+      liveRequests,
+      liveMetrics,
       provider: "gemini",
       apiKey: "test-key",
       model: "gemini-3.5-flash-lite",
@@ -214,6 +222,23 @@ await assert.rejects(
       targetLang: "id",
     });
     assert.equal(callCount, 2, "Should automatically retry only the missing bubble indices");
+    assert.equal(liveMetrics.missing, 2);
+    assert.equal(liveMetrics.unresolved, 0);
+    assert.deepEqual(liveMetrics.prompts.map(p => p.compact), [1, 0]);
+    assert.equal(useCompactPrompt("gemini"), false);
+    assert.equal(useCompactPrompt("groq"), true);
+    assert.equal(liveMetrics.texts, 3);
+    assert.deepEqual(liveMetrics.prompts.map(p => [p.first, p.texts, p.dialogue]), [[0, 3, 16], [1, 2, 11]]);
+    assert.equal(liveMetrics.promptChars, liveMetrics.prompts.reduce((n, p) => n + p.length, 0));
+    assert.deepEqual(liveRequests.map(q => [q.input, q.output, q.cached, q.reasoning]), [[420, 101, 0, 8], [420, 102, 0, 8]]);
+    assert.doesNotMatch(JSON.stringify(liveRequests), /PRIVATE|First|Second|test-key/);
+    assert.doesNotMatch(JSON.stringify(liveMetrics), /First|Second|test-key/);
+    assert.deepEqual(liveRequests.map(r => r.status), [200, 200]);
+    for (const r of liveRequests) {
+      assert.deepEqual(Object.keys(r).sort(), ["body", "bodyAt", "cached", "headers", "input", "output", "reasoning", "startedAt", "status"]);
+      assert.ok(r.startedAt <= r.bodyAt);
+      assert.ok(r.headers >= 0 && r.body >= 0);
+    }
     assert.deepEqual(res.translations, ["Pertama", "Kedua", "Ketiga"]);
     assert.deepEqual(sentBodies[0].generationConfig.thinkingConfig, { thinkingLevel: "MINIMAL" });
     assert.equal(sentBodies[0].generationConfig.maxOutputTokens, 8192);
@@ -245,4 +270,61 @@ await assert.rejects(
   }
 }
 
-console.log("PASS byok LLM text-translate unit tests");
+{
+  const profile = {};
+  const options = { texts: ["Spirit Ring", "A\nB"], glossary: "Spirit Ring = Cincin Roh\nUnused = PRIVATE",
+    previousContext: Array.from({ length: 8 }, () => ({ s: "a".repeat(150), t: "b" })) };
+  const prompt = buildTextTranslatePrompt(options, profile);
+  assert.equal(prompt, buildTextTranslatePrompt(options));
+  assert.equal(profile.length, prompt.length);
+  assert.equal(profile.previous, 6 * 121);
+  assert.equal(profile.dialogue, 14);
+  // Small glossaries are sent in full, including unmatched entries.
+  assert.equal(profile.glossary, "Spirit RingCincin RohUnusedPRIVATE".length);
+  assert.equal(profile.instructions, prompt.indexOf("INPUT:\n") + 7);
+  assert.ok(Object.values(profile).every(n => Number.isFinite(n) && n >= 0));
+}
+// Compare decoded input and required output, including indices >9,
+// repeated dialogue, escaping and the exact history/glossary selection.
+for (const tone of ["slang", "casual", "neutral"]) {
+  for (const targetLang of ["id", "en"]) {
+    for (const history of [false, true]) {
+      const texts = ["龍", "Sora", "Sora", "釧路\nA", '"0"', "\\", "?", "", "…", "1", "10", "A"];
+      const options = { texts, tone, targetLang, sourceLang: "ja", glossary: history ? "Sora = Langit" : "",
+        previousContext: history ? Array.from({ length: 9 }, (_, i) => ({ s: i + "龍".repeat(150), t: "t" + i })) : [] };
+      const decode = prompt => JSON.parse(prompt.split("INPUT:\n").at(-1));
+      const full = buildTextTranslatePrompt(options);
+      const compact = buildTextTranslatePrompt(options, {}, true);
+      assert.ok(compact.length < full.length);
+      const input = decode(compact);
+      assert.deepEqual({ ...input, items: Object.entries(input.items).map(([i,s]) => ({i: +i,s})) }, decode(full));
+      assert.equal(input.prev?.length ?? 0, history ? 6 : 0);
+      assert.equal(input.glossary?.Sora, history ? "Langit" : undefined);
+      assert.match(compact, /original indices/);
+      assert.match(compact, /Translate all 12 once each/);
+      assert.ok(compact.includes('{"items":[{"i":0,"t":"translation"}]}'));
+      if (targetLang === "id") assert.match(compact, /Indonesian/);
+      if (tone === "neutral") assert.match(compact, /semi-formal/);
+      if (tone === "slang" && targetLang === "id") assert.match(compact, /gue\/elo/);
+    }
+  }
+}
+
+{
+  const sample = { headers: 900 };
+  assert.equal(liveRetryDelay("groq", sample, null, 0), 750);
+  assert.equal(liveRetryDelay("groq", { headers: 900 }, null, 100), 1500);
+  assert.equal(liveRetryDelay("groq", { headers: 900 }, null, 300), 3000);
+  assert.equal(liveRetryDelay("gemini", { headers: 700 }, null, 300), 800);
+  assert.equal(liveRetryDelay("groq", { headers: 400 }, null, 60300), 1100);
+  assert.equal(liveRetryDelay("custom", { headers: 40 }, null, 0), 1500);
+  assert.equal(liveRetryDelay("ollama", { headers: 800 }, "5", 0), 5000);
+  const long = { headers: 13 };
+  assert.equal(liveRetryDelay("ollama", long, "600", 1), null);
+  assert.equal(long.suppressed, 1);
+  assert.equal(long.serverWait, 600000);
+  preferFullPrompt("custom", 100);
+  assert.equal(useCompactPrompt("custom", 300099), false);
+  assert.equal(useCompactPrompt("custom", 300100), true);
+}
+console.log("PASS byok LLM text-translate, compact prompt parity and live retry policy");

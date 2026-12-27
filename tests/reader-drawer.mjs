@@ -27,7 +27,10 @@ try {
     setUiLang("en");
     injectStyles();
     window.events = [];
+    const { createLiveProfile } = await import("/src/content/live-profile.js");
+    window.live = createLiveProfile();
     window.drawer = createSideDrawer(ensureRoot(), { toLang: "id", fontSize: "auto" }, {
+      liveProfile: live,
       onToChange: value => events.push(value),
       onViewChange: value => events.push(value),
       onFontSizeChange: (value, { persist }) => { if (persist) events.push(value); },
@@ -105,6 +108,20 @@ try {
     await checkLayout();
   }
   assert.match(await library.getAttribute("title"), /Pustaka Offline.*2 chapter.*1\.0 MB/);
+  const panel = card.locator(".mt-live-profile");
+  await panel.locator("summary").click();
+  await page.evaluate(() => {
+    live.begin("LLM", "ahead").finish("cached");
+    Object.defineProperty(navigator, "clipboard", { value: { writeText: text => { window.copied = text; } } });
+  });
+  await panel.getByText("Perbarui").click();
+  assert.match(await panel.locator("textarea").inputValue(), /Cache hits/);
+  assert.ok(await card.evaluate(el => el.scrollWidth === el.clientWidth));
+  await panel.getByText("Salin laporan").click();
+  assert.match(await page.evaluate(() => window.copied), /LLM/);
+  await panel.getByText("Reset").click();
+  assert.match(await panel.locator("textarea").inputValue(), /Belum ada/);
+  await panel.locator("summary").click();
   await library.press("Escape");
   assert.equal(await tab.getAttribute("aria-expanded"), "false");
   assert.ok(await tab.evaluate(el => document.activeElement === el));

@@ -5,6 +5,7 @@ import {
   STATUS,
   MIN_LENGTH_OF_IMAGE,
   MIN_LENGTH_OF_IMAGE_MOBILE,
+  computeScaledDimensions,
 } from "../shared/consts.js";
 import { hostOf, getSettings, setSettings } from "../shared/storage.js";
 import { isKnownComicHost } from "../shared/sites.js";
@@ -40,9 +41,15 @@ import {
   createBadge,
   statusText,
 } from "./overlay.js";
-import { translateTexts, translateTextsWithByok, isRtl } from "./translate.js";
+import { translateTexts, translateTextsWithByok, isRtl, googleTranslationCoolingDown, liveGoogleCooldowns } from "./translate.js";
+import { createLiveGoogleWindow, createLiveImageWindow, prefetchExclusion, proxyCandidate } from "./live-google-window.js";
+import { createLiveLlmPipeline } from "./live-google-pipeline.js";
+import { createLiveLlmPacing } from "./live-llm-pacing.js";
 import { createChapterDownloader } from "./chapter-downloader.js";
 import { createBatchDrawer } from "./batch-drawer.js";
+import { createLiveProfile } from "./live-profile.js";
+import { createRecovery } from "./live-google-recovery.js";
+import { createStartupPriority } from "./live-startup-priority.js";
 import { hasScrapableSeriesChapters } from "./series-scanner.js";
 
 const OWNER_ID = `mt-${Math.random().toString(36).slice(2, 10)}`;
@@ -50,7 +57,9 @@ const CACHE_PREFIX = "mt-cache-v40:";
 const ANY_CACHE_PREFIX = /^mt-cache-v\d+:/;
 const MAX_CACHE_ENTRIES = 30;
 const LOOKAHEAD_PAGES = 2;
+const LIVE_IMAGE_LOOKAHEAD = LOOKAHEAD_PAGES + 1;
 const BACKGROUND_PACE_MS = 120;
+const GOOGLE_COOLDOWN_START_GAP_MS = 1_000;
 const BACKGROUND_PACE_LLM_MS = 350;
 
 const state = {
@@ -83,6 +92,39 @@ function log(...args) {
 
 function cacheKey(url, from, to, size, engineTag = "local") {
   return `${CACHE_PREFIX}${engineTag}|${from}|${to}|${size}|${url}`;
+}
+
+function googleCacheTag(bubblesOnly, inpaintTag) {
+  return bubblesOnly ? `local:bubbles:${inpaintTag}` : `local:${inpaintTag}`;
+}
+
+function liveCacheTag(settings, useLlm, bubblesOnly, inpaintTag) {
+  if (!useLlm) return googleCacheTag(bubblesOnly, inpaintTag);
+  const tone = settings[PREFERENCE_KEY.BYOK_TONE] || "casual";
+  const glossaryHash = glossaryFingerprint(settings[PREFERENCE_KEY.BYOK_GLOSSARY] || "");
+  return `llm:${settings[PREFERENCE_KEY.BYOK_PROVIDER] || "groq"}:${settings[PREFERENCE_KEY.BYOK_MODEL] || ""}:${tone}:g${glossaryHash}:${bubblesOnly ? "b" : "a"}:${inpaintTag}`;
+}
+
+function offerStartupImage(images, all, anchor, visible, byok) {
+  const { el } = all[anchor];
+  const settings = state.settings;
+  const from = settings[PREFERENCE_KEY.FROM_LANG], to = settings[PREFERENCE_KEY.TO_LANG];
+  const tag = liveCacheTag(settings, byok, settings[PREFERENCE_KEY.BUBBLES_ONLY],
+    settings[PREFERENCE_KEY.AI_INPAINTING] === false ? "fast" : "lama");
+  images.earlyAnchor(all, anchor, {
+    eligible: () => visible && !document.hidden && state.viewMode === "translated" &&
+      !state.batchDrawer?.isScanning?.() && !state.inFlight.has(el) && !state.overlays.has(el),
+    keyForSize: (url, w, h) => cacheKey(url, from, to, `${w}x${h}`, tag),
+    async cachedBeforeSize(url) {
+      // Do not load the contents of the cache for a speculative lookup.
+      // Any cached size suppresses startup transfer until the normal exact check.
+      if (!chrome.storage.local.getKeys) return null;
+      const prefix = `${CACHE_PREFIX}${tag}|${from}|${to}|`;
+      return (await chrome.storage.local.getKeys()).some(k =>
+        k.startsWith(prefix) && k.slice(k.indexOf("|", prefix.length) + 1) === url);
+    },
+    record: liveProfile.anchorRecorder(byok),
+  });
 }
 
 async function readCache(key) {
@@ -253,9 +295,11 @@ async function ensureReady() {
   const downloader = ensureDownloader();
   if (!state.drawer) {
     state.drawer = createSideDrawer(state.root, state.settings, {
+      liveProfile,
       onToChange: (value) => setSettings({ [PREFERENCE_KEY.TO_LANG]: value }),
       onViewChange: (mode) => {
         state.viewMode = normalizeChapterMode(mode);
+        liveProfile.viewport.setEnabled(state.viewMode === "translated");
         applyViewMode(state.viewMode);
         state.drawer?.sync(state.settings, state.viewMode);
         state.downloader?.refreshStatus();
@@ -365,6 +409,7 @@ function pruneDetachedOverlays() {
 }
 
 function enterStandby() {
+  liveProfile.viewport.disconnect();
   abortActiveChapterDownload();
   state.abort?.abort();
   state.abort = null;
@@ -389,10 +434,74 @@ function enterStandby() {
   }
 }
 
+const liveProfile = createLiveProfile(undefined, liveGoogleCooldowns);
+const liveLlmPacing = createLiveLlmPacing({
+  interval: BACKGROUND_PACE_LLM_MS, sleep: paceDelay, isRateLimitError,
+});
+let googleWindow;
+let llmWindow;
+function liveLlmWindow(signal) {
+  if (llmWindow?.signal === signal && llmWindow.active()) return llmWindow;
+  llmWindow?.close();
+  const href = location.href;
+  llmWindow = createLiveImageWindow({
+    warmOnAnchor: true,
+    signal, interval: BACKGROUND_PACE_MS, hasCache: readCache,
+    isActive: () => state.active && !state.batchWorkerActive && location.href === href &&
+      state.settings?.[PREFERENCE_KEY.ENGINE_MODE] === "byok",
+    canPrefetch: () => !document.hidden && state.viewMode === "translated" && !state.batchDrawer?.isScanning?.(),
+    translationCoolingDown: () => false,
+  }, createLiveLlmPipeline);
+  llmWindow.selections = 0;
+  llmWindow.spikeUntil = 0;
+  llmWindow.priority = createStartupPriority({
+    signal, active: llmWindow.active, wake: pumpWindow, record: liveProfile.anchorRecorder(true), wakeOnLoad: true,
+  });
+  return llmWindow;
+}
+const googleWait = () => Math.min(...liveGoogleCooldowns());
+
+function liveGoogleWindow(signal) {
+  if (googleWindow?.signal === signal && googleWindow.active()) return googleWindow;
+  googleWindow?.close();
+  const href = location.href;
+  let recovery;
+  googleWindow = createLiveGoogleWindow({
+    canPrefetch: () => !googleWait() && !recovery.trial() && !recovery.waiting(),
+    signal,
+    interval: BACKGROUND_PACE_MS,
+    isActive: () => state.active && !state.batchWorkerActive && location.href === href &&
+      state.settings?.[PREFERENCE_KEY.ENGINE_MODE] === "local",
+    translationCoolingDown: googleTranslationCoolingDown,
+    hasCache: readCache,
+  });
+  recovery = createRecovery({
+    signal, active: googleWindow.active, remaining: googleWait, stats: liveProfile.recovery(),
+    display(time, streak, manual, retry) {
+      const label = manual ? t("recoveryManual") : streak > 1
+        ? t("recoveryFailed").replace("{n}", streak - 1) : t("translationPaused");
+      state.badge?.show({ status: STATUS.IDLE,
+        text: time ? label + " · " + time : label,
+        detail: manual ? (time ? t("retryAvailable") + " " + time : t("retryTranslation")) : t("automaticRetry"),
+        action: retry ? { label: t("retryTranslation"), onClick: retry } : null });
+    },
+    resume() {
+      state.badge?.hide?.();
+      pumpWindow();
+    },
+  });
+  googleWindow.recovery = recovery;
+  googleWindow.priority = createStartupPriority({
+    signal, active: googleWindow.active, wake: pumpWindow, record: liveProfile.anchorRecorder(),
+  });
+  return googleWindow;
+}
+
 function handleRouteChangeIfNeeded() {
   if (state.batchWorkerActive || state.batchDrawer?.isScanning?.()) return false;
   if (normalizeChapterId(location.href) === normalizeChapterId(state.lastHref)) return false;
   state.lastHref = location.href;
+  liveProfile.reset();
   clearTimeout(state.batchCheckTimer);
   state.batchCheckTimer = null;
   state.batchDrawer?.resetForNewPage();
@@ -423,12 +532,24 @@ function handleRouteChangeIfNeeded() {
 }
 
 async function retranslateTarget(target) {
+  if (state.settings?.[PREFERENCE_KEY.ENGINE_MODE] === "local" && state.active &&
+      (googleWait() || googleWindow?.recovery.waiting())) {
+    if (!state.abort || state.abort.signal.aborted) state.abort = new AbortController();
+    liveGoogleWindow(state.abort.signal).recovery.defer(target.el, targetSignature(target), true);
+    return;
+  }
   const existing = state.overlays.get(target.el);
   existing?.actions?.setLoading(true);
   try {
     await handleTarget(target, { force: true });
   } catch (error) {
     console.warn("[manga-translator] retranslate failed:", error);
+    if (state.active && state.settings?.[PREFERENCE_KEY.ENGINE_MODE] === "local" &&
+        isRateLimitError(error) && googleWait() && state.abort && !state.abort.signal.aborted) {
+      existing?.actions?.setLoading(false);
+      liveGoogleWindow(state.abort.signal).recovery.defer(target.el, targetSignature(target), false);
+      return;
+    }
     showFailureStatus(error);
     ensureActionOnlyOverlay(target, { failed: true, rateLimited: isRateLimitError(error) });
   }
@@ -538,7 +659,104 @@ function ensureActionOnlyOverlay(target, { failed = false, rateLimited = false }
   });
 }
 
-async function handleTarget(target, { force = false, background = false } = {}) {
+function requestLiveOcr(input, options, observe) {
+  return new Promise((resolve, reject) => {
+    chrome.runtime.sendMessage({
+      target: "background",
+      type: MESSAGE.OFFSCREEN_OCR,
+      payload: { ...input, ...options, progressiveAiInpaint: true, deepProfile: true, liveDiagnostics: true },
+    }, response => {
+      observe?.(response);
+      if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
+      else if (!response?.ok) reject(new Error(response?.error || "OCR failed"));
+      else resolve(response.result);
+    });
+  });
+}
+
+function requestLiveRefinement(inpaintJobId) {
+  return new Promise(resolve => {
+    chrome.runtime.sendMessage({
+      target: "background",
+      type: MESSAGE.OFFSCREEN_INPAINT_REFINE,
+      payload: { inpaintJobId },
+    }, response => resolve(chrome.runtime.lastError || !response?.ok ? null : response));
+  });
+}
+
+// Use the regular viewport picker, never the wider image window. Recheck
+// after the async cache read because users can scroll during translation.
+async function prepareLiveOcr(images, keyForSize, options, isOpen, byok = false) {
+  if (byok ? state.viewMode !== "translated" : googleWait() || images.recovery.trial()) return { reason: "inactive" };
+  if (document.hidden || state.batchDrawer?.isScanning?.()) return { reason: "inactive" };
+  const choice = pickNextWindowTarget(true, byok ? images : null);
+  const { target, index, role, ambiguous } = choice;
+  if (!target || role === "behind") {
+    return { reason: "outside", detail: role === "behind" ? "behindOnly" : choice.miss };
+  }
+  if (ambiguous || target.kind !== "img" || !target.url) return { reason: "unstable" };
+  const { el, url } = target;
+  const { naturalWidth, naturalHeight } = el;
+  const { width, height } = computeScaledDimensions(el.naturalWidth, el.naturalHeight);
+  const key = keyForSize(url, width, height);
+  const proxy = proxyCandidate(target, location.origin);
+  if (proxy && !images.peek(target, index, key)) return { reason: "image" };
+  if (await readCache(key)) return { reason: "cached" };
+  if (!isOpen() || (byok ? state.viewMode !== "translated" : googleWait()) ||
+      document.hidden || state.batchDrawer?.isScanning?.()) return { reason: "inactive" };
+  const current = pickNextWindowTarget(true, byok ? images : null);
+  if (current.target?.el !== el || current.target.url !== url || current.ambiguous ||
+      current.role === "behind" || current.index !== index) return { reason: "unstable" };
+  const size = computeScaledDimensions(el.naturalWidth, el.naturalHeight);
+  if (size.width !== width || size.height !== height || targetSignature(target) !== url) return { reason: "unstable" };
+
+  let dataUrl;
+  if (proxy) {
+    dataUrl = images.peek(target, index, key);
+  } else {
+    // Readable images must use exactly the ordinary canvas encoder.
+    try {
+      dataUrl = toDataUrl(downscale(elementToCanvas(target)));
+    } catch {
+      return { reason: "image" };
+    }
+  }
+  if (!dataUrl) return { reason: "image" };
+  return {
+    key, dataUrl,
+    identity: byok ? { el, index, url, naturalWidth, naturalHeight, readTargets: collectAllTargets } : undefined,
+    async run() {
+      let trace;
+      const ocr = await requestLiveOcr({ dataUrl, width, height }, options, res => { trace = res?.liveTiming; });
+      if (!Array.isArray(ocr?.bubbles)) throw new Error("Invalid lookahead result");
+      // Claim the progressive job once, even if this page is later discarded.
+      const refinement = ocr.inpaintJobId ? requestLiveRefinement(ocr.inpaintJobId).catch(() => null) : null;
+      if (byok) images.pipeline.track(refinement);
+      return { ocr, refinement, trace };
+    },
+  };
+}
+
+// Manual Google retranslations share the same translation lane. The OCR
+// worker never issues a translation request on behalf of a speculative page.
+let liveGoogleTail = Promise.resolve();
+let lastGoogleStart = -Infinity;
+function serialLiveGoogle(signal, translate) {
+  const work = liveGoogleTail.then(async () => {
+    if (signal?.aborted) throw new DOMException("aborted", "AbortError");
+    const gap = googleTranslationCoolingDown() ? GOOGLE_COOLDOWN_START_GAP_MS : BACKGROUND_PACE_MS;
+    const wait = lastGoogleStart + gap - performance.now();
+    if (wait > 0) await paceDelay(Math.ceil(wait), signal);
+    if (signal?.aborted) throw new DOMException("aborted", "AbortError");
+    lastGoogleStart = performance.now();
+    return translate();
+  });
+  liveGoogleTail = work.catch(() => {});
+  return work;
+}
+
+async function handleTarget(target, { force = false, background = false, role = "manual", selected, google, llm, llmPace, index, next, exclusion, ambiguous, llmNeighbour } = {}) {
+  const images = google || llm;
   const { settings } = state;
   const from = settings[PREFERENCE_KEY.FROM_LANG];
   const to = settings[PREFERENCE_KEY.TO_LANG];
@@ -551,26 +769,31 @@ async function handleTarget(target, { force = false, background = false } = {}) 
   if (!force && !isTargetReady(target)) return;
   if (state.inFlight.has(target.el)) return;
   state.inFlight.add(target.el);
+  const page = liveProfile.begin(settings[PREFERENCE_KEY.ENGINE_MODE] === "byok" ? "LLM" : "Google Translate", role, selected, target.el);
+  if (llmPace) {
+    page.llmPacing(llmPace.reason);
+    if (!llmPace.delay) page.llmPacing("nominal", BACKGROUND_PACE_LLM_MS);
+  }
+  let failureSource = "image";
+  let retryInput;
 
   const run = async () => {
     const canvas = await elementToCanvas(target);
+    failureSource = "page";
     if (Math.max(canvas.width, canvas.height) < MIN_LENGTH_OF_IMAGE && canvas.width < minSide) {
+      page.finish("small");
       log("skip: too small", canvas.width, canvas.height);
       return;
     }
+    page.mark("encode");
     const scaled = downscale(canvas);
     const engineMode = state.settings[PREFERENCE_KEY.ENGINE_MODE] || "local";
     const useLlm = engineMode === "byok";
+    page.setEngine(useLlm ? "LLM" : "Google Translate");
     const bubblesOnly = Boolean(state.settings[PREFERENCE_KEY.BUBBLES_ONLY]);
     const aiInpainting = state.settings[PREFERENCE_KEY.AI_INPAINTING] !== false;
     const inpaintTag = aiInpainting ? "lama" : "fast";
-    const tone = state.settings[PREFERENCE_KEY.BYOK_TONE] || "casual";
-    const glossaryHash = useLlm ? glossaryFingerprint(state.settings[PREFERENCE_KEY.BYOK_GLOSSARY] || "") : "0";
-    const engineTag = useLlm
-      ? `llm:${state.settings[PREFERENCE_KEY.BYOK_PROVIDER] || "groq"}:${state.settings[PREFERENCE_KEY.BYOK_MODEL] || ""}:${tone}:g${glossaryHash}:${bubblesOnly ? "b" : "a"}:${inpaintTag}`
-      : bubblesOnly
-        ? `local:bubbles:${inpaintTag}`
-        : `local:${inpaintTag}`;
+    const engineTag = liveCacheTag(state.settings, useLlm, bubblesOnly, inpaintTag);
 
     let dataUrl = null;
     try {
@@ -582,9 +805,18 @@ async function handleTarget(target, { force = false, background = false } = {}) 
     }
 
     const key = target.url ? cacheKey(target.url, from, to, `${scaled.width}x${scaled.height}`, engineTag) : null;
+    page.mark("cache");
     if (force && key) await removeCache(key);
     const cached = !force && key ? await readCache(key) : null;
+    if (images && (!images.active() || !target.el.isConnected || targetSignature(target) !== sig)) {
+      images.skip(target, index, "cleared");
+      page.finish("stale");
+      return;
+    }
     if (cached) {
+      llm?.pipeline.discard("cached");
+      images?.skip(target, index, "cache");
+      page.mark("overlay");
       const entries = Array.isArray(cached) ? cached : cached.entries;
       drawOverlay(target, entries, {
         sourceWidth: cached.sourceWidth || scaled.width,
@@ -592,7 +824,39 @@ async function handleTarget(target, { force = false, background = false } = {}) 
         inpaintDataUrl: cached.inpaintDataUrl || null,
         signature: sig,
       });
+      page.finish("cached");
       return;
+    }
+
+    if (images) {
+      if (google?.recovery.defer(target.el, sig, true)) {
+        google.skip(target, index, "cleared");
+        page.finish("deferred");
+        return;
+      }
+      const valid = () => images.active() && target.el.isConnected &&
+        (target.kind !== "img" || (targetSignature(target) === sig && sig === target.url));
+      if (google && background) {
+        const wait = google.delay();
+        if (wait > 0) {
+          page.mark("pace");
+          await paceDelay(wait, google.signal);
+        }
+      }
+      if (!dataUrl) {
+        const pending = images.take(target, index, key, page.prefetch);
+        if (pending) {
+          page.mark("prefetch");
+          failureSource = "image";
+          dataUrl = await pending;
+          failureSource = "page";
+        }
+      } else images.skip(target, index, "canvas");
+      if (!valid()) {
+        images.skip(target, index, "cleared");
+        page.finish("stale");
+        return;
+      }
     }
 
     state.pendingCount += 1;
@@ -601,63 +865,154 @@ async function handleTarget(target, { force = false, background = false } = {}) 
     }
 
     try {
-      // Both engines share the same local ONNX Bubble AI + PaddleOCR + inpainting pipeline;
-      // Engine 2 ("Local OCR + LLM Translate") sends only the extracted 1-page text JSON to the LLM.
-      const ocr = await new Promise((resolve, reject) => {
-        chrome.runtime.sendMessage(
-          {
-            target: "background",
-            type: MESSAGE.OFFSCREEN_OCR,
-            payload: {
-              dataUrl,
-              imageUrl: dataUrl ? undefined : target.url,
-              width: scaled.width,
-              height: scaled.height,
-              sourceLang: from,
-              bubblesOnly,
-              aiInpainting,
-              progressiveAiInpaint: true,
-            },
-          },
-          (response) => {
-            if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
-            else if (!response?.ok) reject(new Error(response?.error || "OCR failed"));
-            else resolve(response.result);
-          },
-        );
-      });
+      const options = { sourceLang: from, bubblesOnly, aiInpainting };
+      if (!useLlm) {
+        options.liveGoogleResources = true;
+        options.liveGoogleRegionReadback = true;
+      } else {
+        options.liveLlmRecognition = true;
+      }
+      const keyForSize = (url, w, h) => cacheKey(url, from, to, `${w}x${h}`, engineTag);
+      if (google && !useLlm && google.recovery.defer(target.el, sig, true)) {
+        page.finish("deferred");
+        return;
+      }
+      const pipeline = useLlm ? llm?.pipeline : google && !google.recovery.trial() ? google.pipeline : null;
+      const prepared = pipeline?.take(ambiguous ? null : key, dataUrl, page.pipeline, { target, index, ambiguous });
+      const offerNext = () => images.offer(next, index + 1, keyForSize, page.prefetch, exclusion);
+      let ahead;
+      if (prepared) {
+        page.mark("lookahead");
+        offerNext();
+        ahead = await prepared;
+        if (!images.active() || !target.el.isConnected || targetSignature(target) !== sig) {
+          page.finish("stale");
+          return;
+        }
+      }
+      const reused = google && !useLlm && !ambiguous && target.kind === "img"
+        ? google.recovery.reuse(target.el, key) : null;
+      let ocr;
+      if (reused) {
+        ocr = reused.ocr;
+      } else if (ahead) {
+        page.network(ahead.trace, ahead.roundTrip);
+        ocr = ahead.ocr;
+      } else {
+        // The hint can go stale during cache or image access. Restore only
+        // the unspent part of the old delay before issuing foreground OCR.
+        if (llm && llmPace?.delay === 0 && (llmPace.reason === "ready" || llmPace.reason === "running")) {
+          page.llmPacing("fallback");
+          const remaining = selected + BACKGROUND_PACE_LLM_MS - performance.now();
+          if (remaining > 0) {
+            page.mark("pace");
+            await paceDelay(Math.ceil(remaining), llm.signal);
+            if (!llm.active() || !target.el.isConnected || targetSignature(target) !== sig) {
+              page.finish("stale");
+              return;
+            }
+          }
+        }
+        page.mark("ocr");
+        if (!dataUrl) page.fallback();
+        const request = requestLiveOcr({
+          dataUrl, imageUrl: dataUrl ? undefined : target.url, width: scaled.width, height: scaled.height,
+        }, options, response => {
+          page.network(response?.liveTiming);
+          if (images && !dataUrl && /^(?:Image fetch HTTP|Image blocked|Permission required|Non-image|Empty image|Failed to fetch)/i.test(response?.error)) {
+            failureSource = "image";
+          }
+        });
+        if (pipeline && !prepared) offerNext();
+        ocr = await request;
+      }
+      if (!reused) page.recognized(ocr);
 
       if (!ocr.bubbles.length) {
+        page.mark("overlay");
         if (force) clearTargetOverlay(target.el);
         ensureActionOnlyOverlay(target);
+        page.finish("empty");
         return;
       }
 
       // Overlap background LaMa-Manga WebGPU refinement with Google/LLM network translation.
-      const refinePromise = ocr.inpaintJobId
-        ? new Promise((resolve) => {
-            chrome.runtime.sendMessage(
-              {
-                target: "background",
-                type: MESSAGE.OFFSCREEN_INPAINT_REFINE,
-                payload: { inpaintJobId: ocr.inpaintJobId },
-              },
-              (response) => {
-                if (chrome.runtime.lastError || !response?.ok) resolve(null);
-                else resolve(response.inpaintDataUrl || null);
-              },
-            );
+      if (google?.recovery.defer(target.el, sig, false)) {
+        page.finish("deferred");
+        return;
+      }
+      const refinePromise = reused ? reused.refinePromise : ocr.inpaintJobId
+        ? (ahead?.refinement || requestLiveRefinement(ocr.inpaintJobId)).then(response => {
+            page.refined(response);
+            return response?.inpaintDataUrl || null;
           })
         : null;
 
-      const translated = useLlm
-        ? await translateTextsWithByok(ocr.bubbles, {
-            from,
-            to,
-            previousContext: state.chapterContext,
-            signal: state.abort?.signal,
-          })
-        : await translateTexts(ocr.bubbles, { from, to, signal: state.abort?.signal });
+      if (google && !useLlm && !ambiguous && key && target.kind === "img" && targetSignature(target) === sig) {
+        retryInput = { el: target.el, key, url: sig, width: target.el.naturalWidth,
+          height: target.el.naturalHeight, ocr, refinePromise };
+      }
+      failureSource = "translation";
+      let translated;
+      if (useLlm) {
+        // Speculative jobs were claimed and tracked as soon as OCR completed.
+        if (!ahead?.refinement) (llm || llmWindow)?.pipeline.track(refinePromise);
+        const signal = llm?.signal || state.abort?.signal;
+        const stale = () => (llm && !llm.active()) || !target.el.isConnected || targetSignature(target) !== sig;
+        if (stale()) {
+          page.finish("stale");
+          return;
+        }
+        page.mark("gate");
+        translated = await liveLlmPacing.run(signal, () => !stale(), (observe, gap) => {
+          if (Number.isFinite(gap)) page.llmPacing("gap", gap);
+          if (llmNeighbour) page.llmOpportunity(llmNeighbour, state);
+          page.translation();
+          const translation = translateTextsWithByok(ocr.bubbles, {
+            liveReader: true,
+            from, to, previousContext: state.chapterContext, signal,
+            onLiveRequests(samples, metrics) {
+              observe(samples);
+              if (llm) {
+                const q = samples?.[0];
+                llm.spikeUntil = samples?.length === 1 && q?.status >= 200 && q.status < 300 &&
+                  q.headers + (q.body || 0) >= 3000 ? performance.now() + 3000 : 0;
+              }
+              page.llmRequests(samples, metrics);
+            },
+          });
+          return pipeline
+            ? pipeline.during(translation, isOpen => prepareLiveOcr(llm, keyForSize, options, isOpen, true), page.pipeline)
+            : translation;
+        });
+        if (!translated || stale()) {
+          pipeline?.discard("stale");
+          page.finish("stale");
+          return;
+        }
+      } else {
+        const signal = google?.signal || state.abort?.signal;
+        page.mark("gate");
+        translated = await serialLiveGoogle(signal, () => {
+          if (google && (!google.active() || !target.el.isConnected || targetSignature(target) !== sig)) return null;
+          if (google?.recovery.defer(target.el, sig, false)) {
+            page.finish("deferred");
+            return null;
+          }
+          const diagnostic = page.translation();
+          const translation = translateTexts(ocr.bubbles, { from, to, signal, diagnostic });
+          return pipeline
+            ? pipeline.during(translation, isOpen => prepareLiveOcr(google, keyForSize, options, isOpen), page.pipeline)
+            : translation;
+        });
+        if (!translated) {
+          page.finish("stale");
+          return;
+        }
+        google?.recovery.result(true);
+      }
+      failureSource = "page";
+      page.mark("overlay");
 
       const sourceWidth = ocr.sourceWidth || scaled.width;
       const sourceHeight = ocr.sourceHeight || scaled.height;
@@ -673,7 +1028,11 @@ async function handleTarget(target, { force = false, background = false } = {}) 
         }
       }
 
-      if (!target.el.isConnected || location.href !== state.lastHref) return;
+      if (!target.el.isConnected || location.href !== state.lastHref ||
+          (google && (!google.active() || targetSignature(target) !== sig))) {
+        page.finish("stale");
+        return;
+      }
       if (force) clearTargetOverlay(target.el);
 
       const expectedHref = state.lastHref;
@@ -685,7 +1044,7 @@ async function handleTarget(target, { force = false, background = false } = {}) 
             if (refinedUrl && target.el.isConnected && location.href === expectedHref) {
               const cur = state.overlays.get(target.el);
               if (cur && cur.signature === sig) {
-                await cur.upgradeInpaint?.(refinedUrl);
+                if (await cur.upgradeInpaint?.(refinedUrl)) page.upgraded();
               }
             }
             if (key && (!finalUrl || finalUrl.length < 500_000)) {
@@ -711,6 +1070,7 @@ async function handleTarget(target, { force = false, background = false } = {}) 
         signature: sig,
         refinePromise: refineTask,
       });
+      page.finish("translated");
     } finally {
       state.pendingCount = Math.max(0, state.pendingCount - 1);
       pruneDetachedOverlays();
@@ -723,6 +1083,19 @@ async function handleTarget(target, { force = false, background = false } = {}) 
   state.inFlightPromises.set(target.el, task);
   try {
     return await task;
+  } catch (error) {
+    if (error?.name !== "AbortError") images?.pause(isRateLimitError(error), failureSource);
+    page.finish(error?.name === "AbortError" ? "cancelled" : isRateLimitError(error) ? "limited" : "failed");
+    if (google && failureSource === "translation" && error?.name !== "AbortError") {
+      google.recovery.result(false);
+      if (google.recovery.defer(target.el, sig, false)) {
+        google.recovery.save(retryInput);
+        google.clear();
+        google.pipeline.discard();
+        return;
+      }
+    }
+    throw error;
   } finally {
     state.inFlight.delete(target.el);
     state.inFlightPromises.delete(target.el);
@@ -908,7 +1281,8 @@ function drawOverlay(
           freshImg.alt = "";
           maskNode.replaceWith(freshImg);
           maskNode = freshImg;
-        }
+        } else return false;
+        return true;
       } catch {
         // Keep fast inpaint if upgraded mask fails to decode.
       }
@@ -917,8 +1291,8 @@ function drawOverlay(
   state.overlays.set(target.el, overlayRecord);
 }
 
-function findViewportAnchorIndex(targets) {
-  if (!targets.length) return -1;
+function findViewportAnchor(targets) {
+  if (!targets.length) return { index: -1, visible: false };
   const vh = window.innerHeight || 800;
   let bestIdx = 0;
   let bestVisible = -1;
@@ -938,16 +1312,32 @@ function findViewportAnchorIndex(targets) {
       nearestIdx = i;
     }
   }
-  return bestVisible > 0 ? bestIdx : nearestIdx;
+  return { index: bestVisible > 0 ? bestIdx : nearestIdx, visible: bestVisible > 0 };
 }
 
 // Pick the highest-priority untranslated target in the active viewport window:
-// current page first, then next LOOKAHEAD_PAGES (3) pages ahead, then 1 page behind.
-function pickNextWindowTarget() {
+// current page first, then LOOKAHEAD_PAGES ahead, then one page behind.
+function pickNextWindowTarget(probe = false, llm = null) {
   const all = collectAllTargets();
-  if (!all.length) return { target: null, hasUnready: false, total: 0 };
+  const byok = state.settings?.[PREFERENCE_KEY.ENGINE_MODE] === "byok";
+  const local = state.settings?.[PREFERENCE_KEY.ENGINE_MODE] === "local";
+  if (!probe) liveProfile.viewport.watch(all, local || byok);
+  const { index: anchor, visible } = findViewportAnchor(all);
+  const images = local ? googleWindow : llm;
+  images?.reconcile(all, anchor, anchor + LIVE_IMAGE_LOOKAHEAD);
+  const priority = images && !probe && !images.priority.done() ? images.priority : null;
+  if (priority) {
+    const current = all[anchor];
+    priority.scan(current, anchor, current && visible && !document.hidden && state.viewMode === "translated" &&
+      (byok || (!googleWait() && !googleWindow.recovery.waiting() && !googleWindow.recovery.trial())) &&
+      !state.batchDrawer?.isScanning?.() && !state.inFlight.has(current.el) && !state.overlays.has(current.el) &&
+      !all.some((item, i) => i !== anchor && item.url === current.url));
+  }
+  if (!all.length) return { target: null, hasUnready: false, total: 0, miss: "emptyList" };
+  if (images && !probe && !images.startupChecked() && (byok || (!googleWait() && !googleWindow.recovery.trial()))) {
+    offerStartupImage(images, all, anchor, visible, byok);
+  }
 
-  const anchor = findViewportAnchorIndex(all);
   const order = [];
   for (let d = 0; d <= LOOKAHEAD_PAGES; d++) {
     if (anchor + d < all.length) order.push(anchor + d);
@@ -955,22 +1345,77 @@ function pickNextWindowTarget() {
   if (anchor - 1 >= 0) order.push(anchor - 1);
 
   let hasUnready = false;
+  let forwardUnready = false;
+  let coveredForward = 0;
+  const trace = (local || byok) && !probe ? liveProfile.viewport.candidate : null;
   for (const idx of order) {
     const candidate = all[idx];
-    if (state.inFlight.has(candidate.el)) continue;
-    const existing = state.overlays.get(candidate.el);
-    const sig = targetSignature(candidate);
-    if (existing && existing.signature === sig) {
-      const canRetryFailed = existing.failed && Date.now() - (existing.failedAt || 0) >= (existing.retryAfterMs || 6000);
-      if (!canRetryFailed) continue;
-    }
-    if (!isTargetReady(candidate)) {
-      hasUnready = true;
+    if (state.inFlight.has(candidate.el)) {
+      trace?.(candidate.el, "busy");
       continue;
     }
-    return { target: candidate, isAnchor: idx === anchor, hasUnready, total: all.length };
+    const existing = state.overlays.get(candidate.el);
+    const sig = targetSignature(candidate);
+    if (local && googleWindow?.recovery.blocked(candidate.el, sig)) continue;
+    if (existing && existing.signature === sig) {
+      const canRetryFailed = existing.failed && Date.now() - (existing.failedAt || 0) >= (existing.retryAfterMs || 6000);
+      if (!canRetryFailed) {
+        if (byok && !probe && idx >= anchor && !existing.failed) coveredForward++;
+        trace?.(candidate.el, "covered");
+        continue;
+      }
+    }
+    if (!isTargetReady(candidate)) {
+      trace?.(candidate.el, "unready");
+      hasUnready = true;
+      if (probe && idx >= anchor) forwardUnready = true;
+      continue;
+    }
+    const role = idx === anchor ? "anchor" : idx > anchor ? "ahead" : "behind";
+    const ambiguous = (local || byok) && all.some((item, i) => i !== idx && item.url === candidate.url);
+    if (probe) return { target: candidate, index: idx, role, ambiguous };
+    if (priority) {
+      if (idx === anchor) priority.picked();
+      else if (priority.hold()) return { target: null, hasUnready: false, total: all.length };
+      else priority.cancel();
+    }
+    trace?.(candidate.el, "picked", idx - anchor);
+    // The extra image is only a proxy candidate. Never add it to OCR order.
+    const image = images && idx >= anchor && idx < anchor + LIVE_IMAGE_LOOKAHEAD ? all[idx + 1] : null;
+    const next = image && {
+      ...image,
+      ambiguous: all.some((other, i) => i !== idx + 1 && other.url === image.url),
+      beyondTranslation: idx + 1 > anchor + LOOKAHEAD_PAGES,
+    };
+    // L5A samples the existing scan only. Never feed this neighbour to the
+    // image slot, OCR picker or translation queue.
+    let llmNeighbour;
+    if (byok) {
+      if (idx < anchor) llmNeighbour = { reason: "behind" };
+      else if (idx + 1 >= all.length) llmNeighbour = { reason: "boundary" };
+      else if (idx >= anchor + LOOKAHEAD_PAGES) llmNeighbour = { reason: "window" };
+      else {
+        const item = all[idx + 1];
+        llmNeighbour = item.kind !== "img" ? { reason: "nonImage" }
+          : all.some((other, i) => i !== idx + 1 && other.url === item.url)
+            ? { reason: "unstable" } : { item };
+      }
+    }
+    return { target: candidate, index: idx, next, ambiguous, llmNeighbour, isAnchor: idx === anchor, role, hasUnready, total: all.length };
   }
-  return { target: null, isAnchor: false, hasUnready, total: all.length };
+  if (probe) {
+    // Describe the last unsuccessful check using the existing scan. The
+    // reader may have more pages that have not mounted yet.
+    const beyond = anchor + LOOKAHEAD_PAGES + 1 < all.length;
+    return { target: null, miss: forwardUnready ? "unready" : beyond ? "windowFull" : "boundary" };
+  }
+  // Count only a filled forward window with a further mounted page.
+  // End of chapter, missing images and failed overlays are not idle time.
+  const beyond = all[anchor + LOOKAHEAD_PAGES + 1];
+  const windowFull = byok && visible && !hasUnready && coveredForward === LOOKAHEAD_PAGES + 1 &&
+    beyond && !state.overlays.has(beyond.el) && !state.inFlight.size &&
+    !document.hidden && state.viewMode === "translated" && !state.batchDrawer?.isScanning?.();
+  return { target: null, isAnchor: false, hasUnready, total: all.length, windowFull };
 }
 
 function scheduleRetryIfUnready() {
@@ -1001,15 +1446,30 @@ async function pumpWindow() {
 
   if (state.pumping) {
     state.repumpRequested = true;
+    if (state.settings?.[PREFERENCE_KEY.ENGINE_MODE] === "local") googleWindow?.pipeline.probe();
+    else if (state.settings?.[PREFERENCE_KEY.ENGINE_MODE] === "byok") llmWindow?.pipeline.probe();
     return;
   }
   await ensureReady();
+  // Two viewport notifications can both reach ensureReady before the
+  // first one claims the reader. Keep a single owner for each image slot.
+  if (["local", "byok"].includes(state.settings?.[PREFERENCE_KEY.ENGINE_MODE])) {
+    if (!state.active || state.batchWorkerActive) return;
+    if (state.pumping) {
+      state.repumpRequested = true;
+      if (state.settings[PREFERENCE_KEY.ENGINE_MODE] === "local") googleWindow?.pipeline.probe();
+      else llmWindow?.pipeline.probe();
+      return;
+    }
+  }
   if (!state.abort || state.abort.signal.aborted) {
     state.abort = new AbortController();
   }
   state.pumping = true;
   state.repumpRequested = false;
   let hadFailure = false;
+  let google;
+  let llm;
 
   try {
     while (state.active && !state.abort.signal.aborted) {
@@ -1021,26 +1481,49 @@ async function pumpWindow() {
         continue;
       }
       pruneDetachedOverlays();
-      const { target, isAnchor, hasUnready, total } = pickNextWindowTarget();
+      if (state.settings?.[PREFERENCE_KEY.ENGINE_MODE] === "local") google = liveGoogleWindow(state.abort.signal);
+      llm = state.settings?.[PREFERENCE_KEY.ENGINE_MODE] === "byok" ? liveLlmWindow(state.abort.signal) : null;
+      const { target, index, next, ambiguous, isAnchor, role, hasUnready, total, llmNeighbour, windowFull } = pickNextWindowTarget(false, llm);
+      if (llm) liveProfile.llmWindowIdle(Boolean(windowFull));
       if (!target) {
         if (hasUnready) scheduleRetryIfUnready();
         const translatedCount = liveTranslatedCount();
         if (total === 0 && !translatedCount && !hadFailure) {
           state.badge?.show({ status: STATUS.IDLE, text: t("noImages"), action: { label: t("retranslate"), onClick: runAll } });
-        } else if (translatedCount > 0 && !state.pendingCount) {
+        } else if (translatedCount > 0 && !state.pendingCount && !google?.recovery.waiting()) {
           setStatus(STATUS.DONE, translatedCount);
         }
         break;
       }
 
       try {
-        if (!isAnchor) {
-          const paceMs = state.settings?.[PREFERENCE_KEY.ENGINE_MODE] === "byok"
-            ? BACKGROUND_PACE_LLM_MS
-            : BACKGROUND_PACE_MS;
-          await paceDelay(paceMs, state.abort?.signal);
+        const selected = performance.now();
+        liveProfile.viewport.select(target.el, selected);
+        const local = state.settings?.[PREFERENCE_KEY.ENGINE_MODE] === "local";
+        let llmPace;
+        if (llm) llm.selections++;
+        if (!local && !isAnchor) {
+          if (llm) {
+            const forward = role === "ahead" && !document.hidden && state.viewMode === "translated" &&
+              !state.batchDrawer?.isScanning?.();
+            let candidate = forward && llm.pipeline.pacingCandidate({ target, index, ambiguous });
+            // Bring the selected foreground OCR forward only when no speculative
+            // job or LaMa work competes. LLM starts still pass through the lane.
+            if (!candidate && forward && !ambiguous && llm.selections > 1 && llm.pipeline.canAdvance()) {
+              if (selected < llm.spikeUntil) candidate = "spike";
+              else if (llm.selections <= 3) candidate = "startup";
+            }
+            llm.spikeUntil = 0;
+            llmPace = liveLlmPacing.plan(candidate);
+            if (llmPace.delay) await paceDelay(llmPace.delay, llm.signal);
+          } else await paceDelay(BACKGROUND_PACE_MS, state.abort?.signal);
         }
-        await handleTarget(target, { background: !isAnchor });
+        if (llm && !llm.active()) break;
+        const exclusion = (local || llm) && prefetchExclusion({ next, role, index, total, target }, state, isTargetReady);
+        await handleTarget(target, {
+          background: !isAnchor, role, selected, index, google: local ? google : null,
+          next: !exclusion ? next : null, exclusion, ambiguous, llmNeighbour, llm, llmPace,
+        });
       } catch (error) {
         if (error?.name === "AbortError") break;
         hadFailure = true;
@@ -1050,6 +1533,8 @@ async function pumpWindow() {
       }
     }
   } finally {
+    google?.idle();
+    llm?.idle();
     state.pumping = false;
     if (state.repumpRequested && state.active) {
       state.repumpRequested = false;
@@ -1096,6 +1581,7 @@ async function runAll() {
 }
 
 async function stopAll() {
+  liveProfile.viewport.disconnect();
   state.active = false;
   state.batchWorkerActive = false;
   clearTimeout(state.batchCheckTimer);
@@ -1188,6 +1674,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     sendResponse({ ok: true, accepted: true });
 
     state.batchWorkerActive = true;
+    liveProfile.viewport.disconnect();
     state.abort?.abort();
     clearTimeout(state.retryTimer);
     state.retryTimer = null;

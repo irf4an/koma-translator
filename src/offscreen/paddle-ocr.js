@@ -1,4 +1,6 @@
 import { detectorTimer } from "../shared/google-resource-profile.js";
+import { recordLineRun, compareFallback, linkFallbackLine, linkFallbackWords } from "./live-recognition.js";
+import { noteBatchLine, finishBatchGroup } from "../shared/llm-recognition-batch.js";
 import { addMetric, elapsedMetric } from "../shared/deep-profile.js";
 // Local PaddleOCR (PP-OCRv5 mobile) ONNX inference engine via onnxruntime-web.
 // Runs page-level text line detection once per page and high-accuracy SVTR/CTC recognition
@@ -295,11 +297,14 @@ export async function detectPageLines(sourceCanvas, width, height, deep, type = 
 export async function recognizeLineBox(
   sourceCanvas,
   box,
-  { invert = false, recKind = "multi", glowCore = false, deep } = {},
+  { invert = false, recKind = "multi", glowCore = false, deep, passKind, batchLines } = {},
 ) {
+  const rec = deep?.liveRec;
   const modelReadyStart = deep && performance.now();
   const { recSess, dict, recH } = await ensureRecReady(recKind);
   elapsedMetric(deep, "modelReady", modelReadyStart);
+  const prepStart = rec && performance.now();
+  if (rec) addMetric(rec, "ready", prepStart - modelReadyStart);
   const ort = globalThis.ort;
 
   const padLeft = 4;
@@ -318,7 +323,13 @@ export async function recognizeLineBox(
   rctx.imageSmoothingQuality = "high";
   rctx.drawImage(sourceCanvas, box.x, box.y, box.w, box.h, padLeft, 0, drawW, recH);
 
+  const readStart = rec && performance.now();
   const pr = rctx.getImageData(0, 0, rw, recH).data;
+  const tensorStart = rec && performance.now();
+  if (rec) {
+    addMetric(rec, "canvas", readStart - prepStart);
+    addMetric(rec, "read", tensorStart - readStart);
+  }
   const area = rw * recH;
   const recLen = 3 * area;
   if (!recTensorBuf || recTensorBuf.length < recLen) {
@@ -369,10 +380,16 @@ export async function recognizeLineBox(
   let seqLen = 0;
   let numCls = 0;
   let logits = null;
+  let postStart, runMs;
   try {
     const recRunStart = deep && performance.now();
     outputs = await recSess.run({ [inputName]: recInput });
-    elapsedMetric(deep, "recRun", recRunStart);
+    if (rec) {
+      postStart = performance.now();
+      runMs = postStart - recRunStart;
+      addMetric(deep, "recRun", runMs);
+      addMetric(rec, "tensor", recRunStart - tensorStart);
+    } else elapsedMetric(deep, "recRun", recRunStart);
     addMetric(deep, "recRuns");
     const out = outputs[outputName];
     [, seqLen, numCls] = out.dims;
@@ -406,6 +423,15 @@ export async function recognizeLineBox(
   }
 
   const avgProb = confCnt > 0 ? Math.max(0, Math.min(1, confSum / confCnt)) : 0;
+  if (rec) {
+    elapsedMetric(rec, "post", postStart);
+    recordLineRun(rec, box, recKind, invert, glowCore, passKind, rw, runMs);
+    if (batchLines) noteBatchLine(batchLines, recKind, recH, rw, logits.byteLength, runMs);
+    if (deep.liveLlmRecognition && (passKind === "vertical" || passKind === "tight")) {
+      addMetric(rec, "verticalMs", runMs);
+      if (passKind === "tight") addMetric(rec, "tightMs", runMs);
+    }
+  }
   return {
     text: text.trim(),
     confidence: Math.round(avgProb * 100),
@@ -621,7 +647,7 @@ export async function recognizeVerticalColumnBox(
   return recognizeLineBox(
     strip,
     { x: 0, y: 0, w: strip.width, h: strip.height },
-    { invert, recKind: "multi", glowCore: invert, deep },
+    { invert, recKind: "multi", glowCore: invert, deep, passKind: glowTight ? "tight" : "vertical" },
   );
 }
 
@@ -1085,7 +1111,10 @@ export async function recognizeClusterWithPaddle(
           const scoreAlt =
             alt.confidence +
             (alt.text.match(/[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]/g) || []).length * 10;
-          if (scoreAlt > scoreRes + 2) res = alt;
+          if (scoreAlt > scoreRes + 2) {
+            addMetric(deep?.liveRec, "tightUsed");
+            res = alt;
+          }
         }
       }
 
@@ -1226,6 +1255,8 @@ export async function recognizeClusterWithPaddle(
 
   targetLines.sort((a, b) => a.y - b.y || a.x - b.x);
   const recognizedLines = [];
+  const rec = deep?.liveRec;
+  const batchLines = deep?.liveLlmBatch ? [] : null;
 
   for (let li = 0; li < targetLines.length; li += 1) {
     const lineBox = targetLines[li];
@@ -1234,6 +1265,7 @@ export async function recognizeClusterWithPaddle(
       sourceLang === "en" || pageState?.lockedRecKind === "en" || softAutoEn ? "en" : "multi";
     let res = await recognizeLineBox(sourceCanvas, lineBox, {
       deep,
+      batchLines,
       invert: isLightOnDark,
       recKind: primaryRecKind,
     });
@@ -1244,8 +1276,10 @@ export async function recognizeClusterWithPaddle(
       if (hasCjk) {
         sessionLatinStreak = 0;
       } else if (/[A-Za-z]/.test(res.text)) {
+        const primary = res, priorMs = rec?.alternateMs || 0;
         const enRes = await recognizeLineBox(sourceCanvas, lineBox, {
           deep,
+          passKind: "alternate",
           invert: isLightOnDark,
           recKind: "en",
         }).catch(() => null);
@@ -1254,8 +1288,10 @@ export async function recognizeClusterWithPaddle(
         const enHasMoreSpaces = (enRes?.text?.match(/\s+/g) || []).length > (res.text.match(/\s+/g) || []).length;
         const confFloor = enHasMoreSpaces ? Math.max(55, res.confidence - 22) : Math.max(40, res.confidence - 10);
         if (enRes?.text && enRes.confidence >= confFloor) {
+          addMetric(deep?.liveRec, "alternateUsed");
           res = enRes;
         }
+        if (rec) compareFallback(rec, "latin", primary, enRes, res, priorMs);
         if (sourceLang === "auto") {
           sessionLatinStreak = Math.min(8, sessionLatinStreak + 1);
           if (pageState) {
@@ -1275,8 +1311,10 @@ export async function recognizeClusterWithPaddle(
         (aspect >= 2.25 && compactEn.length <= 3) || (aspect >= 3.3 && compactEn.length <= 5);
       const enLowConf = !compactEn || res.confidence < (softAutoEn ? 78 : 82) || suspiciouslyShort;
       if (enLowConf) {
+        const primary = res, priorMs = rec?.alternateMs || 0;
         const multiRes = await recognizeLineBox(sourceCanvas, lineBox, {
           deep,
+          passKind: "alternate",
           invert: isLightOnDark,
           recKind: "multi",
         }).catch(() => null);
@@ -1288,6 +1326,7 @@ export async function recognizeClusterWithPaddle(
             sourceLang !== "en" &&
             (pageState?.lockedRecKind !== "en" || (multiCjkCount >= 2 && multiRes.confidence >= 82));
           if (allowCjkFlip) {
+            addMetric(deep?.liveRec, "alternateUsed");
             sessionLatinStreak = 0;
             if (pageState) pageState.lockedRecKind = null;
             res = multiRes;
@@ -1298,9 +1337,16 @@ export async function recognizeClusterWithPaddle(
             const betterConf =
               !suspiciouslyShort && multiLetters >= enLetters && multiRes.confidence >= res.confidence + 6;
             if (betterShort || betterConf) {
+              addMetric(deep?.liveRec, "alternateUsed");
               res = multiRes;
             }
           }
+        }
+        if (rec) {
+          const low = primary.confidence < (softAutoEn ? 78 : 82);
+          const trigger = !compactEn ? "blank" : suspiciouslyShort ? (low ? "shortLow" : "shortOnly") : "low";
+          compareFallback(rec, trigger, primary, multiRes, res, priorMs,
+            res === multiRes && /[\u3000-\u9fff\uac00-\ud7af]/.test(res.text));
         }
       } else if (softAutoEn && /[A-Za-z]/.test(compactEn)) {
         sessionLatinStreak = Math.min(8, sessionLatinStreak + 1);
@@ -1310,7 +1356,9 @@ export async function recognizeClusterWithPaddle(
     const tokens = res.text.split(/\s+/).filter(Boolean);
     if (!tokens.length) continue;
     recognizedLines.push({ lineBox, text: res.text, confidence: res.confidence, tokens });
+    if (rec) linkFallbackLine(res, recognizedLines.at(-1));
   }
+  if (batchLines) finishBatchGroup(deep.liveLlmBatch, batchLines, sourceLang);
 
   // Drop stray leading/trailing single-digit OCR artifacts caused by sharp spiky bubble peaks
   // (e.g. a pointed top spike misread as "4" right above "THE FLY SWATTER!!").
@@ -1396,6 +1444,7 @@ export async function recognizeClusterWithPaddle(
   }
 
   // Return matchedLines to caller so ocrImage commits claimedLines only after the bubble is accepted.
+  if (rec) linkFallbackWords(recognizedLines, words);
   return {
     words: words.length ? words : null,
     matchedLines: matched,

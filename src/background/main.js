@@ -1,4 +1,5 @@
 import { imageFailure, measureImageStep } from "../shared/google-network-profile.js";
+import { retryAfterMs } from "../shared/live-retry-after.js";
 import { classifyGoogleException } from "../shared/google-error-profile.js";
 // Service worker: owns the offscreen OCR document, BYOK LLM text translation, context menu, per-site toggles, and offline chapter DB bridge.
 import { MESSAGE, PREFERENCE_KEY } from "../shared/consts.js";
@@ -620,23 +621,43 @@ async function fetchImageAsDataUrl(url, referer, trace) {
   return measureImageStep(trace, "encode", blobToDataUrl(blob, "image/png"));
 }
 
-async function handleOcrRequest(message, sender) {
+async function handleOcrRequest(message, sender, timing) {
   let payload = message.payload;
   if (!payload?.dataUrl && payload?.imageUrl) {
+    // Let existing model initialization overlap the proxy download. The
+    // authoritative setup check below still runs after image verification.
+    if (payload.liveLlmRecognition) ensureOffscreen().catch(() => {});
     const referer = sender?.tab?.url || sender?.url || "";
-    const dataUrl = await fetchImageAsDataUrl(payload.imageUrl, referer);
-    payload = { ...payload, dataUrl };
+    const start = timing && performance.now();
+    try {
+      const dataUrl = await fetchImageAsDataUrl(payload.imageUrl, referer, timing);
+      payload = { ...payload, dataUrl };
+    } catch (error) {
+      if (timing) timing.failed = 1;
+      throw error;
+    } finally {
+      if (timing) timing.image = performance.now() - start;
+    }
   }
+  const setupStart = timing && performance.now();
   await ensureOffscreen();
+  const sendStart = timing && performance.now();
+  if (timing) timing.setup = sendStart - setupStart;
   const response = await chrome.runtime.sendMessage({ ...message, payload, target: "offscreen" });
+  if (timing) timing.rpc = performance.now() - sendStart;
   if (!response) throw new Error("Offscreen OCR did not respond");
   return response;
 }
 
-async function handleByokTranslate(message) {
+async function handleByokTranslate(message, liveRequests, liveMetrics) {
   const payload = message.payload || {};
+  const start = liveMetrics && performance.now();
   const settings = await getSettings();
+  if (liveMetrics) liveMetrics.settingsMs = performance.now() - start;
   const result = await runByokTextTranslate({
+    liveReader: payload.liveReader === true,
+    liveRequests,
+    liveMetrics,
     provider: settings.byokProvider,
     apiKey: settings.byokApiKey,
     model: settings.byokModel,
@@ -679,6 +700,10 @@ async function handleTranslateFetch(payload, trace) {
   const start = trace && performance.now();
   const response = await fetch(url, init);
   if (!response.ok) {
+    if (payload.liveRecovery && response.status === 429) {
+      return { ok: false, status: 429, error: "Translate HTTP 429",
+        retryAfterMs: retryAfterMs(response.headers.get("Retry-After")) };
+    }
     return { ok: false, status: response.status, error: `Translate HTTP ${response.status}` };
   }
   if (trace) trace.stage = "body";
@@ -845,9 +870,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   if (message?.target === "background" && message.type === MESSAGE.OFFSCREEN_OCR) {
     batchManager.touchWorkerActivity(sender?.tab?.id ?? null);
-    handleOcrRequest(message, sender)
-      .then((response) => sendResponse(response))
-      .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
+    const timing = message.payload?.liveDiagnostics ? {} : null;
+    const start = timing && performance.now();
+    const reply = response => {
+      if (timing) {
+        timing.background = performance.now() - start;
+        response.liveTiming = timing;
+      }
+      sendResponse(response);
+    };
+    handleOcrRequest(message, sender, timing)
+      .then(reply)
+      .catch((error) => reply({ ok: false, error: String(error?.message || error) }));
     return true;
   }
   if (message?.target === "background" && message.type === MESSAGE.OFFSCREEN_INPAINT_REFINE) {
@@ -858,9 +892,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
   if (message?.target === "background" && message.type === MESSAGE.BYOK_TRANSLATE) {
-    handleByokTranslate(message)
-      .then((response) => sendResponse(response))
-      .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
+    const liveRequests = message.payload?.liveDiagnostics ? [] : null;
+    const liveMetrics = liveRequests ? {} : null;
+    const start = liveRequests && performance.now();
+    const reply = response => {
+      if (liveRequests) {
+        response.liveRequests = liveRequests;
+        liveMetrics.background = performance.now() - start;
+        response.liveMetrics = liveMetrics;
+      }
+      sendResponse(response);
+    };
+    handleByokTranslate(message, liveRequests, liveMetrics)
+      .then(reply)
+      .catch((error) => reply({ ok: false, error: String(error?.message || error) }));
     return true;
   }
   if (message?.target === "background" && message.type === MESSAGE.BYOK_TEST) {
@@ -870,6 +915,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
   if (message?.target === "background" && message.type === MESSAGE.FETCH_IMAGE) {
+    // Only the cache-checked first live LLM image carries this hint.
+    if (message.payload?.warmLlm === true) ensureOffscreen().catch(() => {});
     const referer = sender?.tab?.url || sender?.url || "";
     const trace = message.payload?.googleImageDiagnostics ? {} : null;
     fetchImageAsDataUrl(message.payload?.imageUrl, referer, trace)

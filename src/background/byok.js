@@ -3,6 +3,7 @@
 // OpenAI-compatible endpoints. Zero image/vision upload; strict errors (no silent Google fallback).
 import { BYOK_PROVIDERS } from "../shared/consts.js";
 import { selectRelevantGlossary } from "../shared/glossary.js";
+import { liveRetryDelay, preferFullPrompt, useCompactPrompt } from "./live-llm-policy.js";
 
 const LANG_NAME = {
   auto: "auto-detected source language",
@@ -109,12 +110,14 @@ export function buildTextTranslatePrompt({
   tone = "casual",
   previousContext = [],
   glossary = "",
-}) {
+}, profile, compact = false) {
+  const start = profile && performance.now();
   const src = LANG_NAME[sourceLang] || sourceLang || "auto-detected language";
   const dst = LANG_NAME[targetLang] || targetLang || "Indonesian";
   const payload = {
     items: texts.map((s, i) => ({ i, s: String(s || "") })),
   };
+  const contextStart = profile && performance.now();
   const cleanPrev = Array.isArray(previousContext)
     ? previousContext
         .filter((p) => p && (p.s || p.t))
@@ -123,11 +126,13 @@ export function buildTextTranslatePrompt({
     : [];
   if (cleanPrev.length) payload.prev = cleanPrev;
 
+  const glossaryStart = profile && performance.now();
   const relevantGlossary = selectRelevantGlossary(glossary, texts, cleanPrev);
   if (relevantGlossary.length) {
     payload.glossary = Object.fromEntries(relevantGlossary.map((g) => [g.source, g.target]));
   }
 
+  const instructionStart = profile && performance.now();
   const prevNote = cleanPrev.length
     ? 'Use "prev" ONLY as read-only context from the previous page (consistent character names, gender, and tone). Do NOT include "prev" in your output. '
     : "";
@@ -139,7 +144,16 @@ export function buildTextTranslatePrompt({
     "line-break hyphens (HANA- MICHI -> Hanamichi), glued words (Afterthe -> After the), and stray edge digits/symbols from spiky bubbles. " +
     "Never invent new dialogue or merge separate bubble indices. ";
 
-  return (
+  const instructions = compact ? (
+    `Translate manga dialogue from ${src} to ${dst}. ${toneInstruction(targetLang, tone)} ` +
+    "Fix clear OCR mistakes in context (l/I/1, O/0, rn/m, vv/w, cl/d, 5/S, 4/A, broken hyphens, joined words, stray edge digits/symbols). " +
+    (cleanPrev.length ? "Use prev only for consistent names, gender and tone. " : "") +
+    (relevantGlossary.length ? "Use exact glossary translations even for slight OCR typos. " : "") +
+    `items maps zero-based indices to source lines. Translate all ${texts.length} once each. ` +
+    "Keep names natural and lines short. Never invent or merge dialogue. " +
+    (cleanPrev.length || relevantGlossary.length ? "Never output prev or glossary. " : "") +
+    'Return only JSON {"items":[{"i":0,"t":"translation"}]} with the original indices.\nINPUT:\n'
+  ) : (
     `You are an expert comic/manga/manhwa translator translating speech bubbles from ${src} to ${dst}. ` +
     `${toneInstruction(targetLang, tone)} ` +
     `${ocrFixNote}` +
@@ -148,8 +162,25 @@ export function buildTextTranslatePrompt({
     `Translate EVERY item in "items" keeping the exact same index "i" and total count (${texts.length}). ` +
     `Keep character names natural and keep each line brief enough for a comic speech bubble. ` +
     `Return ONLY valid JSON with no markdown or explanation: {"items":[{"i":0,"t":"translation"},...]}.\n\n` +
-    `INPUT:\n${JSON.stringify(payload)}`
+    "INPUT:\n"
   );
+  // Preserve every source string and explicit index. Only the live prompt
+  // drops repeated input field names. Context and the output schema stay intact.
+  const input = compact ? { ...payload, items: Object.fromEntries(payload.items.map(({ i, s }) => [i, s])) } : payload;
+  const prompt = instructions + JSON.stringify(input);
+  if (profile) {
+    profile.compact = Number(compact);
+    profile.contextMs = glossaryStart - contextStart;
+    profile.glossaryMs = instructionStart - glossaryStart;
+    profile.promptMs = contextStart - start + (performance.now() - instructionStart);
+    profile.texts = payload.items.length;
+    profile.dialogue = payload.items.reduce((n, item) => n + item.s.length, 0);
+    profile.previous = cleanPrev.reduce((n, pair) => n + pair.s.length + pair.t.length, 0);
+    profile.glossary = Object.entries(payload.glossary || {}).reduce((n, [s, t]) => n + s.length + t.length, 0);
+    profile.instructions = instructions.length;
+    profile.length = prompt.length;
+  }
+  return prompt;
 }
 
 export function parseByokTextResponse(rawText, expectedCount) {
@@ -267,13 +298,61 @@ function extractApiError(errText, status, prefix) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function fetchWithRetry(url, options, { retries = 1 } = {}) {
+function serializeBody(value, metrics) {
+  if (!metrics) return JSON.stringify(value);
+  const start = performance.now();
+  const body = JSON.stringify(value);
+  metrics.serializeMs = (metrics.serializeMs || 0) + (performance.now() - start);
+  return body;
+}
+
+// Keep absence distinct from a provider-reported zero. Never forward usage
+// objects themselves, response text, model identifiers or cache identifiers.
+function recordUsage(requests, input, output, cached, reasoning) {
+  const sample = requests?.at(-1);
+  if (!sample) return;
+  for (const [key, value] of Object.entries({ input, output, cached, reasoning })) {
+    if (Number.isSafeInteger(value) && value >= 0) sample[key] = value;
+  }
+}
+
+// Only live reader calls supply a numeric request log. Observe body reads
+// without replacing the promise or consuming the response a second time.
+function observeBody(promise, liveRequests) {
+  const sample = liveRequests?.at(-1);
+  if (sample) {
+    const start = performance.now();
+    sample.bodyAt = performance.timeOrigin + start;
+    const done = () => { sample.body = performance.now() - start; };
+    promise.then(done, done);
+  }
+  return promise;
+}
+
+async function fetchWithRetry(url, options, { retries = 1, liveRequests, liveProvider } = {}) {
   let response;
   for (let attempt = 0; attempt <= retries; attempt += 1) {
-    response = await fetch(url, options);
+    const start = (liveRequests || liveProvider) && performance.now();
+    response = null;
+    try {
+      response = await fetch(url, options);
+    } finally {
+      if (liveRequests) liveRequests.push({ headers: performance.now() - start, status: response?.status || 0,
+        startedAt: performance.timeOrigin + start });
+    }
     if (response.ok) return response;
     if ((response.status === 502 || response.status === 503 || response.status === 504) && attempt < retries) {
-      await sleep(1500);
+      const delay = liveProvider
+        ? liveRetryDelay(liveProvider, liveRequests?.at(-1) ?? { headers: performance.now() - start },
+          response.headers?.get?.("Retry-After"))
+        : 1500;
+      if (delay == null) return response;
+      const wait = liveRequests && performance.now();
+      await sleep(delay);
+      if (liveRequests) {
+        liveRequests.at(-1).backoff = performance.now() - wait;
+        liveRequests.at(-1).backoffAt = performance.timeOrigin + wait;
+      }
       continue;
     }
     return response;
@@ -292,7 +371,7 @@ export function resolveGeminiThinkingConfig(model) {
   return null;
 }
 
-async function callGemini({ apiKey, model, prompt, isPing = false }) {
+async function callGemini({ apiKey, model, prompt, isPing = false, liveRequests, liveMetrics, liveProvider }) {
   const safeModel = encodeURIComponent(model || "gemini-3.5-flash-lite");
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${safeModel}:generateContent?key=${encodeURIComponent(apiKey)}`;
   const thinkingConfig = resolveGeminiThinkingConfig(model || "gemini-3.5-flash-lite");
@@ -310,11 +389,11 @@ async function callGemini({ apiKey, model, prompt, isPing = false }) {
     if (withThinking && thinkingConfig) {
       generationConfig.thinkingConfig = thinkingConfig;
     }
-    return JSON.stringify({
+    return serializeBody({
       contents: [{ parts: [{ text: prompt }] }],
       generationConfig,
       safetySettings: GEMINI_SAFETY_SETTINGS,
-    });
+    }, liveMetrics);
   };
 
   let response = await fetchWithRetry(
@@ -324,9 +403,10 @@ async function callGemini({ apiKey, model, prompt, isPing = false }) {
       headers: { "Content-Type": "application/json" },
       body: makeBody({ withThinking: true, withSchema: true }),
     },
-    { retries: isPing ? 0 : 1 },
+    { liveRequests, liveProvider, retries: isPing ? 0 : 1 },
   );
   if (!response.ok && response.status === 400 && thinkingConfig) {
+    if (liveRequests) liveRequests.at(-1).compat = 1;
     response = await fetchWithRetry(
       url,
       {
@@ -334,10 +414,11 @@ async function callGemini({ apiKey, model, prompt, isPing = false }) {
         headers: { "Content-Type": "application/json" },
         body: makeBody({ withThinking: false, withSchema: true }),
       },
-      { retries: isPing ? 0 : 1 },
+      { liveRequests, liveProvider, retries: isPing ? 0 : 1 },
     );
   }
   if (!response.ok && response.status === 400 && !isPing) {
+    if (liveRequests) liveRequests.at(-1).compat = 1;
     response = await fetchWithRetry(
       url,
       {
@@ -345,14 +426,19 @@ async function callGemini({ apiKey, model, prompt, isPing = false }) {
         headers: { "Content-Type": "application/json" },
         body: makeBody({ withThinking: false, withSchema: false }),
       },
-      { retries: 0 },
+      { liveRequests, retries: 0 },
     );
   }
   if (!response.ok) {
-    const errText = await response.text().catch(() => "");
+    const errText = await observeBody(response.text(), liveRequests).catch(() => "");
     throw new Error(extractApiError(errText, response.status, "Gemini"));
   }
-  const json = await response.json();
+  const json = await observeBody(response.json(), liveRequests);
+  if (liveRequests) {
+    const usage = json?.usageMetadata;
+    recordUsage(liveRequests, usage?.promptTokenCount, usage?.candidatesTokenCount,
+      usage?.cachedContentTokenCount, usage?.thoughtsTokenCount);
+  }
   if (json?.promptFeedback?.blockReason) {
     throw new Error(`Gemini blocked: ${json.promptFeedback.blockReason}`);
   }
@@ -369,6 +455,9 @@ async function callGemini({ apiKey, model, prompt, isPing = false }) {
 }
 
 async function callOpenAiCompatible({
+  liveProvider,
+  liveRequests,
+  liveMetrics,
   providerLabel = "LLM API",
   providerCode = "openai",
   apiKey = "",
@@ -395,7 +484,7 @@ async function callOpenAiCompatible({
       messages: [{ role: "user", content: prompt }],
     };
     if (withJsonMode && !isPing) body.response_format = { type: "json_object" };
-    return JSON.stringify(body);
+    return serializeBody(body, liveMetrics);
   };
 
   let response;
@@ -403,14 +492,15 @@ async function callOpenAiCompatible({
     response = await fetchWithRetry(
       endpoint,
       { method: "POST", headers, body: makeBody(true) },
-      { retries: isPing ? 0 : 1 },
+      { liveRequests, liveProvider, retries: isPing ? 0 : 1 },
     );
     if (!response.ok && response.status === 400 && !isPing) {
       // Some local/custom OpenAI-compatible models reject response_format=json_object.
+      if (liveRequests) liveRequests.at(-1).compat = 1;
       response = await fetchWithRetry(
         endpoint,
         { method: "POST", headers, body: makeBody(false) },
-        { retries: 0 },
+        { liveRequests, retries: 0 },
       );
     }
   } catch (err) {
@@ -423,10 +513,15 @@ async function callOpenAiCompatible({
   }
 
   if (!response.ok) {
-    const errText = await response.text().catch(() => "");
+    const errText = await observeBody(response.text(), liveRequests).catch(() => "");
     throw new Error(extractApiError(errText, response.status, providerLabel));
   }
-  const json = await response.json();
+  const json = await observeBody(response.json(), liveRequests);
+  if (liveRequests) {
+    const usage = json?.usage;
+    recordUsage(liveRequests, usage?.prompt_tokens, usage?.completion_tokens,
+      usage?.prompt_tokens_details?.cached_tokens, usage?.completion_tokens_details?.reasoning_tokens);
+  }
   return json?.choices?.[0]?.message?.content || "";
 }
 
@@ -514,6 +609,9 @@ export async function testByokConnection({ provider = "groq", apiKey, model, bas
 }
 
 export async function runByokTextTranslate({
+  liveReader = false,
+  liveRequests,
+  liveMetrics,
   provider = "groq",
   apiKey,
   model,
@@ -526,13 +624,25 @@ export async function runByokTextTranslate({
   glossary = "",
 }) {
   if (!Array.isArray(texts) || !texts.length) return { translations: [] };
+  if (liveMetrics) {
+    liveMetrics.texts = texts.length;
+    liveMetrics.chars = texts.reduce((n, text) => n + String(text || "").length, 0);
+    liveMetrics.context = Array.isArray(previousContext) ? previousContext.length : 0;
+    liveMetrics.promptChars = 0;
+    liveMetrics.prompts = [];
+  }
   const cfg = resolveProviderConfig(provider, model, baseUrl);
   const key = String(apiKey || "").trim();
   if (cfg.requiresKey && !key) {
     throw new Error(`${cfg.label} API key is not configured (Settings -> LLM Translate)`);
   }
 
-  const callProvider = (batchTexts) => {
+  if (liveMetrics) liveMetrics.provider = cfg.code;
+  // A diagnostic observer must never opt a batch call into live policy.
+  const liveProvider = liveReader ? cfg.code : null;
+  const compact = liveReader && useCompactPrompt(cfg.code);
+  const callProvider = (batchTexts, useCompact = false) => {
+    const profile = liveMetrics && { first: liveRequests?.length || 0 };
     const prompt = buildTextTranslatePrompt({
       texts: batchTexts,
       sourceLang,
@@ -540,11 +650,18 @@ export async function runByokTextTranslate({
       tone,
       previousContext,
       glossary,
-    });
+    }, profile, useCompact);
+    if (liveMetrics) {
+      liveMetrics.promptChars += prompt.length;
+      liveMetrics.prompts.push(profile);
+    }
     if (cfg.code === "gemini") {
-      return callGemini({ apiKey: key, model: cfg.model, prompt });
+      return callGemini({ apiKey: key, model: cfg.model, prompt, liveRequests, liveMetrics, liveProvider });
     }
     return callOpenAiCompatible({
+      liveProvider,
+      liveRequests,
+      liveMetrics,
       providerLabel: cfg.label,
       providerCode: cfg.code,
       apiKey: key,
@@ -555,8 +672,21 @@ export async function runByokTextTranslate({
     });
   };
 
-  const rawText = await callProvider(texts);
-  const translations = parseByokTextResponse(rawText, texts.length);
+  const parse = (raw, count) => {
+    const start = liveMetrics && performance.now();
+    try {
+      return parseByokTextResponse(raw, count);
+    } catch (error) {
+      if (liveMetrics) liveMetrics.invalid = 1;
+      if (compact) preferFullPrompt(cfg.code);
+      throw error;
+    } finally {
+      if (liveMetrics) liveMetrics.parseMs = (liveMetrics.parseMs || 0) + (performance.now() - start);
+    }
+  };
+  const rawText = await callProvider(texts, compact);
+  const translations = parse(rawText, texts.length);
+  const checkStart = liveMetrics && performance.now();
 
   // If the LLM dropped some bubble indices (e.g. partial JSON or skipped items),
   // retry once strictly for the missing indices instead of silently leaving original text.
@@ -568,10 +698,13 @@ export async function runByokTextTranslate({
     if (!String(translations[i] || "").trim()) missingIndices.push(i);
   }
 
+  if (liveMetrics) liveMetrics.checkMs = performance.now() - checkStart;
   if (missingIndices.length > 0) {
+    if (compact) preferFullPrompt(cfg.code);
+    if (liveMetrics) liveMetrics.missing = missingIndices.length;
     try {
       const retryRaw = await callProvider(missingIndices.map((idx) => texts[idx]));
-      const retryParsed = parseByokTextResponse(retryRaw, missingIndices.length);
+      const retryParsed = parse(retryRaw, missingIndices.length);
       for (let k = 0; k < missingIndices.length; k += 1) {
         if (retryParsed[k]) translations[missingIndices[k]] = retryParsed[k];
       }
@@ -580,8 +713,13 @@ export async function runByokTextTranslate({
     }
   }
 
+  const finalCheck = liveMetrics && performance.now();
   const stillMissing = nonEmptyIndices.filter((i) => !String(translations[i] || "").trim());
   const filledCount = nonEmptyIndices.length - stillMissing.length;
+  if (liveMetrics) {
+    liveMetrics.unresolved = stillMissing.length;
+    liveMetrics.checkMs += performance.now() - finalCheck;
+  }
   if (nonEmptyIndices.length >= 2 && stillMissing.length > Math.floor(nonEmptyIndices.length * 0.25)) {
     throw new Error(
       `LLM returned incomplete translations (${filledCount}/${nonEmptyIndices.length} bubbles); try Retranslate or check model limits`,

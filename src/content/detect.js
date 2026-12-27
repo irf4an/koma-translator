@@ -144,6 +144,21 @@ function isVisibleCanvas(canvas) {
   return !isDecorativeOrNonMangaElement(canvas, rect, "canvas");
 }
 
+// Passive image-only sampling for the live Google profiler. No layout,
+// decode, source writes or changes to the reader's eligibility decision.
+export function sampleImageReadiness(img) {
+  const src = img.currentSrc || img.src || "";
+  const placeholder = isPlaceholderSrc(src);
+  const dimensions = img.naturalWidth > 0 && img.naturalHeight > 0;
+  const limit = minSide();
+  const complete = img.complete;
+  const lazy = img.loading === "lazy" || (placeholder && (img.hasAttribute("data-src") || img.hasAttribute("data-srcset")));
+  const reason = !img.isConnected ? "detached" : placeholder ? "placeholder" :
+    !complete ? "loading" : !dimensions ? "missing" :
+    img.naturalWidth < limit || img.naturalHeight < limit ? "small" : "ready";
+  return { reason, lazy, dimensions, complete };
+}
+
 export function isTargetReady(target) {
   if (!target?.el?.isConnected) return false;
   if (target.kind === "img") {

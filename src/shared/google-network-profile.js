@@ -102,7 +102,7 @@ export function recordGoogleLatency(profile, page, route, total, issue, timing) 
   });
 }
 
-function percentiles(profile) {
+export function percentiles(profile) {
   const bins = Object.keys(profile).filter(k => k.startsWith("gnLatency") && dynamicKey.test(k))
     .map(k => [Number(k.slice(9)), profile[k]]).sort((a, b) => a[0] - b[0]);
   return [0.50, 0.95].map(p => {

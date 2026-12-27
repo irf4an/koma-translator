@@ -1407,6 +1407,7 @@ export async function runPendingAiInpaintJob(job, { returnCanvas = false, deep, 
     aiHandled = await runLamaInpaintCrops(data, lums, width, height, aiItems, out, { maxCrops, deep, googleWindow });
   } catch (err) {
     if (googleWindow) googleWindow.failed = true;
+    if (deep?.liveGoogle) deep.liveGoogle.error = 1;
     console.warn("[manga-translator] Hybrid LaMa inpainting failed; keeping fast inpaint:", err);
     return finish(null);
   }
