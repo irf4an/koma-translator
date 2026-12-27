@@ -321,8 +321,9 @@ import { MESSAGE } from "../src/shared/consts.js";
         const matches = [...html.matchAll(/src="([^"]+)"/g)].map((m) => m[1]);
         return { pageUrls: matches, htmxUrls: [], fromReaderContainer: true };
       },
-      processOffscreenPage: async ({ pageIndex, previousContext, settings }) => {
+      processOffscreenPage: async ({ pageIndex, previousContext, settings, batchTrace }) => {
         assert.equal(settings.toLang, "ms", "Batch language survives a popup change to Indonesian");
+        assert.deepEqual(batchTrace, engineMode === "byok" ? { jobId: "fixture", pageIndex } : undefined);
         inFlight += 1;
         if (inFlight > maxInFlight) maxInFlight = inFlight;
         seenContexts.push({ pageIndex, prevLen: (previousContext || []).length });
@@ -353,7 +354,7 @@ import { MESSAGE } from "../src/shared/consts.js";
     });
 
     const res = await runner.runChapter({
-      job: { toLang: "ms", seriesTitle: "Speed Test", seriesUrl: "https://weebcentral.com/series/s1", siteHost: "weebcentral.com" },
+      job: { jobId: "fixture", toLang: "ms", seriesTitle: "Speed Test", seriesUrl: "https://weebcentral.com/series/s1", siteHost: "weebcentral.com" },
       item: { id: "https://weebcentral.com/chapters/01SPD", url: "https://weebcentral.com/chapters/01SPD", label: "Chapter 1" },
       signal: new AbortController().signal,
     });

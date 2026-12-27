@@ -203,7 +203,8 @@ await assert.rejects(
                 },
               ],
             };
-      payload.usageMetadata = { promptTokenCount: 420, candidatesTokenCount: 100 + callCount,
+      payload.modelVersion = "gemini-3.5-flash-lite";
+      payload.usageMetadata = { promptTokenCount: 420, candidatesTokenCount: 100 + callCount, totalTokenCount: 528 + callCount,
         cachedContentTokenCount: 0, thoughtsTokenCount: 8, extra: "PRIVATE" };
       return { ok: true, status: 200, json: async () => payload, text: async () => JSON.stringify(payload) };
     };
@@ -243,6 +244,36 @@ await assert.rejects(
     assert.deepEqual(sentBodies[0].generationConfig.thinkingConfig, { thinkingLevel: "MINIMAL" });
     assert.equal(sentBodies[0].generationConfig.maxOutputTokens, 8192);
     assert.ok(sentBodies[0].generationConfig.responseSchema, "Should send structured responseSchema to Gemini");
+
+    // The live partial response above forced full prompts for live Gemini.
+    // Batch should still start compact, with the same full missing-item repair.
+    callCount = 0;
+    const batchOptions = {
+      batchDownload: true, provider: "gemini", apiKey: "test-key", model: "gemini-3.5-flash-lite",
+      sourceLang: "en", targetLang: "id", tone: "neutral", texts: ["First", "Second", "Third"],
+      previousContext: Array.from({length: 7}, (_, i) => ({s: "Chapter " + i, t: "Bab " + i})),
+      glossary: "First = Pertama",
+    };
+    const batchRequests = [], batchMetrics = {};
+    let batch = await runByokTextTranslate({ ...batchOptions, liveRequests: batchRequests, liveMetrics: batchMetrics });
+    assert.equal(batchMetrics.batchModel, batchOptions.model);
+    assert.deepEqual(batchMetrics.prompts.map(p => p.compact), [1, 0]);
+    assert.equal(batchMetrics.missing, 2);
+    assert.equal(batchMetrics.unresolved, 0);
+    assert.deepEqual(batchRequests.map(q => [q.reportedModel, q.input, q.output, q.total, q.cached, q.reasoning]),
+      [[batchOptions.model, 420, 101, 529, 0, 8], [batchOptions.model, 420, 102, 530, 0, 8]]);
+    assert.doesNotMatch(JSON.stringify([batchRequests, batchMetrics]), /PRIVATE|First|Chapter|test-key/);
+    assert.deepEqual(batch.translations, res.translations);
+    assert.equal(callCount, 2);
+    const promptAt = i => sentBodies[i].contents[0].parts[0].text;
+    assert.equal(promptAt(2), buildTextTranslatePrompt(batchOptions, null, true));
+    assert.equal(promptAt(3), buildTextTranslatePrompt({ ...batchOptions, texts: ["Second", "Third"] }));
+    assert.deepEqual(sentBodies[2].generationConfig, sentBodies[0].generationConfig);
+    assert.deepEqual(sentBodies[2].safetySettings, sentBodies[0].safetySettings);
+    batch = await runByokTextTranslate({ ...batchOptions, texts: ["First", "Second"] });
+    assert.equal(callCount, 3);
+    assert.equal(promptAt(4), buildTextTranslatePrompt({ ...batchOptions, texts: ["First", "Second"] }));
+    assert.equal(batch.translations.length, 2);
 
     // If retry also returns only 1/4 bubbles, strict guard must throw instead of silently keeping English.
     callCount = 0;

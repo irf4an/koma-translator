@@ -355,12 +355,67 @@ import { setUiLang, t } from "../src/shared/i18n.js";
     ],
   });
   await workerAccepted;
+  const llmCall = cancelManager.beginLlmCall(cancelTabId, { jobId: cancelManager.getState().jobId, pageIndex: 0 });
+  assert.equal(llmCall.signal.aborted, false);
   const cancelledState = await cancelManager.cancelBatch();
+  assert.equal(llmCall.signal.aborted, true);
   await cancelManager.waitForIdle();
   assert.deepEqual(cancelledIds, ["https://ex.com/c/1"]);
   assert.equal(cancelledState.status, "cancelled");
   assert.ok(cancelledState.finishedAt >= cancelledState.startedAt);
   assert.ok(cancelledState.items.every((it) => it.status === "cancelled"));
+}
+
+// Provider totals belong to a job, not to individual progress events. A
+// retried page contributes all usage but counts once, even across recovery.
+{
+  const model = "gemini-3.5-flash-lite";
+  const metrics = { provider: "gemini", batchModel: model, prompts: [{ compact: 1 }] };
+  let late;
+  const manager = createBatchManager({
+    getChapter: async () => null,
+    interChapterDelayMs: 0,
+    runHeadlessChapter: async ({ job, onProgress }) => {
+      await Promise.resolve();
+      const trace = { jobId: job.jobId, pageIndex: 0 };
+      const start = () => manager.beginLlmCall(undefined, trace).record;
+      if (job.currentIndex === 0) {
+        start()([{ startedAt: 0, status: 200, input: 11, output: 9, total: 20, cached: 0, reportedModel: model },
+          { startedAt: 1000, status: 200, input: 7, output: 3, total: 10, cached: 0, reportedModel: model }],
+          { ...metrics, prompts: [{ compact: 1 }, { compact: 0 }], missing: 1 }, true);
+        start()([{ startedAt: 59999, status: 200, input: 2, output: 0, cached: 0 }],
+          { ...metrics, prompts: [{ compact: 0 }], invalid: 1 }, false);
+      } else {
+        // The request at time zero is outside this rolling minute.
+        start()([{ startedAt: 60000, status: 200, input: 10, output: 2, total: 12, cached: 0 }], metrics, true);
+        start()([{ startedAt: 70000, status: 200, reportedModel: "https://PRIVATE", input: -1, output: null }],
+          { ...metrics, provider: "custom", batchModel: "PRIVATE", error: "PRIVATE" }, true);
+        late = start();
+      }
+      onProgress({ completedPages: 1 });
+      onProgress({ completedPages: 1 });
+      return { ok: true, status: "complete", completedPages: 1, headless: true };
+    },
+  });
+  await manager.startBatch({ mode: "translated", chapters: ["https://ex.com/c/1", "https://ex.com/c/2"].map(url => ({ id: url, url })) });
+  await manager.waitForIdle();
+  const { profile } = manager.getState();
+  const [gemini, custom] = profile.llmProviders;
+  assert.deepEqual([gemini.peakRpm, gemini.requests, gemini.calls, gemini.pages], [3, 4, 3, 2]);
+  assert.deepEqual([gemini.compact, gemini.full, gemini.repairs, gemini.missing, gemini.invalid], [2, 1, 1, 1, 1]);
+  assert.deepEqual([custom.model, custom.reportedModel, custom.inputCount, custom.outputCount], ["other", "other", 0, 0]);
+  assert.doesNotMatch(JSON.stringify(profile), /PRIVATE|https:|startedAt/);
+  const report = formatProfile(profile, 72000);
+  assert.match(report, /Reported model  gemini-3\.5-flash-lite \(2\/4\)/);
+  assert.ok(report.includes("Tokens · input / output / total  30 / 14 / 42 (3/4)"));
+  assert.ok(report.includes("Cached input / reasoning  0 / —"));
+  assert.ok(report.includes("Avg input / output / total per page (2)  15.0 / 7.0 / —"));
+  assert.match(formatProfile(profile, 72000, true), /Penyedia  Gemini/);
+  assert.doesNotMatch(formatProfile({ tabPages: 2 }, 500), /Batch LLM provider/);
+  late([{ startedAt: 80000, status: 429 }], metrics, false);
+  assert.deepEqual(manager.getState().profile, profile);
+  gemini.calls = 0;
+  assert.equal(manager.getState().profile.llmProviders[0].calls, 3);
 }
 
 // Cancel waits for in-flight writes and discards only the active chapter and mode.
@@ -387,8 +442,17 @@ for (const mode of ["translated", "original"]) {
     chapters: ["https://ex.com/c/1", "https://ex.com/c/2"].map((url) => ({ id: url, url })),
   });
   await ready;
+  const trace = { jobId: manager.getState().jobId, pageIndex: 0 };
+  assert.equal(manager.beginLlmCall(88, trace), undefined);
+  assert.equal(manager.beginLlmCall(undefined, { ...trace, jobId: "stale" }), undefined);
+  assert.equal(manager.beginLlmCall(undefined, { ...trace, pageIndex: -1 }), undefined);
+  const complete = manager.beginLlmCall(undefined, trace);
+  assert.equal(typeof complete?.record, mode === "original" ? "undefined" : "function");
   await manager.cancelBatch();
   await manager.waitForIdle();
+  if (complete) assert.equal(complete.signal.aborted, true);
+  complete?.record([{ startedAt: 0, status: 200 }], { provider: "groq" }, true);
+  assert.equal(manager.getState().profile.llmProviders, undefined);
   const id = mode === "original" ? "https://ex.com/c/1::original" : "https://ex.com/c/1";
   assert.deepEqual(events, ["last write", [id, { incompleteOnly: true }]]);
 }

@@ -1,6 +1,7 @@
 import { formatGoogleNetwork, networkKeys } from "./google-network-profile.js";
 import { googleErrorKeys } from "./google-error-profile.js";
 import { formatLlmPages, llmCounters, mergeLlmPages } from "./llm-page-profile.js";
+import { formatBatchLlm } from "./batch-llm-profile.js";
 import { formatGoogleMisses, formatGooglePages, googleCounters, mergeGooglePages } from "./google-page-profile.js";
 import { formatDeep, mergeDeep } from "./deep-profile.js";
 
@@ -170,6 +171,7 @@ export function formatProfile(profile, elapsed, id = false) {
     ...formatGooglePages(profile, id, seconds),
     ...formatGoogleNetwork(profile, id, seconds),
     ...formatLlmPages(profile, id, seconds),
+    ...formatBatchLlm(profile, id, seconds),
     ...formatDeep(profile.deep, id, seconds),
     ...(profile.lama ? [
       (id ? "LaMa paralel (total)  " : "LaMa parallel (total)  ") + seconds(profile.lama),

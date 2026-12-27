@@ -1,16 +1,16 @@
 import { retryAfterMs } from "../shared/live-retry-after.js";
 
-// Only resolved provider codes enter these maps. No keys, URLs or prompts.
+// Only resolved provider codes and the fixed batch prefix enter these maps.
 // History is deliberately local to this service worker.
 const transient = new Map();
 const fullUntil = new Map();
 
-export function useCompactPrompt(provider, now = performance.now()) {
-  return now >= (fullUntil.get(provider) || 0);
+export function useCompactPrompt(promptKey, now = performance.now()) {
+  return now >= (fullUntil.get(promptKey) || 0);
 }
 
-export function preferFullPrompt(provider, now = performance.now()) {
-  fullUntil.set(provider, now + 300_000);
+export function preferFullPrompt(promptKey, now = performance.now()) {
+  fullUntil.set(promptKey, now + 300_000);
 }
 
 // One retry, as before. Count time already spent awaiting an isolated slow

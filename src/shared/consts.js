@@ -102,6 +102,8 @@ export const ENGINE_MODES = [
   ["byok", "LLM Translate"],
 ];
 
+export const BATCH_GEMINI_RPM = 15;
+
 // [code, label, defaultModel, apiKeyUrl, defaultBaseUrl, requiresKey]
 export const BYOK_PROVIDERS = [
   ["groq", "Groq (Free Tier)", "openai/gpt-oss-20b", "https://console.groq.com/keys", "https://api.groq.com/openai/v1", true],

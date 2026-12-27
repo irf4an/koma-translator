@@ -1,9 +1,10 @@
 // Token-efficient 1-page JSON LLM text translator for hybrid "LLM Translate" mode.
 // Supports Groq (Free Tier), Gemini (Google AI), OpenRouter, Ollama (Local), OpenAI, and Custom
 // OpenAI-compatible endpoints. Zero image/vision upload; strict errors (no silent Google fallback).
-import { BYOK_PROVIDERS } from "../shared/consts.js";
+import { BATCH_GEMINI_RPM, BYOK_PROVIDERS } from "../shared/consts.js";
 import { selectRelevantGlossary } from "../shared/glossary.js";
 import { liveRetryDelay, preferFullPrompt, useCompactPrompt } from "./live-llm-policy.js";
+import { batchModel } from "../shared/batch-llm-profile.js";
 
 const LANG_NAME = {
   auto: "auto-detected source language",
@@ -164,8 +165,8 @@ export function buildTextTranslatePrompt({
     `Return ONLY valid JSON with no markdown or explanation: {"items":[{"i":0,"t":"translation"},...]}.\n\n` +
     "INPUT:\n"
   );
-  // Preserve every source string and explicit index. Only the live prompt
-  // drops repeated input field names. Context and the output schema stay intact.
+  // Compact prompts omit repeated field names while preserving every source
+  // string, index, context pair and the output schema.
   const input = compact ? { ...payload, items: Object.fromEntries(payload.items.map(({ i, s }) => [i, s])) } : payload;
   const prompt = instructions + JSON.stringify(input);
   if (profile) {
@@ -316,8 +317,15 @@ function recordUsage(requests, input, output, cached, reasoning) {
   }
 }
 
-// Only live reader calls supply a numeric request log. Observe body reads
-// without replacing the promise or consuming the response a second time.
+// Read only fields already available from the parsed response. Provider
+// totals may account for extra tokens, so never infer them from input/output.
+function recordBatchUsage(sample, total, model) {
+  if (!sample) return;
+  if (Number.isSafeInteger(total) && total >= 0) sample.total = total;
+  if (typeof model === "string" && model) sample.reportedModel = batchModel(model);
+}
+
+// Observe body reads without consuming the response a second time.
 function observeBody(promise, liveRequests) {
   const sample = liveRequests?.at(-1);
   if (sample) {
@@ -329,16 +337,49 @@ function observeBody(promise, liveRequests) {
   return promise;
 }
 
-async function fetchWithRetry(url, options, { retries = 1, liveRequests, liveProvider } = {}) {
+// One rolling minute across Gemini batch chapters, jobs and worker types.
+// Reserve synchronously, right before fetch, so two wakeups cannot take the
+// same slot. Failed HTTP attempts consume a slot too.
+const geminiBatchStarts = [];
+function tryStartGeminiBatch(now, signal) {
+  signal?.throwIfAborted();
+  while (geminiBatchStarts.length && geminiBatchStarts[0] <= now - 60_000) geminiBatchStarts.shift();
+  if (geminiBatchStarts.length < BATCH_GEMINI_RPM) {
+    geminiBatchStarts.push(now);
+    return null;
+  }
+  const delay = Math.ceil(geminiBatchStarts[0] + 60_000 - now);
+  if (!signal) return sleep(delay);
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, delay);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function fetchWithRetry(url, options, { retries = 1, liveRequests, liveProvider, geminiBatch } = {}) {
   let response;
   for (let attempt = 0; attempt <= retries; attempt += 1) {
-    const start = (liveRequests || liveProvider) && performance.now();
+    let start = (liveRequests || liveProvider || geminiBatch) && performance.now();
+    const queuedAt = start;
+    while (geminiBatch) {
+      const wait = tryStartGeminiBatch(performance.timeOrigin + start, geminiBatch.signal);
+      if (!wait) break;
+      await wait;
+      start = performance.now();
+    }
     response = null;
     try {
       response = await fetch(url, options);
     } finally {
       if (liveRequests) liveRequests.push({ headers: performance.now() - start, status: response?.status || 0,
-        startedAt: performance.timeOrigin + start });
+        startedAt: performance.timeOrigin + start, ...(geminiBatch && { rpmWait: start - queuedAt }) });
     }
     if (response.ok) return response;
     if ((response.status === 502 || response.status === 503 || response.status === 504) && attempt < retries) {
@@ -371,7 +412,7 @@ export function resolveGeminiThinkingConfig(model) {
   return null;
 }
 
-async function callGemini({ apiKey, model, prompt, isPing = false, liveRequests, liveMetrics, liveProvider }) {
+async function callGemini({ apiKey, model, prompt, isPing = false, liveRequests, liveMetrics, liveProvider, geminiBatch }) {
   const safeModel = encodeURIComponent(model || "gemini-3.5-flash-lite");
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${safeModel}:generateContent?key=${encodeURIComponent(apiKey)}`;
   const thinkingConfig = resolveGeminiThinkingConfig(model || "gemini-3.5-flash-lite");
@@ -403,7 +444,7 @@ async function callGemini({ apiKey, model, prompt, isPing = false, liveRequests,
       headers: { "Content-Type": "application/json" },
       body: makeBody({ withThinking: true, withSchema: true }),
     },
-    { liveRequests, liveProvider, retries: isPing ? 0 : 1 },
+    { liveRequests, liveProvider, geminiBatch, retries: isPing ? 0 : 1 },
   );
   if (!response.ok && response.status === 400 && thinkingConfig) {
     if (liveRequests) liveRequests.at(-1).compat = 1;
@@ -414,7 +455,7 @@ async function callGemini({ apiKey, model, prompt, isPing = false, liveRequests,
         headers: { "Content-Type": "application/json" },
         body: makeBody({ withThinking: false, withSchema: true }),
       },
-      { liveRequests, liveProvider, retries: isPing ? 0 : 1 },
+      { liveRequests, liveProvider, geminiBatch, retries: isPing ? 0 : 1 },
     );
   }
   if (!response.ok && response.status === 400 && !isPing) {
@@ -426,7 +467,7 @@ async function callGemini({ apiKey, model, prompt, isPing = false, liveRequests,
         headers: { "Content-Type": "application/json" },
         body: makeBody({ withThinking: false, withSchema: false }),
       },
-      { liveRequests, retries: 0 },
+      { liveRequests, geminiBatch, retries: 0 },
     );
   }
   if (!response.ok) {
@@ -438,6 +479,7 @@ async function callGemini({ apiKey, model, prompt, isPing = false, liveRequests,
     const usage = json?.usageMetadata;
     recordUsage(liveRequests, usage?.promptTokenCount, usage?.candidatesTokenCount,
       usage?.cachedContentTokenCount, usage?.thoughtsTokenCount);
+    if (liveMetrics?.batchModel) recordBatchUsage(liveRequests.at(-1), usage?.totalTokenCount, json?.modelVersion);
   }
   if (json?.promptFeedback?.blockReason) {
     throw new Error(`Gemini blocked: ${json.promptFeedback.blockReason}`);
@@ -521,6 +563,7 @@ async function callOpenAiCompatible({
     const usage = json?.usage;
     recordUsage(liveRequests, usage?.prompt_tokens, usage?.completion_tokens,
       usage?.prompt_tokens_details?.cached_tokens, usage?.completion_tokens_details?.reasoning_tokens);
+    if (liveMetrics?.batchModel) recordBatchUsage(liveRequests.at(-1), usage?.total_tokens, json?.model);
   }
   return json?.choices?.[0]?.message?.content || "";
 }
@@ -610,6 +653,8 @@ export async function testByokConnection({ provider = "groq", apiKey, model, bas
 
 export async function runByokTextTranslate({
   liveReader = false,
+  batchDownload = false,
+  batchSignal,
   liveRequests,
   liveMetrics,
   provider = "groq",
@@ -638,9 +683,12 @@ export async function runByokTextTranslate({
   }
 
   if (liveMetrics) liveMetrics.provider = cfg.code;
-  // A diagnostic observer must never opt a batch call into live policy.
+  if (liveMetrics && batchDownload && !liveReader) liveMetrics.batchModel = batchModel(cfg.model);
+  // Share prompt formatting only. Keep format fallback independent per
+  // mode and provider, and pass only liveProvider to the HTTP retry policy.
   const liveProvider = liveReader ? cfg.code : null;
-  const compact = liveReader && useCompactPrompt(cfg.code);
+  const promptKey = liveProvider ?? (batchDownload ? `batch:${cfg.code}` : null);
+  const compact = promptKey !== null && useCompactPrompt(promptKey);
   const callProvider = (batchTexts, useCompact = false) => {
     const profile = liveMetrics && { first: liveRequests?.length || 0 };
     const prompt = buildTextTranslatePrompt({
@@ -656,7 +704,10 @@ export async function runByokTextTranslate({
       liveMetrics.prompts.push(profile);
     }
     if (cfg.code === "gemini") {
-      return callGemini({ apiKey: key, model: cfg.model, prompt, liveRequests, liveMetrics, liveProvider });
+      return callGemini({
+        apiKey: key, model: cfg.model, prompt, liveRequests, liveMetrics, liveProvider,
+        geminiBatch: batchDownload && !liveReader ? { signal: batchSignal } : null,
+      });
     }
     return callOpenAiCompatible({
       liveProvider,
@@ -678,7 +729,7 @@ export async function runByokTextTranslate({
       return parseByokTextResponse(raw, count);
     } catch (error) {
       if (liveMetrics) liveMetrics.invalid = 1;
-      if (compact) preferFullPrompt(cfg.code);
+      if (compact) preferFullPrompt(promptKey);
       throw error;
     } finally {
       if (liveMetrics) liveMetrics.parseMs = (liveMetrics.parseMs || 0) + (performance.now() - start);
@@ -700,7 +751,7 @@ export async function runByokTextTranslate({
 
   if (liveMetrics) liveMetrics.checkMs = performance.now() - checkStart;
   if (missingIndices.length > 0) {
-    if (compact) preferFullPrompt(cfg.code);
+    if (compact) preferFullPrompt(promptKey);
     if (liveMetrics) liveMetrics.missing = missingIndices.length;
     try {
       const retryRaw = await callProvider(missingIndices.map((idx) => texts[idx]));

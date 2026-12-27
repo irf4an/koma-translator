@@ -2426,12 +2426,12 @@ function isOffscreenRateLimitError(error) {
   return /\b429\b|rate[\s-]*limit|quota/i.test(msg);
 }
 
-async function translateOffscreenWithRetries(entries, { useLlm, from, to, previousContext = [] }) {
+async function translateOffscreenWithRetries(entries, { useLlm, from, to, previousContext = [], batchTrace }) {
   let attempt = 0;
   while (true) {
     try {
       if (useLlm) {
-        return await translateTextsWithByok(entries, { from, to, previousContext });
+        return await translateTextsWithByok(entries, { from, to, previousContext, batchDownload: true, batchTrace });
       }
       return await translateTexts(entries, { from, to });
     } catch (err) {
@@ -2492,6 +2492,7 @@ function runOcrExclusive(fn, deep, concurrent) {
 
 async function processHeadlessPage({
   dataUrl,
+  batchTrace,
   needFallbackCover = false,
   settings = {},
   previousContext = [],
@@ -2564,6 +2565,7 @@ async function processHeadlessPage({
     const translated = await timed(profile, useLlm ? "llm" : "local", () =>
       translateOffscreenWithRetries(ocr.bubbles, {
         useLlm,
+        batchTrace,
         from,
         to,
         previousContext: Array.isArray(previousContext) ? previousContext : [],

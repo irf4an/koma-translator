@@ -1543,13 +1543,15 @@ export function createChapterDownloader({
     }
   }
 
-  async function translateWithRetries(entries, { useLlm, from, to, signal, diagnostic, pipeline }) {
+  async function translateWithRetries(entries, { useLlm, from, to, signal, diagnostic, pipeline, batchDownload, batchTrace }) {
     let attempt = 0;
     while (true) {
       if (signal?.aborted) throw abortError();
       try {
         if (useLlm) {
           return await translateTextsWithByok(entries, {
+            batchDownload,
+            batchTrace,
             from,
             to,
             previousContext: getChapterContext() || [],
@@ -1655,6 +1657,8 @@ export function createChapterDownloader({
   }
 
   async function processSinglePage({
+    batchDownload,
+    batchJobId,
     pipeline,
     googlePipeline,
     diagnostic,
@@ -1769,7 +1773,10 @@ export function createChapterDownloader({
         await translationPacer?.start(useLlm ? DOWNLOAD_PACE_LLM_MS : DOWNLOAD_PACE_LOCAL_MS);
         diagnostic?.mark(useLlm ? "llm" : "local");
         const translate = () => timed(profile, useLlm ? "llm" : "local", () =>
-          translateWithRetries(ocr.bubbles, { useLlm, from, to, signal, diagnostic, pipeline }));
+          translateWithRetries(ocr.bubbles, {
+            useLlm, from, to, signal, diagnostic, pipeline, batchDownload,
+            batchTrace: useLlm && batchDownload && batchJobId ? { jobId: batchJobId, pageIndex } : undefined,
+          }));
         const translated = await (pipeline ? pipeline.translate(refinePromise, translate, outgoing, prefetchNext) : translate());
         if (signal?.aborted) throw abortError();
 
@@ -1953,6 +1960,7 @@ export function createChapterDownloader({
   async function startDownload({
     resume = false,
     silentUnload = false,
+    batchJobId,
     overrideMeta = null,
     overrideChapterId = "",
     targetLanguage = "",
@@ -2295,6 +2303,9 @@ export function createChapterDownloader({
                     officialCoverPromise: pageIndex === 0 ? officialCoverPromise : null,
                   })
                 : await processSinglePage({
+                    // All batch worker tabs, including readers without numbered slots.
+                    batchDownload: silentUnload,
+                    batchJobId,
                     pipeline,
                     googlePipeline: attempt === 0 ? googlePipeline : null,
                     diagnostic,

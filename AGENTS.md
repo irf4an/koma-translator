@@ -13,7 +13,8 @@ Read [docs/ocr-and-sites-notes.md](docs/ocr-and-sites-notes.md) before editing l
 - Select the viewport anchor, up to two pages ahead and one behind. Image prefetch can reach three pages ahead. Limit each engine to one prefetched image and one speculative OCR job. Keep translation, context updates and overlays in foreground order.
 - Prefer the translation cache. Revalidate the selected source, dimensions, cache key and encoded bytes after a wait. Live LLM OCR can follow an index shift only for the same connected element and unique URL. Discard stale work on navigation or cancellation.
 - Keep Google service cooldowns separate from image cooldowns. For LLM, wait for tracked LaMa jobs before speculative OCR and preserve the 350 ms minimum interval between live translation starts, including manual retries.
-- Use `liveReader` for live BYOK prompt and retry policy. Keep `liveDiagnostics` observational. Batch translation and connection tests retain their own behavior. Recognition fallback and Paddle batching projections must leave inference unchanged.
+- Keep `liveDiagnostics` observational. Live BYOK uses `liveReader` for compact prompts and adaptive retries. Batch BYOK uses `batchDownload` for compact prompts with separate format fallback and its existing retry policy. Single-chapter downloads and connection tests keep their original behavior.
+- Recognition fallback and Paddle batching projections must leave inference unchanged.
 
 ## Preserve behavior
 

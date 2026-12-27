@@ -1730,6 +1730,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         const result = await downloader.startDownload({
           resume: true,
           silentUnload: true,
+          batchJobId: jobId,
           retryEmptyDiscovery: true,
           overrideChapterId: chapterId,
           targetLanguage: payload.toLang,

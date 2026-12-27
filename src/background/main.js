@@ -649,13 +649,15 @@ async function handleOcrRequest(message, sender, timing) {
   return response;
 }
 
-async function handleByokTranslate(message, liveRequests, liveMetrics) {
+async function handleByokTranslate(message, liveRequests, liveMetrics, batchSignal) {
   const payload = message.payload || {};
   const start = liveMetrics && performance.now();
   const settings = await getSettings();
   if (liveMetrics) liveMetrics.settingsMs = performance.now() - start;
   const result = await runByokTextTranslate({
     liveReader: payload.liveReader === true,
+    batchDownload: payload.batchDownload === true,
+    batchSignal,
     liveRequests,
     liveMetrics,
     provider: settings.byokProvider,
@@ -892,18 +894,26 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
   if (message?.target === "background" && message.type === MESSAGE.BYOK_TRANSLATE) {
-    const liveRequests = message.payload?.liveDiagnostics ? [] : null;
-    const liveMetrics = liveRequests ? {} : null;
-    const start = liveRequests && performance.now();
+    const payload = message.payload;
+    const batchCall = payload?.batchDownload === true && !payload.liveReader
+      ? batchManager.beginLlmCall(sender?.tab?.id, payload.batchTrace) : null;
+    // Reuse the BYOK timing hooks without enabling the live request policy.
+    // Only the live reader gets per-request data in its response.
+    const requests = payload?.liveDiagnostics || batchCall ? [] : null;
+    const metrics = requests ? {} : null;
+    const start = payload?.liveDiagnostics && performance.now();
     const reply = response => {
-      if (liveRequests) {
-        response.liveRequests = liveRequests;
-        liveMetrics.background = performance.now() - start;
-        response.liveMetrics = liveMetrics;
+      if (batchCall) {
+        // A profiler failure must never turn a completed call into a retry.
+        try { batchCall.record(requests, metrics, response.ok); } catch {}
+      } else if (payload?.liveDiagnostics) {
+        response.liveRequests = requests;
+        metrics.background = performance.now() - start;
+        response.liveMetrics = metrics;
       }
       sendResponse(response);
     };
-    handleByokTranslate(message, liveRequests, liveMetrics)
+    handleByokTranslate(message, requests, metrics, batchCall?.signal)
       .then(reply)
       .catch((error) => reply({ ok: false, error: String(error?.message || error) }));
     return true;

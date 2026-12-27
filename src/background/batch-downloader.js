@@ -1,4 +1,5 @@
 import { mergeProfile, timed } from "../shared/batch-profile.js";
+import { createBatchLlmProfile } from "../shared/batch-llm-profile.js";
 // Background sequential batch chapter downloader queue.
 // Opens exactly one background tab (active: false) at a time, drives content-script chapter
 // download, closes the tab on completion/failure/cancel, waits 2.5s between chapters, and
@@ -151,7 +152,7 @@ export function createBatchManager({
     return {
       jobId: job.jobId,
       startedAt: job.startedAt,
-      profile: { ...job.profile },
+      profile: { ...job.profile, ...(job.llmProfile && { llmProviders: job.llmProfile.snapshot() }) },
       finishedAt: job.finishedAt,
       status: job.status,
       seriesTitle: job.seriesTitle,
@@ -399,6 +400,7 @@ export function createBatchManager({
   }
 
   function createChapterWaiter(job, tabId, item, tabAbortController = null) {
+    let llmController;
     let settleFn = null;
     let inactivityTimer = null;
     let progressTimer = null;
@@ -432,6 +434,8 @@ export function createBatchManager({
 
     const promise = new Promise((resolve) => {
       settleFn = (result) => {
+        // A request awaiting a Gemini slot must not outlive its worker tab.
+        llmController?.abort();
         clearInterval(tabCheck);
         clearTimeout(progressTimer);
         if (inactivityTimer) {
@@ -449,6 +453,10 @@ export function createBatchManager({
 
     currentWaiter = {
       profile: {},
+      get llmSignal() {
+        llmController ??= new AbortController();
+        return llmController.signal;
+      },
       jobId: job.jobId,
       tabId,
       chapterId: item.id,
@@ -539,6 +547,7 @@ export function createBatchManager({
           };
           arm();
           try {
+            job.headlessSignal = signal;
             job.headlessTask = runHeadlessChapter({
               resumeManifest: existing?.completedPages ? existing.resumeManifest : null,
               expectedPageCount: item.pageCount,
@@ -575,6 +584,7 @@ export function createBatchManager({
               handledHeadless = true;
             }
             job.headlessTask = null;
+            job.headlessSignal = null;
           }
         }
 
@@ -1059,6 +1069,28 @@ export function createBatchManager({
     }
   }
 
+  // Capture ownership at dispatch so late responses cannot affect another
+  // job. Tab progress and headless page results never merge these counters.
+  function beginLlmCall(tabId, trace) {
+    const job = activeJob;
+    if (!job || job.status !== "running" || job.cancelled || job.mode === "original" ||
+        !trace || trace.jobId !== job.jobId || !Number.isSafeInteger(trace.pageIndex) || trace.pageIndex < 0) return;
+    const chapter = job.currentIndex;
+    if (chapter < 0) return;
+    if (Number.isInteger(tabId)) {
+      if (currentWaiter?.tabId !== tabId || currentWaiter.jobId !== job.jobId ||
+          currentWaiter.chapterId !== job.items[chapter].id) return;
+    } else if (!job.headlessTask) return;
+    return {
+      signal: Number.isInteger(tabId) ? currentWaiter.llmSignal : job.headlessSignal,
+      record(requests, metrics, success) {
+        if (activeJob !== job || job.status !== "running" || job.cancelled || !requests.length) return;
+        job.llmProfile ??= createBatchLlmProfile();
+        job.llmProfile.record(chapter, trace.pageIndex, requests, metrics, success);
+      },
+    };
+  }
+
   function touchWorkerActivity(tabId) {
     if (!activeJob || activeJob.status !== "running") return;
     if (currentWaiter && typeof tabId === "number" && currentWaiter.tabId === tabId) {
@@ -1074,6 +1106,7 @@ export function createBatchManager({
     handleWorkerProgress,
     finishWorker,
     handleTabRemoved,
+    beginLlmCall,
     touchWorkerActivity,
     waitForIdle: () => activeJob?.promise || Promise.resolve(),
   };

@@ -847,7 +847,9 @@ export async function translateTexts(entries, { from, to, signal, diagnostic }) 
 // Hybrid "Local OCR + LLM Translate": sends 1-page compact bubble text JSON to the background
 // BYOK LLM client with optional previous-page context. Strict error policy (never silently
 // falls back to Google Translate on rate limits, auth errors, or network failure).
-export async function translateTextsWithByok(entries, { from, to, previousContext = [], signal, liveReader = false, onLiveRequests } = {}) {
+export async function translateTextsWithByok(entries, {
+  from, to, previousContext = [], signal, liveReader = false, batchDownload = false, batchTrace, onLiveRequests,
+} = {}) {
   if (!Array.isArray(entries) || !entries.length) return [];
   if (signal?.aborted) throw new DOMException("aborted", "AbortError");
 
@@ -885,6 +887,8 @@ export async function translateTextsWithByok(entries, { from, to, previousContex
         type: MESSAGE.BYOK_TRANSLATE,
         payload: {
           ...(liveReader && { liveReader: true }),
+          ...(batchDownload && { batchDownload: true }),
+          ...(batchDownload && batchTrace && { batchTrace }),
           ...(onLiveRequests && { liveDiagnostics: true }),
           texts: prepared,
           sourceLang: detectedSrc,

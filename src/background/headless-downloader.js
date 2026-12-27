@@ -348,6 +348,7 @@ export function createHeadlessChapterRunner({
               processOffscreenPage({
                 dataUrl,
                 pageIndex,
+                ...(useLlm && job.jobId && { batchTrace: { jobId: job.jobId, pageIndex } }),
                 needFallbackCover: pageIndex === 0,
                 settings,
                 previousContext: useLlm ? chapterContext : [],
