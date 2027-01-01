@@ -76,17 +76,17 @@ export function mountResume({ tab, body, back, current, t, close, chapterKey, on
           response?.version !== seq || response.status === "stale") return error("resumeChanged");
       if (response.status === "incomplete") return error("resumePartial");
       if (response.status !== "scanned" || response.origin !== origin) return error("resumeFailed");
-      const { version: echoed, ...destination } = response;
+      // Request sequence is not part of the list identity.
+      const destination = response;
+      delete destination.version;
       if (url) {
         // Re-run the scan and the history read. A changed snapshot invalidates
         // the user's choice, including a split or reread in another window.
-        if (JSON.stringify(destination) !== JSON.stringify(list) ||
-            JSON.stringify(data) !== JSON.stringify(snapshot) || readingUrl(url) !== url ||
-            new URL(url).origin !== origin || !destination.entries.some(item => item.url === url)) {
-          return error("resumeChanged");
-        }
+        if (readingUrl(url) !== url || new URL(url).origin !== origin) return error("resumeChanged");
+        const item = destination.entries.find(entry => entry.url === url);
+        if (!item || JSON.stringify(destination) !== JSON.stringify(list) ||
+            JSON.stringify(data) !== JSON.stringify(snapshot)) return error("resumeChanged");
         if (remember) {
-          const item = destination.entries.find(entry => entry.url === url);
           const work = matchWork(data, visitEnd(reference), scanEnd(destination, item));
           await saveMatch(work, reference, item, destination);
           await onSaved();
@@ -112,7 +112,8 @@ export function mountResume({ tab, body, back, current, t, close, chapterKey, on
     void check();
   }
   function header() {
-    return [element("h3", list.title || new URL(origin).host), element("p", new URL(origin).host, "resume-site")];
+    const host = new URL(origin).host;
+    return [element("h3", list.title || host), element("p", host, "resume-site")];
   }
   function choose() {
     if (initial.reason === "empty_history") return error("resumeEmpty");

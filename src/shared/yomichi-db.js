@@ -28,15 +28,12 @@ export function canUpdateReading(visit, existing, clearedAt, deletedAt, now = Da
     visit.lastReadAt > (existing?.lastReadAt || 0);
 }
 
-export function saveReadingVisit(chapter, visit, click) {
-  return persistVisit(chapter, visit, click, false);
+// Keep the boolean fixture API on the same transaction as the reader.
+export async function saveReadingVisit(chapter, visit, click) {
+  return !!await saveReaderVisit(chapter, visit, click);
 }
 
-export function saveReaderVisit(chapter, visit, click) {
-  return persistVisit(chapter, visit, click, true);
-}
-
-async function persistVisit(chapter, visit, click, withNotice) {
+export async function saveReaderVisit(chapter, visit, click) {
   if (!isCurrentVisit(visit)) return false;
   const record = readingRecord(chapter, visit.lastReadAt);
   if (!record) return false;
@@ -53,7 +50,7 @@ async function persistVisit(chapter, visit, click, withNotice) {
     // Snapshot only the linked summaries, before this transaction replaces
     // the active head. Reloads and rereads don't need a membership lookup.
     let announce = false;
-    if (withNotice && !old) {
+    if (!old) {
       const work = head && await result(stores.works.index("members").get(record.sourceSeriesKey));
       const previous = work ? await Promise.all(work.members.map(async key =>
         key === record.sourceSeriesKey ? head.latest : (await result(summaries.get(key)))?.latest)) :
@@ -88,7 +85,7 @@ async function persistVisit(chapter, visit, click, withNotice) {
       }
     }
     pruneDeletions(deletions, Date.now());
-    return withNotice ? { announce } : true;
+    return { announce };
   }
   // Keep ordinary saves on the visit stores. Only a source correction needs
   // the wider transaction. Retry all visit and cutoff checks before writing.

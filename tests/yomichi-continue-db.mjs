@@ -95,5 +95,26 @@ try {
   assert.equal(results.followed.selectedWork, state.work.workId);
   assert.equal(results.split.length, 2);
   assert.ok(results.split.every(s => !s.hint && !s.selectedWork));
+  const counts = await page.evaluate(async ({ a }) => {
+    const { shelfRows } = await import("/src/shared/yomichi-continue-db.js");
+    const { withHistory } = await import("/src/shared/yomichi-store.js");
+    const groups = Array.from({ length: 50 }, (_, i) => ({
+      sources: [{ key: "series-" + i, latest: { ...a, sourceSeriesKey: "series-" + i } }],
+    }));
+    return withHistory(["watches", "positions", "continuations"], "readwrite", async db => {
+      db.watches.put({ sourceKey: "series-3" });
+      let reads = 0;
+      const get = db.watches.get.bind(db.watches);
+      db.watches.get = key => { reads++; return get(key); };
+      const run = async keys => {
+        reads = 0;
+        const rows = await shelfRows(db, groups, false, keys);
+        return [reads, rows.filter(row => row.members[0].watch).map(row => row.members[0].watch.sourceKey)];
+      };
+      return [await run(), await run(new Set(["series-3"]))];
+    });
+  }, state);
+  assert.deepEqual(counts, [[50, ["series-3"]], [1, ["series-3"]]]);
+  console.log("PASS shelf overview skips 49 unrelated watch reads");
   console.log("PASS Y7 v5 migration, simultaneous edits, exact linked continuation, stale result and split");
 } finally { await context.close(); }

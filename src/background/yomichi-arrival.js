@@ -89,8 +89,8 @@ export async function arrivalHint(title, url, sample, capture) {
       return { row, revision: state?.revision ?? 0, selected: !!group && state?.selectedWork === group.workId };
     }));
     const valid = candidates.filter(Boolean);
-    const chosen = valid.find(c => c.selected) ||
-      valid.sort((a, b) => compareReadingVisits(a.row, b.row))[0];
+    const chosen = valid.find(c => c.selected) || valid.reduce((best, candidate) =>
+      !best || compareReadingVisits(candidate.row, best.row) < 0 ? candidate : best, null);
     if (!chosen) return null;
     const { row } = chosen;
     if (capture && key && !work && valid.length === members.size &&

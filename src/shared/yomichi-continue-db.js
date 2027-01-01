@@ -73,17 +73,19 @@ export function readShelf(groups, verify = false) {
 export async function shelfRows(db, groups, verify = false, watchKeys) {
   // One key probe per optional store avoids dozens of misses on migrated
   // histories. Single-card actions still recheck every value directly.
-  if (groups.length < 2) return Promise.all(groups.map(group => shelfItem(db, group, verify)));
+  if (groups.length < 2) return Promise.all(groups.map(group => shelfItem(db, group, verify, { watchKeys })));
   const probe = store => result(store.getKey(IDBKeyRange.lowerBound("")));
   const [watches, continuations, positions] = await Promise.all([
-    watchKeys ? watchKeys.size : probe(db.watches), probe(db.continuations), probe(db.positions),
+    watchKeys || probe(db.watches), probe(db.continuations), probe(db.positions),
   ]);
+  // An empty index skips all watches. A known set skips misses per source.
+  if (!watches) watchKeys = new Set();
   return Promise.all(groups.map(group => shelfItem(db, group, verify, {
-    watched: !!watches, saved: !!continuations, positioned: !!positions,
+    watchKeys, saved: !!continuations, positioned: !!positions,
   })));
 }
 
-export async function shelfItem(db, group, verify = true, { watched = true, saved: hasState = true, positioned = true } = {}) {
+export async function shelfItem(db, group, verify = true, { watchKeys, saved: hasState = true, positioned = true } = {}) {
   if (verify) {
     const work = await result(db.works.index("members").get(group.sources[0].key));
     requireCurrent((work?.workId ?? null) === group.workId &&
@@ -104,7 +106,7 @@ export async function shelfItem(db, group, verify = true, { watched = true, save
     const [row, alternate, point, matches, watch] = await Promise.all([
       load(state.primary), load(state.alternate), positioned ? result(db.positions.get([key, state.primary])) : undefined,
       group.workId ? result(db.matches.index("urls").getAll(state.primary)) : [],
-      watched ? result(db.watches.get(key)) : undefined,
+      watchKeys && !watchKeys.has(key) ? undefined : result(db.watches.get(key)),
     ]);
     return { row: row ?? latest, alternate, point, state, matches, watch };
   }));
