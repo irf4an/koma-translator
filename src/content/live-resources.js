@@ -29,6 +29,7 @@ export function recognitionCounters(source) {
     ...fallbackFields,
     "regions", "primary", "fallback", ...rejected, "postFilter", "rejectedCalls", "rejectedMs",
     "ready", "canvas", "read", "tensor", "post", "english", "englishMs", "multi", "multiMs",
+    "korean", "koreanMs",
     "small", "smallMs", "medium", "mediumMs", "wide", "wideMs",
     "alternate", "alternateUsed", "alternateMs", "vertical", "tight", "tightUsed",
     "rescue", "rescueUsed", "rescueCalls", "sameBox", "sameBoxMs", "unchecked",
@@ -107,6 +108,7 @@ function describeRecognition(rows, seconds) {
     "Paddle calls / model ready / canvas / read / tensor / inference / post  " +
       [d("recRuns"), times("ready", "canvas", "read", "tensor"), seconds(d("recRun")), times("post")].join(" / "),
     "EN / multilingual calls  " + counts("english", "multi") + " · avg inference  " + mean("english") + " / " + mean("multi"),
+    ...(n("korean") ? ["Korean calls  " + n("korean") + " · avg inference  " + mean("korean")] : []),
     "Tensor width ≤128 / 129–320 / >320 px · calls  " + counts("small", "medium", "wide"),
     "Avg inference by width  " + ["small", "medium", "wide"].map(mean).join(" / "),
     "Other model · calls / selected / inference  " + counts("alternate", "alternateUsed") + " / " + times("alternateMs"),
@@ -127,7 +129,8 @@ function describeRecognition(rows, seconds) {
     "Kept means ≥1 word survived. Selection does not measure accuracy.",
     ...describeShadow(rows, seconds),
     "Width ≤128 / 129–320 / >320 px · calls × avg inference",
-    "EN  " + widths("english"), "Multilingual  " + widths("multi"), "",
+    "EN  " + widths("english"), "Multilingual  " + widths("multi"),
+    ...(n("korean") ? ["Korean  " + widths("korean")] : []), "",
     "Slowest recognition · cluster time / Paddle inference / calls / other model / repeats / rejected calls / final bubbles",
   ];
   for (const { id, deep, rec, texts } of rows.filter(r => r.deep.recognition)

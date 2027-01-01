@@ -59,6 +59,13 @@ export function classifyPageUrl(urlString) {
   const search = parsed.search || "";
   const strippedPath = rawPath.replace(LANG_PREFIX_RE, "") || "/";
 
+  // Naver puts the episode number in "no" on a /webtoon/detail path
+  // that otherwise looks like a series information page.
+  if (/(^|\.)comic\.naver\.com$/i.test(parsed.hostname) && /^\/webtoon\/detail\/?$/.test(rawPath) &&
+      /^\d+$/.test(parsed.searchParams.get("titleId")) && /^\d+$/.test(parsed.searchParams.get("no"))) {
+    return "reader";
+  }
+
   for (const path of [rawPath, strippedPath]) {
     for (const pattern of READER_PATH_PATTERNS) {
       if (pattern.test(path)) return "reader";

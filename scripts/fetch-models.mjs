@@ -1,5 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
+import { textDetectors } from "../src/shared/ocr-detectors.js";
+import { chineseRecognitionAssets } from "../src/shared/ocr-recognition.js";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 const MODELS_DIR = path.join(ROOT, "vendor", "models");
@@ -10,11 +12,14 @@ const HF_BASE = "https://huggingface.co/snowfluke/ppu-paddle-ocr-models/resolve/
 const HF_BUBBLE_BASE = "https://huggingface.co/ogkalu/comic-text-and-bubble-detector/resolve/main";
 const HF_LAMA_BASE = "https://huggingface.co/Liiesl/lama-manga-onnx-quant/resolve/main";
 const MODEL_FILES = [
-  ["det.onnx", `${HF_BASE}/detection/PP-OCRv5_mobile_det_infer.onnx`],
+  ...[...Object.values(textDetectors), ...chineseRecognitionAssets]
+    .map(({ localPath, remoteUrl }) => [path.basename(localPath), remoteUrl]),
   ["rec_multi.onnx", `${HF_BASE}/recognition/PP-OCRv5_mobile_rec_infer.onnx`],
   ["dict_multi.txt", `${HF_BASE}/recognition/ppocrv5_dict.txt`],
   ["en_rec.onnx", `${HF_BASE}/recognition/multi/en/v5/en_PP-OCRv5_mobile_rec_infer.onnx`],
   ["en_dict.txt", `${HF_BASE}/recognition/multi/en/v5/ppocrv5_en_dict.txt`],
+  ["ko_rec.onnx", `${HF_BASE}/recognition/multi/korean/v5/korean_PP-OCRv5_mobile_rec_infer.onnx`],
+  ["ko_dict.txt", `${HF_BASE}/recognition/multi/korean/v5/ppocrv5_korean_dict.txt`],
   ["bubble_det.onnx", `${HF_BUBBLE_BASE}/detector-v4-s_int8.onnx`],
   ["lama_manga_int8.onnx", `${HF_LAMA_BASE}/lama-manga_int8.onnx`],
 ];

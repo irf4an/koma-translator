@@ -10,11 +10,12 @@ export function recordLineRun(stats, box, model, invert, glow, kind, width, elap
   const band = width <= 128 ? "small" : width <= 320 ? "medium" : "wide";
   addMetric(stats, band);
   addMetric(stats, band + "Ms", elapsed);
-  const size = (model === "en" ? "english" : "multi") + band;
+  const name = model === "en" ? "english" : model === "ko" ? "korean" : "multi";
+  const size = name + band;
   addMetric(stats, size);
   addMetric(stats, size + "Ms", elapsed);
-  addMetric(stats, model === "en" ? "english" : "multi");
-  addMetric(stats, model === "en" ? "englishMs" : "multiMs", elapsed);
+  addMetric(stats, name);
+  addMetric(stats, name + "Ms", elapsed);
   if (kind === "vertical" || kind === "tight") {
     // Repacked strips have different source pixels even at the same size.
     addMetric(stats, "vertical");

@@ -14,6 +14,6 @@ export const fallbackFields = [
   "altWinChanged", "altFinal", "altFinalChanged", "altFinalBubbles",
   ...[...Object.keys(triggers), ...Object.keys(confidenceBands)].flatMap(group =>
     ["Calls", "Wins", "Changes", "Kept", "Ms"].map(s => group + s)),
-  ...["english", "multi"].flatMap(model => ["small", "medium", "wide"].flatMap(size =>
+  ...["english", "multi", "korean"].flatMap(model => ["small", "medium", "wide"].flatMap(size =>
     [model + size, model + size + "Ms"])),
 ];

@@ -7,7 +7,7 @@ const browser = await chromium.launch({
   headless: true,
 });
 try {
-  for (const scenario of ["byok", "llm:earlyPriority", "llm:earlyTimeout", "llm:earlyScroll", "llm:cached", "llm:rebind", "llm:lateCache", "llm:image429",
+  for (const scenario of ["naver", "llm:naver", "kuaikan", "llm:kuaikan", "byok", "llm:earlyPriority", "llm:earlyTimeout", "llm:earlyScroll", "llm:cached", "llm:rebind", "llm:lateCache", "llm:image429",
     "llm:pipeline", "llm:failure", "llm:direct", "llm:moving", "llm:guard", "llm:replaceDuring",
     "llm:shiftDuring", "llm:shiftPending", "llm:shiftReplaced", "llm:retryPacing", "llm:limitPacing",
     "llm:lateFailure", "llm:manual", "llm:early", "llm:foreground",
@@ -41,7 +41,10 @@ try {
           '<img style="display:block" width="800" height="1200" src="' + (mode === "direct" ? "" : "https://cdn.test") + '/page-' + i + '.svg">').join("") + "</main>",
       });
     });
-    await page.goto("https://mangafire.to/title/test-story/chapter/abc", { waitUntil: startup ? "domcontentloaded" : "load" });
+    const reader = mode === "naver" ? "https://comic.naver.com/webtoon/detail?titleId=1&no=1" :
+      mode === "kuaikan" ? "https://www.kuaikanmanhua.com/webs/comic-next/682699" :
+      "https://mangafire.to/title/test-story/chapter/abc";
+    await page.goto(reader, { waitUntil: startup ? "domcontentloaded" : "load" });
     const result = await page.evaluate(async ({ mode, byok }) => {
       const events = [];
       let restored = false;
@@ -75,6 +78,8 @@ try {
               return Promise.resolve({ ok: true, dataUrl: "data:image/png;base64," + btoa(payload.imageUrl) });
             }
             if (type === "offscreen_ocr") {
+              if (mode === "naver" && payload.sourceLang !== "ko") throw Error("expected Korean OCR");
+              if (mode === "kuaikan" && payload.sourceLang !== "zh-CN") throw Error("expected Chinese OCR");
               if (Boolean(payload.liveGoogleRegionReadback) !== !byok) {
                 throw Error("wrong live Google region canvas scope");
               }
@@ -191,9 +196,13 @@ try {
           onChanged: { addListener() {} },
           local: {
             async getKeys() {
-              return mode === "earlyCached" ? ["mt-cache-v40:local:lama|en|id|800x1200|https://cdn.test/page-1.svg"] : [];
+              return mode === "earlyCached" ? ["mt-cache-v40:local:lama|en-v6-tiny|id|800x1200|https://cdn.test/page-1.svg"] : [];
             },
             async get(k) {
+              const expected = mode === "naver" ? "ko-v6-tiny" : mode === "kuaikan" ? "zh-CN-rec-v6-small" : null;
+              if (expected && k.includes("page-") && !k.includes("|" + expected + "|id|")) {
+                return { [k]: { entries: [{ ...bubble, translated: "Stale" }] } };
+              }
               if (mode === "earlyCached" && k.includes("page-1.svg")) return { [k]: { entries: [{ ...bubble, translated: "Hai" }] } };
               if (["cached", "recovery"].includes(mode) && k.includes("page-2.svg")) return { [k]: { entries: [{ ...bubble, translated: "Hai" }] } };
               if (mode === "lateCache" && afterIdle && k.includes("page-4.svg")) return { [k]: { entries: [{ ...bubble, translated: "Hai" }] } };
@@ -207,7 +216,7 @@ try {
       const { injectStyles, ensureRoot } = await import("/src/content/overlay.js");
       injectStyles();
       Object.assign(state, {
-        settings: { engineMode: byok ? "byok" : "local", fromLang: "en", toLang: "id", aiInpainting: true },
+        settings: { engineMode: byok ? "byok" : "local", fromLang: ["naver", "kuaikan"].includes(mode) ? "auto" : "en", toLang: "id", aiInpainting: true },
         active: true, root: ensureRoot(), badge: { show() {} }, drawer: { show() {}, sync() {} },
       });
       if (mode === "recovery") {

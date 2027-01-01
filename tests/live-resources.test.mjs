@@ -211,6 +211,12 @@ console.log("PASS 90/95/98 shadow boundaries, language separation and retained c
     finishBatchGroup(stats, lines, source);
   }
   const fixed = {};
+  const korean = {};
+  group(korean, [[160, "ko"], [160, "ko"]], "ko");
+  assert.equal(korean.fixed, 2);
+  assert.equal(readBatchShadow(korean).exactKo, 2);
+  assert.equal(korean.exactMulti, undefined);
+  assert.equal(korean.exactFixedSaved, 1);
   group(fixed, [160, 176, 160, 160, 160]);
   group(fixed, [160]);
   assert.equal(fixed.exact4, 1);
@@ -244,10 +250,10 @@ console.log("PASS 90/95/98 shadow boundaries, language separation and retained c
   const report = profile.report();
   for (const line of [
     "LLM Paddle batching shadow · 2 passes",
-    "Primary fixed EN / state-dependent / excluded fallback + vertical / untracked  6 / 8 / 4 / 0",
+    "Primary fixed (EN or KO) / state-dependent / excluded fallback + vertical / untracked  6 / 8 / 4 / 0",
     "Projected Paddle calls / fewer / fewer with fixed model only  15 / 3 / 3",
     "Projected Paddle calls / fewer / fewer with fixed model only  14 / 4 / 3",
-    "Grouped EN / multilingual rows / serial inference  4 / 2 / 0.06 s",
+    "Grouped EN / multilingual / Korean rows / serial inference  4 / 2 / 0 / 0.06 s",
   ]) assert.ok(report.includes(line), line);
   assert.doesNotMatch(report, /PRIVATE|NaN|Infinity|undefined/);
   profile.reset();

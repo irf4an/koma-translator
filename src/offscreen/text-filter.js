@@ -2,6 +2,7 @@
 import { MIN_OCR_CONFIDENCE } from "../shared/consts.js";
 
 export const CJK = /[\u3000-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]/;
+const HANGUL = /[\uac00-\ud7a3]/;
 export const LETTER_OR_CJK = /[A-Za-z\u00c0-\u024f\u0400-\u04ff\u0600-\u06ff\u0e00-\u0e7f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]/g;
 
 export function boxesFromTsv(tsv, minConf = MIN_OCR_CONFIDENCE) {
@@ -40,7 +41,9 @@ export function joinWords(words) {
       out = word.text;
       continue;
     }
-    const glue = CJK.test(out.at(-1)) || CJK.test(word.text[0]) ? "" : " ";
+    // Korean OCR tokens are space-delimited words, even within a CJK line.
+    const left = out.at(-1), right = word.text[0];
+    const glue = (CJK.test(left) || CJK.test(right)) && !HANGUL.test(left) && !HANGUL.test(right) ? "" : " ";
     out += glue + word.text;
   }
   return out.replace(/\s+([、。！？）」』.,!?])/g, "$1");

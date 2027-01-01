@@ -1,18 +1,16 @@
 import { detectorTimer } from "../shared/google-resource-profile.js";
+import { textDetectorKind, textDetectors } from "../shared/ocr-detectors.js";
+import { chineseRecognitionAssets, recognitionKind } from "../shared/ocr-recognition.js";
 import { recordLineRun, compareFallback, linkFallbackLine, linkFallbackWords } from "./live-recognition.js";
 import { noteBatchLine, finishBatchGroup } from "../shared/llm-recognition-batch.js";
 import { addMetric, elapsedMetric } from "../shared/deep-profile.js";
-// Local PaddleOCR (PP-OCRv5 mobile) ONNX inference engine via onnxruntime-web.
+// Local PaddleOCR via onnxruntime-web. Detection and recognition select models independently.
 // Runs page-level text line detection once per page and high-accuracy SVTR/CTC recognition
 // per line inside bubble cavities detected by ocr.js, with zero cloud cost.
 import { mapTileLineBox, mergeTiledLineBoxes, planVerticalTiles } from "./vertical-tiling.js";
 
 const HF_MODEL_BASE = "https://huggingface.co/snowfluke/ppu-paddle-ocr-models/resolve/main";
 const MODEL_ASSETS = {
-  det: {
-    localPath: "vendor/models/det.onnx",
-    remoteUrl: `${HF_MODEL_BASE}/detection/PP-OCRv5_mobile_det_infer.onnx`,
-  },
   recMulti: {
     localPath: "vendor/models/rec_multi.onnx",
     remoteUrl: `${HF_MODEL_BASE}/recognition/PP-OCRv5_mobile_rec_infer.onnx`,
@@ -29,6 +27,21 @@ const MODEL_ASSETS = {
     localPath: "vendor/models/en_dict.txt",
     remoteUrl: `${HF_MODEL_BASE}/recognition/multi/en/v5/ppocrv5_en_dict.txt`,
   },
+  recKo: {
+    localPath: "vendor/models/ko_rec.onnx",
+    remoteUrl: `${HF_MODEL_BASE}/recognition/multi/korean/v5/korean_PP-OCRv5_mobile_rec_infer.onnx`,
+  },
+  dictKo: {
+    localPath: "vendor/models/ko_dict.txt",
+    remoteUrl: `${HF_MODEL_BASE}/recognition/multi/korean/v5/ppocrv5_korean_dict.txt`,
+  },
+};
+
+const recognitionAssets = {
+  zh: chineseRecognitionAssets,
+  en: [MODEL_ASSETS.recEn, MODEL_ASSETS.dictEn],
+  ko: [MODEL_ASSETS.recKo, MODEL_ASSETS.dictKo],
+  multi: [MODEL_ASSETS.recMulti, MODEL_ASSETS.dictMulti],
 };
 
 const CACHE_NAME = "mt-paddle-models-v1";
@@ -37,9 +50,8 @@ const DET_STD = [0.229, 0.224, 0.225];
 const DET_PROB_THRESH = 0.3;
 const REC_MAX_WIDTH = 640;
 
-let detInitPromise = null;
-let detSess = null;
-const recLoaders = new Map(); // "en" | "multi" -> Promise<{ recSess, dict, recH }>
+const detLoaders = new Map();
+const recLoaders = new Map(); // "en" | "ko" | "zh" | "multi" -> Promise<{ recSess, dict, recH }>
 let sessionLatinStreak = 0;
 let detScratchCanvas = null;
 let recScratchCanvas = null;
@@ -88,31 +100,30 @@ function ensureOrtConfig() {
   return ort;
 }
 
-async function ensureDetReady() {
-  if (detSess) return detSess;
-  if (detInitPromise) return detInitPromise;
-  detInitPromise = (async () => {
+async function ensureDetReady(sourceLang) {
+  const key = textDetectorKind(sourceLang);
+  if (detLoaders.has(key)) return detLoaders.get(key);
+  const loader = (async () => {
     const ort = ensureOrtConfig();
-    const detBuf = await fetchModelBuffer(MODEL_ASSETS.det, false);
-    detSess = await ort.InferenceSession.create(detBuf, {
+    const detBuf = await fetchModelBuffer(textDetectors[key]);
+    return ort.InferenceSession.create(detBuf, {
       executionProviders: ["wasm"],
       graphOptimizationLevel: "all",
     });
-    return detSess;
   })().catch((err) => {
-    detInitPromise = null;
+    detLoaders.delete(key);
     throw err;
   });
-  return detInitPromise;
+  detLoaders.set(key, loader);
+  return loader;
 }
 
 async function ensureRecReady(kind = "multi") {
-  const key = kind === "en" ? "en" : "multi";
+  const key = recognitionKind(kind);
   if (recLoaders.has(key)) return recLoaders.get(key);
   const loader = (async () => {
     const ort = ensureOrtConfig();
-    const recAsset = key === "en" ? MODEL_ASSETS.recEn : MODEL_ASSETS.recMulti;
-    const dictAsset = key === "en" ? MODEL_ASSETS.dictEn : MODEL_ASSETS.dictMulti;
+    const [recAsset, dictAsset] = recognitionAssets[key];
     const [recBuf, dictRaw] = await Promise.all([
       fetchModelBuffer(recAsset, false),
       fetchModelBuffer(dictAsset, true),
@@ -138,8 +149,8 @@ async function ensureRecReady(kind = "multi") {
 }
 
 export async function ensurePaddleReady(sourceLang = "auto") {
-  const recKind = sourceLang === "en" ? "en" : "multi";
-  await Promise.all([ensureDetReady(), ensureRecReady(recKind)]);
+  const recKind = recognitionKind(sourceLang);
+  await Promise.all([ensureDetReady(sourceLang), ensureRecReady(recKind)]);
 }
 
 async function detectLinesOnSlice(session, ort, sourceCanvas, width, tileY, tileH, deep, type) {
@@ -273,9 +284,9 @@ async function detectLinesOnSlice(session, ort, sourceCanvas, width, tileY, tile
   return lines;
 }
 
-export async function detectPageLines(sourceCanvas, width, height, deep, type = "page") {
+export async function detectPageLines(sourceCanvas, width, height, { sourceLang, deep, type = "page" } = {}) {
   const modelReadyStart = deep && performance.now();
-  const session = await ensureDetReady();
+  const session = await ensureDetReady(sourceLang);
   elapsedMetric(deep, "modelReady", modelReadyStart);
   const ort = globalThis.ort;
   const tiles = planVerticalTiles(width, height);
@@ -440,11 +451,11 @@ export async function recognizeLineBox(
 
 // Recognize a vertical Japanese/CJK column (tategaki) by segmenting upright characters along Y,
 // selectively rotating only vertical-only punctuation ("ー", 「」『』) -90deg, and repacking the
-// upright glyphs left-to-right into a horizontal strip for PP-OCRv5 rec_multi.
+// upright glyphs left-to-right into a horizontal strip for recognition.
 export async function recognizeVerticalColumnBox(
   sourceCanvas,
   box,
-  { invert = false, glowTight = false, deep } = {},
+  { invert = false, glowTight = false, deep, recKind = "multi" } = {},
 ) {
   const padX = 2;
   const padY = 2;
@@ -647,7 +658,7 @@ export async function recognizeVerticalColumnBox(
   return recognizeLineBox(
     strip,
     { x: 0, y: 0, w: strip.width, h: strip.height },
-    { invert, recKind: "multi", glowCore: invert, deep, passKind: glowTight ? "tight" : "vertical" },
+    { invert, recKind, glowCore: invert, deep, passKind: glowTight ? "tight" : "vertical" },
   );
 }
 
@@ -1093,6 +1104,7 @@ export async function recognizeClusterWithPaddle(
       const colBox = vertCols[ci];
       let res = await recognizeVerticalColumnBox(sourceCanvas, colBox, {
         deep,
+        recKind: recognitionKind(sourceLang),
         invert: isLightOnDark,
         glowTight: false,
       });
@@ -1101,6 +1113,7 @@ export async function recognizeClusterWithPaddle(
       if (isLightOnDark || !res.text || res.confidence < 80) {
         const alt = await recognizeVerticalColumnBox(sourceCanvas, colBox, {
           deep,
+          recKind: recognitionKind(sourceLang),
           invert: isLightOnDark,
           glowTight: true,
         }).catch(() => null);
@@ -1141,7 +1154,7 @@ export async function recognizeClusterWithPaddle(
 
     if (sawCjk) {
       sessionLatinStreak = 0;
-      if (pageState) pageState.lockedRecKind = "multi";
+      if (pageState) pageState.lockedRecKind = recognitionKind(sourceLang);
     }
 
     // Only accept vertical-repacked output when it actually read CJK (or explicit CJK sourceLang).
@@ -1261,8 +1274,8 @@ export async function recognizeClusterWithPaddle(
   for (let li = 0; li < targetLines.length; li += 1) {
     const lineBox = targetLines[li];
     const softAutoEn = sourceLang === "auto" && sessionLatinStreak >= 2;
-    const primaryRecKind =
-      sourceLang === "en" || pageState?.lockedRecKind === "en" || softAutoEn ? "en" : "multi";
+    const primaryRecKind = sourceLang === "auto" && (pageState?.lockedRecKind === "en" || softAutoEn)
+      ? "en" : recognitionKind(sourceLang);
     let res = await recognizeLineBox(sourceCanvas, lineBox, {
       deep,
       batchLines,
@@ -1271,7 +1284,7 @@ export async function recognizeClusterWithPaddle(
     });
     // In "auto" mode, refine ASCII Latin lines with the faster/cleaner EN model and lock the page
     // (plus a soft cross-page streak) to EN once 2+ clean Latin lines are seen with zero CJK/Hangul.
-    if (primaryRecKind === "multi" && res.text) {
+    if ((primaryRecKind === "multi" || primaryRecKind === "zh") && res.text) {
       const hasCjk = /[\u3000-\u9fff\uac00-\ud7af]/.test(res.text);
       if (hasCjk) {
         sessionLatinStreak = 0;

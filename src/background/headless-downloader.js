@@ -4,6 +4,7 @@ import { timed, mergeProfile } from "../shared/batch-profile.js";
 // the Offscreen Document (OCR + Translate + Inpaint + WebP render), saves directly into
 // IndexedDB, and signals fallbackToTab when a site requires live JS/canvas/DRM rendering.
 import { PREFERENCE_KEY } from "../shared/consts.js";
+import { readerSourceLang } from "../shared/sites.js";
 import {
   base64ToBlob,
   buildChapterStorageId,
@@ -203,7 +204,8 @@ export function createHeadlessChapterRunner({
     const { job, item, mode, signal, expectedPageCount = 0, resumeManifest, onProgress = () => {} } = options;
     if (signal?.aborted) return { ok: false, aborted: true };
 
-    const liveReader = /(^|\.)mangafire\.to$/i.test(new URL(item.url).hostname);
+    const readerHost = new URL(item.url).hostname;
+    const liveReader = /(^|\.)mangafire\.to$/i.test(readerHost);
     if (liveReader && expectedPageCount) return { ok: false, fallbackToTab: true };
     const cached = expectedPageCount > 0 && Array.isArray(resumeManifest?.pageUrls) &&
       resumeManifest.pageUrls.length === expectedPageCount &&
@@ -221,6 +223,7 @@ export function createHeadlessChapterRunner({
     const totalPages = pageUrls.length;
     if (totalPages < expectedPageCount) return { ok: false, fallbackToTab: true };
     const settings = isOriginal ? null : { ...await getSettings() };
+    if (settings) settings[PREFERENCE_KEY.FROM_LANG] = readerSourceLang(settings[PREFERENCE_KEY.FROM_LANG], readerHost);
     if (settings && job.toLang) settings[PREFERENCE_KEY.TO_LANG] = job.toLang;
     const fromLang = isOriginal ? "" : settings?.[PREFERENCE_KEY.FROM_LANG] || "auto";
     const toLang = isOriginal ? "" : settings?.[PREFERENCE_KEY.TO_LANG] || "en";
