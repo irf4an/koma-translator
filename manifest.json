@@ -38,6 +38,7 @@
     "*://*.colamanga.com/*",
     "*://*.comic.pixiv.net/*",
     "*://*.rawkuma.com/*",
+    "*://*.rawkuma.net/*",
     "*://*.comic-walker.com/*",
     "*://*.tokyo-cdn.com/*",
     "*://*.lastation.us/*",
@@ -111,6 +112,7 @@
         "*://*.colamanga.com/*",
         "*://*.comic.pixiv.net/*",
         "*://*.rawkuma.com/*",
+        "*://*.rawkuma.net/*",
         "*://*.comic-walker.com/*"
       ],
       "js": ["dist/content.bundle.js"],

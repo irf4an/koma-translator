@@ -1,7 +1,7 @@
 import { monitoringSupport } from "./yomichi-capabilities.js";
 import { MESSAGE, PREFERENCE_KEY } from "./consts.js";
 import { setSettings, hostOf } from "./storage.js";
-import { SITE_CATEGORIES, SITE_LANG_OPTIONS, buildCustomSite, filterAndSortSites, mergeSites, normalizeHostKey } from "./sites.js";
+import { SITE_CATEGORIES, SITE_LANG_OPTIONS, buildCustomSite, filterAndSortSites, matchingSiteHost, mergeSites, normalizeHostKey } from "./sites.js";
 import { t, uiLang } from "./i18n.js";
 import { createDrawerSumi } from "./sumi.js";
 import { KOMA_EMBLEM } from "./koma-emblem.js";
@@ -81,10 +81,13 @@ function formatMetaText(site) {
 export function currentComicSite(sites, host) {
   const key = normalizeHostKey(host);
   let best = null;
+  let bestLength = 0;
   for (const site of sites) {
-    const domain = normalizeHostKey(site.host);
-    if (domain && (key === domain || key.endsWith("." + domain)) &&
-        (!best || domain.length > normalizeHostKey(best.host).length)) best = site;
+    const domain = matchingSiteHost(site, key);
+    if (domain.length > bestLength) {
+      best = site;
+      bestLength = domain.length;
+    }
   }
   return best;
 }
@@ -272,7 +275,7 @@ export function createSitesHub({ root, settings, getCurrentTab, openSite, reques
       dom.current.append(dom.currentArt);
     }
     dom.currentName.textContent = current?.name || "";
-    dom.currentHost.textContent = current?.host || "";
+    dom.currentHost.textContent = current?.aliases ? matchingSiteHost(current, normalizeHostKey(state.host)) : current?.host || "";
     dom.heading.textContent = state.query.trim() ? t("sitesResults")
       : state.filter === "all" ? t("sitesAll") : categoryLabel(state.filter);
     const count = visibleSites.length;

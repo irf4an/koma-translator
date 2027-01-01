@@ -8,8 +8,10 @@ import {
   computeScaledDimensions,
 } from "../shared/consts.js";
 import { hostOf, getSettings, setSettings } from "../shared/storage.js";
-import { isKnownComicHost } from "../shared/sites.js";
 import { resolveSiteFeatures } from "../shared/site-features.js";
+import { isKnownComicHost, readerSourceLang } from "../shared/sites.js";
+import { textDetectorKind } from "../shared/ocr-detectors.js";
+import { recognitionKind } from "../shared/ocr-recognition.js";
 import { glossaryFingerprint } from "../shared/glossary.js";
 import { setUiLang, t } from "../shared/i18n.js";
 import {
@@ -95,8 +97,15 @@ function log(...args) {
   if (globalThis.__MT_DEBUG__) console.debug("[manga-translator]", ...args);
 }
 
+function cachePrefix(from, to, engineTag) {
+  // Keep the previous cache keys for sources whose models haven't changed.
+  const source = recognitionKind(from) === "zh" ? `${from}-rec-v6-small`
+    : textDetectorKind(from) === "tiny" ? `${from}-v6-tiny` : from;
+  return `${CACHE_PREFIX}${engineTag}|${source}|${to}|`;
+}
+
 function cacheKey(url, from, to, size, engineTag = "local") {
-  return `${CACHE_PREFIX}${engineTag}|${from}|${to}|${size}|${url}`;
+  return `${cachePrefix(from, to, engineTag)}${size}|${url}`;
 }
 
 function googleCacheTag(bubblesOnly, inpaintTag) {
@@ -113,7 +122,8 @@ function liveCacheTag(settings, useLlm, bubblesOnly, inpaintTag) {
 function offerStartupImage(images, all, anchor, visible, byok) {
   const { el } = all[anchor];
   const settings = state.settings;
-  const from = settings[PREFERENCE_KEY.FROM_LANG], to = settings[PREFERENCE_KEY.TO_LANG];
+  const from = readerSourceLang(settings[PREFERENCE_KEY.FROM_LANG], location.hostname);
+  const to = settings[PREFERENCE_KEY.TO_LANG];
   const tag = liveCacheTag(settings, byok, settings[PREFERENCE_KEY.BUBBLES_ONLY],
     settings[PREFERENCE_KEY.AI_INPAINTING] === false ? "fast" : "lama");
   images.earlyAnchor(all, anchor, {
@@ -124,7 +134,7 @@ function offerStartupImage(images, all, anchor, visible, byok) {
       // Do not load the contents of the cache for a speculative lookup.
       // Any cached size suppresses startup transfer until the normal exact check.
       if (!chrome.storage.local.getKeys) return null;
-      const prefix = `${CACHE_PREFIX}${tag}|${from}|${to}|`;
+      const prefix = cachePrefix(from, to, tag);
       return (await chrome.storage.local.getKeys()).some(k =>
         k.startsWith(prefix) && k.slice(k.indexOf("|", prefix.length) + 1) === url);
     },
@@ -783,7 +793,7 @@ async function handleTarget(target, { force = false, background = false, role = 
   const cancelled = () => !state.active || state.batchWorkerActive || signal?.aborted;
   if (cancelled()) return;
   const { settings } = state;
-  const from = settings[PREFERENCE_KEY.FROM_LANG];
+  const from = readerSourceLang(settings[PREFERENCE_KEY.FROM_LANG], location.hostname);
   const to = settings[PREFERENCE_KEY.TO_LANG];
   const minSide = MIN_LENGTH_OF_IMAGE_MOBILE;
   const sig = targetSignature(target);

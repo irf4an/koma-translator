@@ -6,7 +6,7 @@ This reference covers live translation through L8, batch downloads through 2C.4,
 
 ### OCR, Translation, Inpainting & Overlay
 - `src/offscreen/ocr.js`: Offscreen orchestrator (`ocrImage`, `processHeadlessPage`), `labelBackgroundRegions` (`lum >= 210`), `buildClusterFromAiRegion`, `assignPaddleLinesToAiRegions`, `buildUnclaimedPaddleClusters`.
-- `src/offscreen/paddle-ocr.js`: PP-OCRv5 ONNX line detection/recognition (`detectPageLines`, `recognizeClusterWithPaddle`).
+- `src/offscreen/paddle-ocr.js`: PP-OCRv6 Tiny and v5 Mobile line detection with v5 and v6 Small recognition (`detectPageLines`, `recognizeClusterWithPaddle`).
 - `src/offscreen/bubble-detector.js`: RT-DETR ONNX bubble detection (`detectComicBubbles`).
 - `src/offscreen/contour.js`: Cavity expansion and lobe-aware contour profiling (`expandInsideBg`, `expandInscribedWhiteBox`, `refineBubbleContours`).
 - `src/offscreen/inpaint.js`: Fast local erase mask builder (`buildBubbleInteriorMask`, `fillFastInpaintItems`, `buildFastInpaintPass`, `runPendingAiInpaintJob`). Supports `skipDataUrl` and `returnCanvas` for headless rendering.
@@ -14,6 +14,18 @@ This reference covers live translation through L8, batch downloads through 2C.4,
 - `src/content/overlay.js`: Light-DOM bubble/inpaint layer (`createImageLayer`, `buildBubbles`, `fitBubbleFonts`, `renderTranslatedImageBlob`, `createSideDrawer`, `createBadge`).
 - `src/background/byok.js`: BYOK LLM text translation (`resolveGeminiThinkingConfig`, `parseByokTextResponse`, `runByokTextTranslate`, `testByokConnection`).
 - `src/content/translate.js`: Local Google Translate / MyMemory contextual batch client + BYOK bridge.
+
+### OCR model selection
+
+- Run `bun run setup` to install both text detectors and the recognition models. `src/shared/ocr-detectors.js` defines the files and the selection rule. Auto, Korean, Japanese and English use `det_v6_tiny.onnx`. Simplified and traditional Chinese use `det.onnx` (v5 Mobile). See the benchmarks for [Korean](benchmarks/naver-632/README.md), [Japanese and Chinese](benchmarks/rawkuma-kuaikan/README.md) and [English](benchmarks/mangadex-64/README.md).
+- Both engines and translated downloads pass the resolved source to page and region detection. The offscreen document reuses a session per detector. English warmup initializes Tiny. Keep the 800-pixel input limit and 0.30 probability threshold for parity with the benchmarks.
+- With Auto selected, `readerSourceLang` uses the built-in raw site's language for direct links. Kuaikan and Colamanga use v5 detection and v6 Small recognition. On multilingual sites such as MangaDex, select Chinese explicitly for this combination. Live cache keys use `-rec-v6-small` for Chinese and retain `-v6-tiny` for Tiny detection. Offline chapters keep their original storage IDs.
+- Both Chinese variants share the v6 Small recognizer and its dictionary (`rec_v6_small.onnx` and `dict_v6_small.txt`). Keep these paired when upgrading. Japanese and unresolved Auto start with v5 multilingual recognition, Korean and English use their dedicated v5 models. Both multilingual models retain English fallback. See the [recognition benchmark](benchmarks/recognition-4/README.md).
+
+### Korean OCR
+
+- Run `bun run setup` when upgrading a local checkout to fetch `ko_rec.onnx`. Keep `ko_dict.txt` paired with that model. The default multilingual recognizer has only two precomposed Hangul syllables in its dictionary.
+- Naver episode URLs use `/webtoon/detail` with numeric `titleId` and `no` parameters. Run `node tests/live-google-reader.mjs` for both engines and `node tests/live-ocr-resources.mjs` for local Korean OCR and spacing. The latter requires a Hangul-capable system font.
 
 ### Live reader maintenance through L8
 
@@ -28,7 +40,8 @@ This reference covers live translation through L8, batch downloads through 2C.4,
 The phase sections below explain how the reader evolved. For current behavior see [live measurements](#measuring-live-translation), [LLM pacing](#adaptive-pacing-for-live-llm-l5e), [prompt and retry policy](#live-llm-spikes-compact-prompts-and-retries-l6bl6e) and [regression checks](#live-llm-regression-and-benchmark-l8).
 
 ### Sites, Reader Detection & Offline Downloader
-- `manifest.json`: MV3 permissions (incl. `tabGroups` for expanded worker-tab grouping), static `host_permissions` (16 built-in sites + 9 CDN hosts), `optional_host_permissions: ["<all_urls>"]`, `content_scripts` (`content.bundle.js` on built-ins with `all_frames: false`; `sites-rail.bundle.js` on all `http(s)` pages).
+- `manifest.json` covers 16 built-in sites with 17 reader host patterns and 9 CDN hosts. Rawkuma uses one catalog ID for `rawkuma.com` and its alias `rawkuma.net`. Include both primary domains and aliases in `host_permissions` and the reader content script matches.
+- MV3 uses `tabGroups` for worker tabs and `optional_host_permissions: ["<all_urls>"]` for custom sites. The reader bundle runs on built-ins with `all_frames: false`. The lightweight Sites rail runs on all HTTP and HTTPS pages.
 - `src/shared/consts.js`: Message constants (`MESSAGE`), preferences (`PREFERENCE_KEY`), and `BATCH_ERROR_CODE.TAB_CLOSED` (`"worker_tab_closed"`).
 - `src/shared/sites.js`: `BUILTIN_SITES` catalog, `normalizeSiteUrl`, `buildCustomSite`, `normalizeHostKey` (strips `www.` only), `hostToMatchPattern`, `buildBuiltinMatchPatterns`, `buildCustomSiteMatchPatterns`, `isKnownComicHost`, `isComicReaderHost`, `prepareSiteOpen`.
 - `src/shared/storage.js`: `getSettings`/`setSettings` keep `CUSTOM_SITES`, `SITE_FEATURES`, and `BYOK_GLOSSARY` local. The Sites launcher can still write `ALLOW_LIST`, which has no authority over reader activation.
@@ -310,7 +323,7 @@ Run `node tests/live-google-reader.mjs` for both engines, including virtualized 
 
 - **LLM Paddle batching shadow** observes completed live LLM OCR passes. Each horizontal cluster pass retains at most 128 primary row descriptors locally until the group is counted. Only aggregate numbers cross the worker bridge. Polarity rescues have separate groups. Alternate models, vertical strips and tight retries remain serial and contribute to the projected total calls. Untracked includes rows beyond the cap and partial groups abandoned on error.
 - Both plans group by model and tensor height within one cluster pass, sorting a private list by descending tensor width. Groups have two to four rows. Exact width requires identical widths. The second plan permits white right padding to the widest row, up to 16 pixels and 10% of each original width. The plans are alternatives. No production tensor, line order, model choice or scheduling changes.
-- Only the explicit English source fixes the primary model before earlier results are known. Other model choices can depend on earlier lines. The fixed-only reduction is the conservative count. The projected total also includes retrospective matches on state-dependent lines. Grouped inference shows serial work covered by the plan. Peak memory estimates one group's float input and logits, excluding runtime buffers, model weights and copies.
+- English and Korean sources fix the primary model before earlier results are known. Other model choices can depend on earlier lines. The fixed-only reduction is the conservative count. The projected total also includes retrospective matches on state-dependent lines. Grouped inference shows serial work covered by the plan. Peak memory estimates one group's float input and logits, excluding runtime buffers, model weights and copies.
 - Run `node tests/live-llm-batching.mjs` for isolated validation in headless Chrome with the bundled single-thread WASM setup. It uses synthetic English lines and Japanese crops from the local fixture. It runs both recognition models at widths 115, 224 and 372 with batch sizes 2, 3 and 4. It reuses the production preprocessing and decoder, compares text and rounded confidence against the original serial rows, and measures packing and execution separately over four warmed trials with alternating order. Each reported time sums per-width medians. The samples repeat across sizes. No reading data or other network resources are needed.
 - In the initial local run, both dynamic models accepted all three batch sizes. Equal widths matched all 54 row comparisons. Allowing padding changed confidence in 18 of 54 comparisons by up to 8 points with unchanged text. A confidence change can affect later model selection. Combined execution and packing time was close to serial for both plans. Keep live inference serial. These fixture measurements do not establish a speedup or parity for a chapter.
 - Run `node tests/live-resources.test.mjs`, `node tests/live-ocr-resources.mjs` and `node tests/live-google-reader.mjs` to check grouping limits, engine isolation, OCR call counts and identical live fixture results.

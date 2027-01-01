@@ -7,6 +7,8 @@ import { DEFAULT_VALUE, PREFERENCE_KEY } from "../src/shared/consts.js";
 import { resolveSiteFeatures } from "../src/shared/site-features.js";
 import { setSiteFeature } from "../src/background/site-features.js";
 import { setUiLang, t } from "../src/shared/i18n.js";
+import { textDetectorKind } from "../src/shared/ocr-detectors.js";
+import { recognitionKind } from "../src/shared/ocr-recognition.js";
 import { DEFAULT_UI_THEME, UI_THEMES, normalizeUiTheme } from "../src/shared/ui-theme.js";
 import { currentComicSite } from "../src/shared/sites-hub.js";
 import {
@@ -25,6 +27,7 @@ import {
   mergeSites,
   normalizeSiteUrl,
   prepareSiteOpen,
+  readerSourceLang,
   resolveNextFromLang,
   siteMonogram,
 } from "../src/shared/sites.js";
@@ -38,12 +41,35 @@ import {
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
+assert.equal(readerSourceLang("auto", "comic.naver.com"), "ko");
+assert.equal(readerSourceLang("auto", "m.comic.naver.com"), "ko");
+assert.equal(readerSourceLang("auto", "page.kakao.com"), "ko");
+assert.equal(readerSourceLang("auto", "rawkuma.net"), "ja");
+assert.equal(readerSourceLang("auto", "www.kuaikanmanhua.com"), "zh-CN");
+assert.equal(readerSourceLang("auto", "mangadex.org"), "auto");
+assert.equal(readerSourceLang("zh-TW", "rawkuma.net"), "zh-TW");
+assert.equal(readerSourceLang("ja", "comic.naver.com"), "ja");
+assert.equal(readerSourceLang("ko", "example.org"), "ko");
+assert.equal(readerSourceLang("auto", "comic.naver.com.example.org"), "auto");
+assert.equal(readerSourceLang("auto", "www.webtoons.com"), "auto");
+assert.equal(textDetectorKind(readerSourceLang("auto", "mangadex.org")), "tiny");
+assert.equal(textDetectorKind(readerSourceLang("auto", "www.kuaikanmanhua.com")), "mobile");
+assert.equal(textDetectorKind(readerSourceLang("auto", "colamanga.com")), "mobile");
+assert.equal(textDetectorKind(readerSourceLang("zh-TW", "mangadex.org")), "mobile");
+assert.equal(recognitionKind(readerSourceLang("auto", "www.kuaikanmanhua.com")), "zh");
+assert.equal(recognitionKind(readerSourceLang("auto", "colamanga.com")), "zh");
+assert.equal(recognitionKind(readerSourceLang("ja", "colamanga.com")), "multi");
+assert.equal(recognitionKind(readerSourceLang("zh-TW", "mangadex.org")), "zh");
+assert.deepEqual(["en", "ko", "ja", "auto"].map(recognitionKind), ["en", "ko", "multi", "multi"]);
+
 {
   const sites = [{ host: "example.com" }, { host: "reader.example.com" }];
   assert.equal(currentComicSite(sites, "www.EXAMPLE.com"), sites[0]);
   assert.equal(currentComicSite(sites, "cdn.reader.example.com"), sites[1]);
   assert.equal(currentComicSite(sites, "notexample.com"), null);
   assert.equal(currentComicSite(sites, ""), null);
+  const alias = { host: "a-long-domain.example", aliases: ["example.com"] };
+  assert.equal(currentComicSite([alias, sites[1]], "reader.example.com"), sites[1]);
 }
 const readText = (relPath) => fs.readFileSync(path.join(ROOT, relPath), "utf8");
 
@@ -720,6 +746,16 @@ function createChromeMock(initialSync = {}, initialLocal = {}) {
   assert.equal(isKnownComicHost("www.mangafire.to"), true);
   assert.equal(isKnownComicHost("m.webtoons.com"), true);
   assert.equal(isKnownComicHost("en.mangadex.org"), true);
+  const rawkuma = BUILTIN_SITES.find(site => site.id === "rawkuma");
+  for (const host of ["rawkuma.com", "rawkuma.net", "www.rawkuma.net", "read.rawkuma.net"]) {
+    assert.equal(isKnownComicHost(host), true);
+    assert.equal(currentComicSite(BUILTIN_SITES, host), rawkuma);
+  }
+  assert.equal(isKnownComicHost("notrawkuma.net"), false);
+  assert.equal(isKnownComicHost("rawkuma.net.example.org"), false);
+  assert.deepEqual(filterAndSortSites(BUILTIN_SITES, { query: "rawkuma.net" }), [rawkuma]);
+  assert.deepEqual(buildCustomSiteMatchPatterns([{ host: "rawkuma.net" }]), []);
+  assert.ok(buildBuiltinMatchPatterns().includes("*://*.rawkuma.net/*"));
   assert.equal(isKnownComicHost("webtoons.com"), true);
   assert.equal(isKnownComicHost("WWW.WEBTOONS.COM"), true);
   assert.equal(isKnownComicHost("comic.naver.com"), true);

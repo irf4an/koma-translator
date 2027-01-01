@@ -11,6 +11,10 @@ import {
 
 // Layer 1: Explicit non-reader URLs (homepages, browse/filter, title info pages).
 const nonReaderUrls = [
+  "https://comic.naver.com/webtoon/list?titleId=641253",
+  "https://comic.naver.com/webtoon/detail?titleId=641253",
+  "https://comic.naver.com/webtoon/detail?titleId=641253&no=abc",
+  "https://example.org/webtoon/detail?titleId=641253&no=632",
   "https://mangafire.to/",
   "https://mangafire.to/home",
   "https://mangafire.to/title/70oj-ran-and-the-gray-world",
@@ -36,6 +40,9 @@ for (const url of nonReaderUrls) {
 
 // Layer 1: Explicit reader / chapter URLs.
 const readerUrls = [
+  "https://rawkuma.net/series/zeikin-de-katta-hon/chapter/1",
+  "https://comic.naver.com/webtoon/detail?titleId=641253&no=632&week=fri",
+  "https://m.comic.naver.com/webtoon/detail?no=632&titleId=641253",
   "https://mangafire.to/read/ran-and-the-gray-world.70oj/en/chapter-1",
   "https://mangafire.to/title/kmlp4-legend-of-the-harem-hero/chapter/j43kx16",
   "https://mangadex.org/chapter/12345678-abcd-1234-abcd-1234567890ab",

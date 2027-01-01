@@ -28,7 +28,7 @@ function summarize(stats, lines, prefix, fixed) {
     const size = end - i;
     if (size > 1) {
       add(stats, prefix + size);
-      add(stats, prefix + (first.model === "en" ? "En" : "Multi"), size);
+      add(stats, prefix + (first.model === "en" ? "En" : first.model === "ko" ? "Ko" : "Multi"), size);
       if (fixed) add(stats, prefix + "FixedSaved", size - 1);
       // Largest actual row gives the projected float input + logits at the
       // common width. This excludes runtime scratch memory and copies.
@@ -49,12 +49,11 @@ function summarize(stats, lines, prefix, fixed) {
 }
 
 export function finishBatchGroup(stats, lines, sourceLang) {
-  // Only explicit English fixes the primary model before earlier line results
-  // are known. Other observed sequences are retrospective upper bounds.
-  const fixed = sourceLang === "en";
+  // English and Korean select a fixed primary model before reading any rows.
+  const fixed = sourceLang === "en" || sourceLang === "ko";
   add(stats, fixed ? "fixed" : "conditional", lines.length);
   if (lines.length < 2) return;
-  lines.sort((a, b) => (a.model === b.model ? 0 : a.model === "en" ? -1 : 1) ||
+  lines.sort((a, b) => (a.model === b.model ? 0 : a.model < b.model ? -1 : 1) ||
     a.height - b.height || b.width - a.width);
   summarize(stats, lines, "exact", fixed);
   summarize(stats, lines, "pad", fixed);
@@ -62,7 +61,7 @@ export function finishBatchGroup(stats, lines, sourceLang) {
 
 const fields = ["fixed", "conditional", "paddedRows", "originalPixels", "padPixels",
   ...["exact", "pad"].flatMap(prefix =>
-    ["2", "3", "4", "En", "Multi", "FixedSaved", "Peak", "Ms"].map(key => prefix + key))];
+    ["2", "3", "4", "En", "Ko", "Multi", "FixedSaved", "Peak", "Ms"].map(key => prefix + key))];
 
 export function readBatchShadow(stats) {
   if (!stats) return;
@@ -87,14 +86,14 @@ export function describeBatchShadow(rows, seconds) {
     const peak = Math.max(...passes.map(r => r.rec.batch[prefix + "Peak"] || 0));
     return [
       label + " · batches ×2 / ×3 / ×4  " + groups.join(" / "),
-      "  Grouped EN / multilingual rows / serial inference  " + [n("En"), n("Multi"), seconds(n("Ms"))].join(" / "),
+      "  Grouped EN / multilingual / Korean rows / serial inference  " + [n("En"), n("Multi"), n("Ko"), seconds(n("Ms"))].join(" / "),
       "  Projected Paddle calls / fewer / fewer with fixed model only  " + [calls - saved, saved, n("FixedSaved")].join(" / "),
       "  Largest group input + output  " + (peak / 1048576).toFixed(2) + " MiB",
     ];
   };
   return [
     "", "LLM Paddle batching shadow · " + passes.length + " passes, serial execution only",
-    "Primary fixed EN / state-dependent / excluded fallback + vertical / untracked  " +
+    "Primary fixed (EN or KO) / state-dependent / excluded fallback + vertical / untracked  " +
       [total("fixed"), total("conditional"), excluded, Math.max(0, calls - tracked - excluded)].join(" / "),
     ...plan("Exact width", "exact"),
     ...plan("Allow right padding ≤" + maxPadding + " px and ≤10%", "pad"),

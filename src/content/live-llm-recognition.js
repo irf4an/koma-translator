@@ -71,7 +71,8 @@ export function describeLlmRecognition(done, seconds) {
     "Cluster recognition / Paddle inference  " + [seconds(d("recognition")), seconds(d("recRun"))].join(" / "),
     "Model ready / crop + resize / pixel read / tensor / decode  " + times("ready", "canvas", "read", "tensor", "post"),
     "Paddle calls  " + d("recRuns") + " · EN calls / inference  " + pair(sum("english"), sum("englishMs")) +
-      " · multilingual  " + pair(sum("multi"), sum("multiMs")),
+      " · multilingual  " + pair(sum("multi"), sum("multiMs")) +
+      (sum("korean") ? " · Korean  " + pair(sum("korean"), sum("koreanMs")) : ""),
     "Width ≤128 / 129–320 / >320 px · calls then inference  " +
       counts("small", "medium", "wide") + " · " + times("smallMs", "mediumMs", "wideMs"),
     "Horizontal primary · calls / inference  " + pair(d("recRuns") - sum("alternate") - sum("vertical"),

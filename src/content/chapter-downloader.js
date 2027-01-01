@@ -24,6 +24,7 @@ import { buildCbzBlob, sanitizeCbzFilename } from "../shared/cbz.js";
 import { extractPageCoverUrl } from "../shared/cover-fetcher.js";
 import { normalizeSeriesKey } from "../reader/series.js";
 import { t } from "../shared/i18n.js";
+import { readerSourceLang } from "../shared/sites.js";
 import {
   isDecorativeHref,
   isCardOrChromeMeta,
@@ -2000,6 +2001,7 @@ export function createChapterDownloader({
       const isOriginal = resolvedMode === "original";
       if (silentUnload && !isOriginal) profile.deep = {};
       const settings = isOriginal ? null : { ...await getSettings() };
+      if (settings) settings[PREFERENCE_KEY.FROM_LANG] = readerSourceLang(settings[PREFERENCE_KEY.FROM_LANG], location.hostname);
       if (settings && targetLanguage) settings[PREFERENCE_KEY.TO_LANG] = targetLanguage;
       const fromLang = isOriginal ? "" : settings?.[PREFERENCE_KEY.FROM_LANG] || "auto";
       const toLang = isOriginal ? "" : settings?.[PREFERENCE_KEY.TO_LANG] || "en";
