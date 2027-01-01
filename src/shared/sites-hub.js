@@ -1,3 +1,4 @@
+import { monitoringSupport } from "./yomichi-capabilities.js";
 import { MESSAGE, PREFERENCE_KEY } from "./consts.js";
 import { setSettings, hostOf } from "./storage.js";
 import { SITE_CATEGORIES, SITE_LANG_OPTIONS, buildCustomSite, filterAndSortSites, mergeSites, normalizeHostKey } from "./sites.js";
@@ -227,6 +228,8 @@ export function createSitesHub({ root, settings, getCurrentTab, openSite, reques
   function buildSiteRow(site, current) {
     const initials = site.name.replace(/([a-z])([A-Z])/g, "$1 $2").trim().split(/\s+/)
       .map(word => Array.from(word)[0]).slice(0, 2).join("").toUpperCase();
+    const support = monitoringSupport(site.host);
+    const capability = t("watchSite_" + support);
     const link = el("a", {
       href: site.url,
       className: "site-row",
@@ -238,6 +241,8 @@ export function createSitesHub({ root, settings, getCurrentTab, openSite, reques
       el("span", { className: "site-text" }, [
         el("strong", { title: site.name }, site.name),
         el("span", { title: site.host }, site.host),
+        el("small", { className: "site-monitor", "data-support": support,
+          title: "Yomichi · " + capability + ". " + t("watchSiteHelp") }, capability),
       ]),
       el("span", { className: "site-format", "data-raw": String(Boolean(RAW_LANG_TAG[site.lang])) }, formatMetaText(site)),
       svgIcon(current ? ICON.check : ICON.open, "site-arrow"),

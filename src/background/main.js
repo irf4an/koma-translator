@@ -3,7 +3,16 @@ import { retryAfterMs } from "../shared/live-retry-after.js";
 import { classifyGoogleException } from "../shared/google-error-profile.js";
 // Service worker: owns the offscreen OCR document, BYOK LLM text translation, context menu, per-site toggles, and offline chapter DB bridge.
 import { MESSAGE, PREFERENCE_KEY } from "../shared/consts.js";
-import { hostOf, toggleAllowed, isAllowed, getSettings } from "../shared/storage.js";
+import { hostOf, getSettings } from "../shared/storage.js";
+import { hasSiteAccess, resolveSiteFeatures } from "../shared/site-features.js";
+import { setSiteFeature } from "./site-features.js";
+import { clearArrival, handleArrival } from "./yomichi-arrival.js";
+import { followChapter, recordReading } from "./yomichi.js";
+import { handlePosition } from "./yomichi-position.js";
+import { requestResumeScan } from "./yomichi-resume.js";
+import "./yomichi-monitor.js";
+import { connectDiscovery, dropDiscoveryHints } from "./yomichi-discovery.js";
+import { setUiLang, t } from "../shared/i18n.js";
 import {
   buildAllRegisteredMatchPatterns,
   buildCustomSiteMatchPatterns,
@@ -186,13 +195,38 @@ function syncCustomSiteContentScripts(customSitesOverride) {
   return customSitesScriptQueue;
 }
 
-if (typeof chrome.permissions?.onAdded?.addListener === "function") {
-  chrome.permissions.onAdded.addListener((perms) => {
-    for (const origin of perms?.origins || []) {
-      missingPermissionOrigins.delete(origin);
-    }
-  });
+// Dynamic registration covers future navigations. On a new grant, also reach
+// already-open documents. On revocation Chrome may no longer expose a tab URL.
+async function refreshSiteAccess(grantedOrigins) {
+  const { customSites } = await getSettings([PREFERENCE_KEY.CUSTOM_SITES]);
+  const tabs = await chrome.tabs.query(grantedOrigins ? { url: grantedOrigins } : {}).catch(() => []);
+  for (const tab of tabs) {
+    if (tab.id == null) continue;
+    const host = hostOf(tab.url);
+    if (grantedOrigins && !isKnownComicHost(host, customSites)) continue;
+    if (tab.active && tab.url) void updateMenu(tab);
+    const reply = await chrome.tabs.sendMessage(tab.id, {
+      target: "content", type: MESSAGE.SITE_ACCESS_CHANGED,
+    }).catch(() => null);
+    if (reply?.ok || !grantedOrigins || tab.status !== "complete" || !(await hasSiteAccess(host))) continue;
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id }, files: ["dist/content.bundle.js"],
+    }).catch(() => {});
+  }
 }
+
+chrome.permissions?.onAdded?.addListener(({ origins = [] }) => {
+  for (const origin of origins) missingPermissionOrigins.delete(origin);
+  if (origins.length) void refreshSiteAccess(origins);
+});
+chrome.permissions?.onRemoved?.addListener(({ origins = [] }) => {
+  if (origins.length) {
+    void refreshSiteAccess();
+    const hosts = origins.map(pattern => pattern === "<all_urls>" ? "*" :
+      pattern.split("/")[2]?.replace(/^\*\.|^www\./, "")).filter(Boolean);
+    void dropDiscoveryHints(hosts).catch(() => {});
+  }
+});
 
 let creatingOffscreen = null;
 
@@ -295,6 +329,8 @@ const batchManager = createBatchManager({
 
 if (chrome.tabs?.onRemoved) {
   chrome.tabs.onRemoved.addListener((tabId) => {
+    clearArrival(tabId);
+    chrome.storage.session?.remove("yomichi.open." + tabId).catch(() => {});
     batchManager.handleTabRemoved(tabId);
   });
 }
@@ -334,12 +370,12 @@ async function updateMenu(tab) {
   await syncActionStateForTab(tab, customSites);
   const host = hostOf(tab?.url || "");
   if (!host || !isKnownComicHost(host, customSites)) return;
-  const enabled = await isAllowed(host);
+  const features = resolveSiteFeatures(host, settings, await hasSiteAccess(host));
+  setUiLang(settings[PREFERENCE_KEY.SYSTEM_LANGUAGE]);
   chrome.contextMenus
     .update(MENU_ID, {
-      title: enabled
-        ? `Disable translation on ${host}`
-        : `Enable translation on ${host}`,
+      enabled: features.available,
+      title: t(features.translation ? "disableTranslationOn" : "enableTranslationOn").replace("{host}", host),
     })
     .catch(() => {});
 }
@@ -425,10 +461,26 @@ chrome.runtime.onInstalled.addListener(() => {
 });
 
 chrome.storage.onChanged.addListener((changes, areaName) => {
+  if ((areaName === "local" && PREFERENCE_KEY.SITE_FEATURES in changes) ||
+      (areaName === "sync" && PREFERENCE_KEY.SYSTEM_LANGUAGE in changes)) {
+    void chrome.tabs.query({ active: true, lastFocusedWindow: true }).then(([tab]) => tab && updateMenu(tab));
+  }
+  if (areaName === "local" && PREFERENCE_KEY.SITE_FEATURES in changes) {
+    const { oldValue, newValue } = changes[PREFERENCE_KEY.SITE_FEATURES];
+    const removed = Object.keys(oldValue ?? {}).filter(host =>
+      oldValue[host]?.yomichi && !newValue?.[host]?.yomichi);
+    if (removed.length) void dropDiscoveryHints(removed).catch(() => {});
+  }
   if (areaName === "local" && PREFERENCE_KEY.CUSTOM_SITES in changes) {
     const change = changes[PREFERENCE_KEY.CUSTOM_SITES];
     void revokeRemovedCustomSitePermissions(change.oldValue, change.newValue);
-    void syncCustomSiteContentScripts(change.newValue);
+    const previous = new Set(buildCustomSiteMatchPatterns(change.oldValue));
+    const removed = [...previous].filter(pattern => !buildCustomSiteMatchPatterns(change.newValue).includes(pattern));
+    if (removed.length) void dropDiscoveryHints(removed.map(pattern => pattern.split("/")[2].replace(/^\*\./, ""))).catch(() => {});
+    void syncCustomSiteContentScripts(change.newValue).then(() => {
+      const added = buildCustomSiteMatchPatterns(change.newValue).filter(pattern => !previous.has(pattern));
+      if (added.length) return refreshSiteAccess(added);
+    });
   }
 });
 
@@ -438,13 +490,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     return;
   }
   if (info.menuItemId !== MENU_ID || !tab?.id) return;
-  const host = hostOf(info.pageUrl || tab.url || "");
-  if (!host) return;
-  const settings = await getSettings();
-  if (!isKnownComicHost(host, settings[PREFERENCE_KEY.CUSTOM_SITES])) return;
-  const nowEnabled = await toggleAllowed(host);
-  await notifyTab(tab.id, nowEnabled);
-  chrome.tabs.reload(tab.id);
+  await handleToggleTranslationCommand(tab);
 });
 
 async function handleToggleTranslationCommand(tab) {
@@ -452,11 +498,8 @@ async function handleToggleTranslationCommand(tab) {
   if (!targetTab?.id) return;
   const host = hostOf(targetTab.url || "");
   if (!host) return;
-  const settings = await getSettings();
-  if (!isKnownComicHost(host, settings[PREFERENCE_KEY.CUSTOM_SITES])) return;
-  const enabled = await toggleAllowed(host);
-  await notifyTab(targetTab.id, enabled);
-  chrome.tabs.reload(targetTab.id);
+  // Storage events reach every open reader without reloading or interrupting downloads.
+  await setSiteFeature(host, "translation");
 }
 
 chrome.commands.onCommand.addListener((command, tab) => {
@@ -465,13 +508,8 @@ chrome.commands.onCommand.addListener((command, tab) => {
     return;
   }
   if (command !== "toggle-translation") return;
-  void handleToggleTranslationCommand(tab);
+  return handleToggleTranslationCommand(tab);
 });
-
-async function notifyTab(tabId, enabled) {
-  chrome.tabs
-    .sendMessage(tabId, { target: "content", type: enabled ? MESSAGE.TOGGLE_SITE : MESSAGE.CANCEL_ALL }, () => void chrome.runtime.lastError);
-}
 
 chrome.tabs.onActivated.addListener(async ({ tabId }) => {
   const tab = await chrome.tabs.get(tabId).catch(() => null);
@@ -479,6 +517,7 @@ chrome.tabs.onActivated.addListener(async ({ tabId }) => {
 });
 
 chrome.tabs.onUpdated.addListener((_tabId, info, tab) => {
+  if (info.url) clearArrival(_tabId, info.url);
   if (info.url || info.status === "complete") {
     if (tab?.active) void updateMenu(tab);
     else void syncActionStateForTab(tab);
@@ -859,7 +898,41 @@ async function handleOpenReader(payload = {}) {
   return { ok: true };
 }
 
+chrome.runtime.onConnect.addListener(port => {
+  if (port.name === MESSAGE.YOMICHI_DISCOVERY) connectDiscovery(port, batchManager);
+});
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.target === "background" && message.type === MESSAGE.YOMICHI_ARRIVAL) {
+    handleArrival(message.payload, sender, batchManager).then(sendResponse, () => sendResponse(null));
+    return true;
+  }
+  if (message?.target === "background" && message.type === MESSAGE.YOMICHI_POSITION) {
+    handlePosition(message.payload, sender, batchManager).then(sendResponse, () => sendResponse(null));
+    return true;
+  }
+  if (message?.target === "background" && message.type === MESSAGE.YOMICHI_SCAN_LIST) {
+    requestResumeScan(message.payload, sender, batchManager).then(sendResponse);
+    return true;
+  }
+  if (message?.target === "background" && message.type === MESSAGE.YOMICHI_FOLLOW) {
+    followChapter(message.payload, sender);
+    return false;
+  }
+  if (message?.target === "background" && message.type === MESSAGE.YOMICHI_RECORD_READING) {
+    recordReading(message.payload, sender, batchManager).then(sendResponse, () => sendResponse(false));
+    return true;
+  }
+  if (message?.target === "background" && message.type === MESSAGE.CHECK_SITE_ACCESS) {
+    hasSiteAccess(hostOf(sender.url)).then(sendResponse, () => sendResponse(false));
+    return true;
+  }
+  if (message?.target === "background" && message.type === MESSAGE.SET_SITE_FEATURE) {
+    if (!isExtensionOwnUrl(sender.url)) return false;
+    const { host, feature, value } = message.payload || {};
+    setSiteFeature(host, feature, value).then(ok => sendResponse({ ok }), () => sendResponse({ ok: false }));
+    return true;
+  }
   if (message?.target === "background" && message.type === MESSAGE.TRANSLATE_FETCH) {
     const trace = message.payload?.googleDiagnostics ? { stage: "validation" } : null;
     handleTranslateFetch(message.payload, trace)

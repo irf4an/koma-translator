@@ -13,6 +13,7 @@ export function inferDefaultTargetLang() {
 export const LOCAL_ONLY_KEYS = new Set([
   PREFERENCE_KEY.BYOK_GLOSSARY,
   PREFERENCE_KEY.CUSTOM_SITES,
+  PREFERENCE_KEY.SITE_FEATURES,
 ]);
 
 export async function getSettings(allKeys = Object.keys(DEFAULT_VALUE)) {

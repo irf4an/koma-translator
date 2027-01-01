@@ -1438,6 +1438,7 @@ export function createSideDrawer(
     onToChange,
   );
   let currentViewMode = "translated";
+  let liveEnabled = true;
   const viewField = makeSelectField(
     "drawerView",
     "original",
@@ -1676,7 +1677,13 @@ export function createSideDrawer(
   return {
     setTheme,
     setOfflineState,
-    sync(nextSettings, viewMode) {
+    sync(nextSettings, viewMode, live = liveEnabled) {
+      if (liveEnabled !== live) {
+        liveEnabled = live;
+        sizeWrap.hidden = !live;
+        if (report) report.panel.hidden = !live;
+        viewField.title.textContent = t(live ? "drawerView" : "downloadEdition");
+      }
       if (nextSettings) {
         toField.select.value = nextSettings[PREFERENCE_KEY.TO_LANG];
         syncSliderDisplay(nextSettings[PREFERENCE_KEY.FONT_SIZE]);
@@ -1687,7 +1694,7 @@ export function createSideDrawer(
     refreshLabels() {
       report?.refresh();
       toField.title.textContent = t("drawerTo");
-      viewField.title.textContent = t("drawerView");
+      viewField.title.textContent = t(liveEnabled ? "drawerView" : "downloadEdition");
       viewField.select.options[0].textContent = t("viewTranslated");
       viewField.select.options[1].textContent = t("viewOriginal");
       sizeLabel.textContent = t("fontSize");

@@ -278,7 +278,7 @@ function readAttr(node, name) {
   return "";
 }
 
-function isPlaceholderImageUrl(raw) {
+export function isPlaceholderImageUrl(raw) {
   const value = String(raw || "").trim();
   if (!value || value === "#" || value === "about:blank") return true;
   if (/^javascript:/i.test(value)) return true;
@@ -1436,7 +1436,9 @@ async function createCoverThumbnailFromSource(baseSource) {
   }
 }
 
-function readPageMetadataFromDom() {
+// Read only the chapter header. The online tracker also needs the individual
+// sources so it can reject a previous chapter's title during SPA navigation.
+export function readChapterMetadataInputs() {
   const h1 = document.querySelector("h1")?.textContent || "";
   const breadcrumbs = [];
   const crumbNodes = document.querySelectorAll(
@@ -1446,12 +1448,16 @@ function readPageMetadataFromDom() {
     const text = (node.textContent || "").trim();
     if (text && breadcrumbs.length < 12) breadcrumbs.push(text);
   }
-  return extractChapterMetadata({
+  return {
     titleTag: document.title || "",
     h1Text: h1,
     breadcrumbTexts: breadcrumbs,
     url: location.href,
-  });
+  };
+}
+
+function readPageMetadataFromDom() {
+  return extractChapterMetadata(readChapterMetadataInputs());
 }
 
 function deriveDrawerOfflineState(res, { isDownloading = false, error = "", mode = "translated" } = {}) {

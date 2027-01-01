@@ -4,6 +4,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { DEFAULT_VALUE, PREFERENCE_KEY } from "../src/shared/consts.js";
+import { resolveSiteFeatures } from "../src/shared/site-features.js";
+import { setSiteFeature } from "../src/background/site-features.js";
 import { setUiLang, t } from "../src/shared/i18n.js";
 import { DEFAULT_UI_THEME, UI_THEMES, normalizeUiTheme } from "../src/shared/ui-theme.js";
 import { currentComicSite } from "../src/shared/sites-hub.js";
@@ -298,6 +300,43 @@ function createChromeMock(initialSync = {}, initialLocal = {}) {
   const finalList = await getAllowList();
   assert.ok(finalList.includes("site-a.com"), `Expected site-a.com in ${JSON.stringify(finalList)}`);
   assert.ok(finalList.includes("site-b.com"), `Expected site-b.com in ${JSON.stringify(finalList)}`);
+}
+
+// Per-site translation and Yomichi are local, independent and permission gated.
+{
+  const host = "mangafire.to";
+  const custom = "reader.example";
+  const env = createChromeMock({}, { customSites: [{ host: custom }] });
+  globalThis.chrome = env.mock;
+  let permission = true;
+  chrome.permissions = { contains: async () => permission };
+  const features = async (name = host) => resolveSiteFeatures(name, await getSettings(), permission);
+  const inactive = { available: false, translation: false, yomichi: false };
+  assert.ok(LOCAL_ONLY_KEYS.has(PREFERENCE_KEY.SITE_FEATURES));
+  assert.deepEqual(await features(), { available: true, translation: true, yomichi: false });
+  assert.equal(await setSiteFeature("unregistered.example", "translation", true), false);
+  assert.equal(await setSiteFeature(host, "unknown", false), false);
+  await Promise.all([
+    setSiteFeature("www.MangaFire.to", "translation", false),
+    setSiteFeature(host, "yomichi", true),
+    setSiteFeature(custom, "yomichi", true),
+  ]);
+  assert.equal(env.syncStore.siteFeatures, undefined);
+  await prepareSiteOpen(BUILTIN_SITES.find(s => s.host === host));
+  await setSettings({ fromLang: "ko", toLang: "id" });
+  assert.deepEqual(await features("www.mangafire.to"), { available: true, translation: false, yomichi: true });
+  assert.deepEqual(await features("mangadex.org"), { available: true, translation: true, yomichi: false });
+  assert.deepEqual(await features(custom), { available: true, translation: true, yomichi: true });
+  await setSiteFeature(host, "translation");
+  assert.deepEqual(await features(), { available: true, translation: true, yomichi: true });
+  await Promise.all([setSiteFeature(host, "yomichi", false), setSiteFeature(host, "translation")]);
+  assert.deepEqual(await features(), { available: true, translation: false, yomichi: false });
+  permission = false;
+  assert.deepEqual(await features(custom), inactive);
+  assert.equal(await setSiteFeature(custom, "translation"), false);
+  permission = true;
+  await setSettings({ customSites: [] });
+  assert.deepEqual(await features(custom), inactive);
 }
 
 // 6. resolveNextFromLang & prepareSiteOpen behavior.
@@ -649,6 +688,10 @@ function createChromeMock(initialSync = {}, initialLocal = {}) {
     assert.equal(globalThis.document.documentElement.dataset.mtTheme, "matcha");
     const rows = findAll(root, (n) => n.className === "site-row");
     assert.equal(rows.length, BUILTIN_SITES.length, "all built-in comic sites must render as clean rows");
+    const capabilities = findAll(root, n => n.className === "site-monitor");
+    assert.equal(capabilities.length, rows.length);
+    for (const label of ["Cek otomatis","Saat dikunjungi","Hanya chapter berikutnya","Belum terverifikasi"])
+      assert.ok(capabilities.some(node => node.textContent === label), label);
     assert.equal(findAll(root, (n) => n.className === "status-on").length, 0, "rows must not show ON pills");
     const heading = findAll(root, (n) => n.tagName === "H1")[0];
     assert.equal(heading.textContent, "Situs Komik", "systemLanguage update must translate header to Indonesian");
@@ -780,4 +823,43 @@ function createChromeMock(initialSync = {}, initialLocal = {}) {
   assert.ok(overlaySrc.includes("background: transparent !important;"), "overlay layer must stay transparent");
 }
 
-console.log("PASS sites catalog, storage, and sidepanel contract unit tests");
+// Exercise the registered shortcut and context-menu listeners with the real writer.
+{
+  const host = "mangafire.to";
+  const tab = { id: 1, url: "https://mangafire.to/read/example" };
+  const env = createChromeMock({}, { siteFeatures: { [host]: { yomichi: true } } });
+  globalThis.chrome = env.mock;
+  const event = { addListener() {} };
+  let command, click, grant, added, permission = true;
+  chrome.alarms = { onAlarm: event };
+  chrome.runtime = { onStartup: event, onInstalled: event, onMessage: event, onConnect: event };
+  chrome.storage.onChanged = event;
+  chrome.contextMenus = { onClicked: { addListener(fn) { click = fn; } } };
+  chrome.commands = { onCommand: { addListener(fn) { command = fn; } } };
+  chrome.permissions = {
+    contains: async () => permission,
+    onAdded: { addListener(fn) { grant = fn; } },
+  };
+  chrome.tabs = {
+    onActivated: event, onUpdated: event, query: async () => [{ ...tab, status: "complete" }],
+    sendMessage: async () => null,
+  };
+  chrome.scripting = { executeScript: async details => { added = details; } };
+  await import("../src/background/main.js");
+  const current = () => env.localStore.siteFeatures[host];
+  await command("toggle-translation", tab);
+  assert.deepEqual(current(), { translation: false, yomichi: true });
+  await click({ menuItemId: "mt-toggle-site" }, tab);
+  assert.deepEqual(current(), { translation: true, yomichi: true });
+  permission = false;
+  await command("toggle-translation", tab);
+  assert.deepEqual(current(), { translation: true, yomichi: true });
+  permission = true;
+  await click({ menuItemId: "mt-toggle-site" }, { ...tab, url: "https://unregistered.example/" });
+  assert.deepEqual(Object.keys(env.localStore.siteFeatures), [host]);
+  grant({ origins: [hostToMatchPattern(host)] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(added, { target: { tabId: 1 }, files: ["dist/content.bundle.js"] });
+}
+
+console.log("PASS sites catalog, storage, per-site activation, shortcuts, and sidepanel contracts");

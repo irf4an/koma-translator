@@ -9,6 +9,7 @@ import {
 } from "../shared/consts.js";
 import { hostOf, getSettings, setSettings } from "../shared/storage.js";
 import { isKnownComicHost } from "../shared/sites.js";
+import { resolveSiteFeatures } from "../shared/site-features.js";
 import { glossaryFingerprint } from "../shared/glossary.js";
 import { setUiLang, t } from "../shared/i18n.js";
 import {
@@ -46,6 +47,8 @@ import { createLiveGoogleWindow, createLiveImageWindow, prefetchExclusion, proxy
 import { createLiveLlmPipeline } from "./live-google-pipeline.js";
 import { createLiveLlmPacing } from "./live-llm-pacing.js";
 import { createChapterDownloader } from "./chapter-downloader.js";
+import { createYomichiTracker } from "./yomichi-tracker.js";
+import { createPositionTracker } from "./yomichi-position.js";
 import { createBatchDrawer } from "./batch-drawer.js";
 import { createLiveProfile } from "./live-profile.js";
 import { createRecovery } from "./live-google-recovery.js";
@@ -63,6 +66,8 @@ const GOOGLE_COOLDOWN_START_GAP_MS = 1_000;
 const BACKGROUND_PACE_LLM_MS = 350;
 
 const state = {
+  available: false,
+  yomichi: false,
   active: false,
   settings: null,
   root: null,
@@ -188,6 +193,14 @@ async function writeCache(key, value) {
   }
 }
 
+const positionTracker = createPositionTracker(() => state.batchWorkerActive || state.downloader?.isDownloading() ||
+  state.batchDrawer?.isScanning?.());
+const yomichi = createYomichiTracker({
+  position: positionTracker,
+  theme: () => state.settings?.[PREFERENCE_KEY.UI_THEME],
+  isDownloading: () => state.batchWorkerActive || state.downloader?.isDownloading() || state.batchDrawer?.isScanning?.(),
+});
+
 function abortActiveChapterDownload() {
   state.downloader?.cancelDownload({ discard: false });
 }
@@ -215,8 +228,9 @@ function ensureDownloader() {
 }
 
 async function ensureBatchDrawer() {
-  if (state.batchWorkerActive) return;
+  if (!state.available || state.batchWorkerActive) return;
   if (!state.settings) state.settings = await getSettings();
+  if (!state.available || state.batchWorkerActive) return;
   setUiLang(state.settings[PREFERENCE_KEY.SYSTEM_LANGUAGE]);
   injectStyles();
   state.root = ensureRoot();
@@ -244,7 +258,7 @@ async function ensureBatchDrawer() {
 }
 
 function maybeShowBatchDrawerForCurrentPage() {
-  if (!state.active || state.batchWorkerActive) {
+  if (!state.available || state.batchWorkerActive) {
     state.batchDrawer?.hide();
     return;
   }
@@ -261,30 +275,26 @@ function maybeShowBatchDrawerForCurrentPage() {
   const checkHref = location.href;
   state.batchCheckTimer = setTimeout(() => {
     state.batchCheckTimer = null;
-    if (!state.active || state.batchWorkerActive || location.href !== checkHref) return;
+    if (!state.available || state.batchWorkerActive || location.href !== checkHref) return;
     if (classifyPageUrl(location.href) !== "reader" && hasScrapableSeriesChapters(document, location.href)) {
       void ensureBatchDrawer();
     }
   }, 850);
 }
 
-async function ensureReady() {
+// Download controls remain available even when the live translator is off.
+function ensureReaderTools() {
   if (state.batchWorkerActive) return;
   state.batchDrawer?.hide();
-  if (state.settings && state.root && state.badge && state.drawer) {
-    state.drawer?.show();
-    state.drawer?.sync(state.settings, state.viewMode);
-    state.downloader?.refreshStatus();
-    return;
+  if (!state.root || !state.drawer) {
+    setUiLang(state.settings[PREFERENCE_KEY.SYSTEM_LANGUAGE]);
+    injectStyles();
+    state.root = ensureRoot();
+    setTheme(state.root);
+    applyFontSettings(state.root, state.settings);
   }
-  state.settings = await getSettings();
-  pruneCache();
-  setUiLang(state.settings[PREFERENCE_KEY.SYSTEM_LANGUAGE]);
-  injectStyles();
-  state.root = ensureRoot();
-  setTheme(state.root);
-  applyFontSettings(state.root, state.settings);
-  if (!state.badge) {
+  if (state.active && !state.badge) {
+    pruneCache();
     state.badge = createBadge(state.root);
     state.badge.show({
       status: STATUS.IDLE,
@@ -292,15 +302,21 @@ async function ensureReady() {
       action: { label: t("translate"), onClick: runAll },
     });
   }
-  const downloader = ensureDownloader();
   if (!state.drawer) {
+    const downloader = ensureDownloader();
+    const download = resume => {
+      yomichi.skipDownload();
+      return downloader.startDownload({ resume });
+    };
     state.drawer = createSideDrawer(state.root, state.settings, {
       liveProfile,
       onToChange: (value) => setSettings({ [PREFERENCE_KEY.TO_LANG]: value }),
       onViewChange: (mode) => {
         state.viewMode = normalizeChapterMode(mode);
-        liveProfile.viewport.setEnabled(state.viewMode === "translated");
-        applyViewMode(state.viewMode);
+        if (state.active) {
+          liveProfile.viewport.setEnabled(state.viewMode === "translated");
+          applyViewMode(state.viewMode);
+        }
         state.drawer?.sync(state.settings, state.viewMode);
         state.downloader?.refreshStatus();
       },
@@ -309,20 +325,18 @@ async function ensureReady() {
         if (state.settings) state.settings[PREFERENCE_KEY.FONT_SIZE] = nextSize;
         if (state.root) applyFontSettings(state.root, state.settings);
       },
-      onOfflineDownload: () => downloader.startDownload({ resume: false }),
+      onOfflineDownload: () => download(false),
       onOfflineCancel: () => downloader.cancelDownload(),
-      onOfflineResume: () => downloader.startDownload({ resume: true }),
+      onOfflineResume: () => download(true),
       onOfflineRead: () => downloader.openReader(),
       onOfflineExportCbz: () => downloader.exportCbz(),
       onOfflineClear: () => downloader.clearChapter(),
       onOpenLibrary: () => downloader.openLibrary(state.viewMode),
     });
-    downloader.refreshStatus();
-  } else {
-    state.drawer.show();
-    state.drawer.sync(state.settings, state.viewMode);
-    downloader.refreshStatus();
   }
+  state.drawer.show();
+  state.drawer.sync(state.settings, state.viewMode, state.active);
+  state.downloader?.refreshStatus();
 }
 
 function isRateLimitError(error) {
@@ -331,7 +345,7 @@ function isRateLimitError(error) {
 }
 
 function showFailureStatus(error) {
-  if (!state.badge) return;
+  if (!state.active || !state.badge) return;
   const msg = String(error?.message || error || "");
   const isLlmMode = state.settings?.[PREFERENCE_KEY.ENGINE_MODE] === "byok";
   if (isRateLimitError(error) && !isLlmMode) {
@@ -365,7 +379,7 @@ function paceDelay(ms, signal) {
 }
 
 function setStatus(status, count = 0, detail = "") {
-  if (!state.badge) return;
+  if (!state.active || !state.badge) return;
   state.badge.show({
     status,
     text: statusText(status, count),
@@ -408,9 +422,8 @@ function pruneDetachedOverlays() {
   }
 }
 
-function enterStandby() {
+function resetLiveTranslation() {
   liveProfile.viewport.disconnect();
-  abortActiveChapterDownload();
   state.abort?.abort();
   state.abort = null;
   clearTimeout(state.retryTimer);
@@ -426,8 +439,13 @@ function enterStandby() {
   state.pendingCount = 0;
   state.chapterContext = [];
   state.badge?.hide();
+}
+
+function enterStandby() {
+  abortActiveChapterDownload();
+  resetLiveTranslation();
   state.drawer?.hide();
-  if (state.active && !state.batchWorkerActive) {
+  if (state.available && !state.batchWorkerActive) {
     maybeShowBatchDrawerForCurrentPage();
   } else {
     state.batchDrawer?.hide();
@@ -501,6 +519,7 @@ function handleRouteChangeIfNeeded() {
   if (state.batchWorkerActive || state.batchDrawer?.isScanning?.()) return false;
   if (normalizeChapterId(location.href) === normalizeChapterId(state.lastHref)) return false;
   state.lastHref = location.href;
+  yomichi.navigate();
   liveProfile.reset();
   clearTimeout(state.batchCheckTimer);
   state.batchCheckTimer = null;
@@ -532,6 +551,8 @@ function handleRouteChangeIfNeeded() {
 }
 
 async function retranslateTarget(target) {
+  if (!state.active || state.batchWorkerActive) return;
+  const previous = state.abort;
   if (state.settings?.[PREFERENCE_KEY.ENGINE_MODE] === "local" && state.active &&
       (googleWait() || googleWindow?.recovery.waiting())) {
     if (!state.abort || state.abort.signal.aborted) state.abort = new AbortController();
@@ -543,6 +564,7 @@ async function retranslateTarget(target) {
   try {
     await handleTarget(target, { force: true });
   } catch (error) {
+    if (!state.active || previous?.signal.aborted) return;
     console.warn("[manga-translator] retranslate failed:", error);
     if (state.active && state.settings?.[PREFERENCE_KEY.ENGINE_MODE] === "local" &&
         isRateLimitError(error) && googleWait() && state.abort && !state.abort.signal.aborted) {
@@ -730,7 +752,7 @@ async function prepareLiveOcr(images, keyForSize, options, isOpen, byok = false)
       const ocr = await requestLiveOcr({ dataUrl, width, height }, options, res => { trace = res?.liveTiming; });
       if (!Array.isArray(ocr?.bubbles)) throw new Error("Invalid lookahead result");
       // Claim the progressive job once, even if this page is later discarded.
-      const refinement = ocr.inpaintJobId ? requestLiveRefinement(ocr.inpaintJobId).catch(() => null) : null;
+      const refinement = ocr.inpaintJobId && images.active() ? requestLiveRefinement(ocr.inpaintJobId).catch(() => null) : null;
       if (byok) images.pipeline.track(refinement);
       return { ocr, refinement, trace };
     },
@@ -757,6 +779,9 @@ function serialLiveGoogle(signal, translate) {
 
 async function handleTarget(target, { force = false, background = false, role = "manual", selected, google, llm, llmPace, index, next, exclusion, ambiguous, llmNeighbour } = {}) {
   const images = google || llm;
+  const signal = state.abort?.signal;
+  const cancelled = () => !state.active || state.batchWorkerActive || signal?.aborted;
+  if (cancelled()) return;
   const { settings } = state;
   const from = settings[PREFERENCE_KEY.FROM_LANG];
   const to = settings[PREFERENCE_KEY.TO_LANG];
@@ -779,6 +804,7 @@ async function handleTarget(target, { force = false, background = false, role = 
 
   const run = async () => {
     const canvas = await elementToCanvas(target);
+    if (cancelled()) return page.finish("cancelled");
     failureSource = "page";
     if (Math.max(canvas.width, canvas.height) < MIN_LENGTH_OF_IMAGE && canvas.width < minSide) {
       page.finish("small");
@@ -808,6 +834,7 @@ async function handleTarget(target, { force = false, background = false, role = 
     page.mark("cache");
     if (force && key) await removeCache(key);
     const cached = !force && key ? await readCache(key) : null;
+    if (cancelled()) return page.finish("cancelled");
     if (images && (!images.active() || !target.el.isConnected || targetSignature(target) !== sig)) {
       images.skip(target, index, "cleared");
       page.finish("stale");
@@ -926,6 +953,7 @@ async function handleTarget(target, { force = false, background = false, role = 
         if (pipeline && !prepared) offerNext();
         ocr = await request;
       }
+      if (cancelled()) return page.finish("cancelled");
       if (!reused) page.recognized(ocr);
 
       if (!ocr.bubbles.length) {
@@ -957,8 +985,7 @@ async function handleTarget(target, { force = false, background = false, role = 
       if (useLlm) {
         // Speculative jobs were claimed and tracked as soon as OCR completed.
         if (!ahead?.refinement) (llm || llmWindow)?.pipeline.track(refinePromise);
-        const signal = llm?.signal || state.abort?.signal;
-        const stale = () => (llm && !llm.active()) || !target.el.isConnected || targetSignature(target) !== sig;
+        const stale = () => cancelled() || (llm && !llm.active()) || !target.el.isConnected || targetSignature(target) !== sig;
         if (stale()) {
           page.finish("stale");
           return;
@@ -991,9 +1018,9 @@ async function handleTarget(target, { force = false, background = false, role = 
           return;
         }
       } else {
-        const signal = google?.signal || state.abort?.signal;
         page.mark("gate");
         translated = await serialLiveGoogle(signal, () => {
+          if (cancelled()) return null;
           if (google && (!google.active() || !target.el.isConnected || targetSignature(target) !== sig)) return null;
           if (google?.recovery.defer(target.el, sig, false)) {
             page.finish("deferred");
@@ -1005,7 +1032,7 @@ async function handleTarget(target, { force = false, background = false, role = 
             ? pipeline.during(translation, isOpen => prepareLiveOcr(google, keyForSize, options, isOpen), page.pipeline)
             : translation;
         });
-        if (!translated) {
+        if (!translated || cancelled()) {
           page.finish("stale");
           return;
         }
@@ -1040,6 +1067,7 @@ async function handleTarget(target, { force = false, background = false, role = 
       if (refinePromise) {
         refineTask = refinePromise
           .then(async (refinedUrl) => {
+            if (cancelled()) return null;
             const finalUrl = refinedUrl || inpaintDataUrl;
             if (refinedUrl && target.el.isConnected && location.href === expectedHref) {
               const cur = state.overlays.get(target.el);
@@ -1047,7 +1075,7 @@ async function handleTarget(target, { force = false, background = false, role = 
                 if (await cur.upgradeInpaint?.(refinedUrl)) page.upgraded();
               }
             }
-            if (key && (!finalUrl || finalUrl.length < 500_000)) {
+            if (!cancelled() && key && (!finalUrl || finalUrl.length < 500_000)) {
               writeCache(key, { entries: translated, inpaintDataUrl: finalUrl, sourceWidth, sourceHeight });
             }
             return finalUrl;
@@ -1072,10 +1100,11 @@ async function handleTarget(target, { force = false, background = false, role = 
       });
       page.finish("translated");
     } finally {
-      state.pendingCount = Math.max(0, state.pendingCount - 1);
-      pruneDetachedOverlays();
-      const translatedCount = liveTranslatedCount();
-      if (!state.pendingCount) setStatus(STATUS.DONE, translatedCount);
+      if (!cancelled()) {
+        state.pendingCount = Math.max(0, state.pendingCount - 1);
+        pruneDetachedOverlays();
+        if (!state.pendingCount) setStatus(STATUS.DONE, liveTranslatedCount());
+      }
     }
   };
 
@@ -1084,6 +1113,7 @@ async function handleTarget(target, { force = false, background = false, role = 
   try {
     return await task;
   } catch (error) {
+    if (cancelled()) return page.finish("cancelled");
     if (error?.name !== "AbortError") images?.pause(isRateLimitError(error), failureSource);
     page.finish(error?.name === "AbortError" ? "cancelled" : isRateLimitError(error) ? "limited" : "failed");
     if (google && failureSource === "translation" && error?.name !== "AbortError") {
@@ -1097,8 +1127,10 @@ async function handleTarget(target, { force = false, background = false, role = 
     }
     throw error;
   } finally {
-    state.inFlight.delete(target.el);
-    state.inFlightPromises.delete(target.el);
+    if (state.inFlightPromises.get(target.el) === task) {
+      state.inFlight.delete(target.el);
+      state.inFlightPromises.delete(target.el);
+    }
   }
 }
 
@@ -1450,18 +1482,7 @@ async function pumpWindow() {
     else if (state.settings?.[PREFERENCE_KEY.ENGINE_MODE] === "byok") llmWindow?.pipeline.probe();
     return;
   }
-  await ensureReady();
-  // Two viewport notifications can both reach ensureReady before the
-  // first one claims the reader. Keep a single owner for each image slot.
-  if (["local", "byok"].includes(state.settings?.[PREFERENCE_KEY.ENGINE_MODE])) {
-    if (!state.active || state.batchWorkerActive) return;
-    if (state.pumping) {
-      state.repumpRequested = true;
-      if (state.settings[PREFERENCE_KEY.ENGINE_MODE] === "local") googleWindow?.pipeline.probe();
-      else llmWindow?.pipeline.probe();
-      return;
-    }
-  }
+  ensureReaderTools();
   if (!state.abort || state.abort.signal.aborted) {
     state.abort = new AbortController();
   }
@@ -1472,7 +1493,7 @@ async function pumpWindow() {
   let llm;
 
   try {
-    while (state.active && !state.abort.signal.aborted) {
+    while (state.active && state.abort && !state.abort.signal.aborted) {
       if (handleRouteChangeIfNeeded()) {
         if (classifyPageUrl(location.href) === "non_reader") {
           enterStandby();
@@ -1543,82 +1564,58 @@ async function pumpWindow() {
   }
 }
 
-async function isSiteTranslationEnabled(host, settings) {
-  if (!host) return false;
-  const activeSettings = settings || state.settings || (await getSettings());
-  return isKnownComicHost(host, activeSettings?.[PREFERENCE_KEY.CUSTOM_SITES]);
-}
-
 async function runAll() {
-  await startObserving();
-  if (!state.active) {
-    const host = hostOf(location.href);
-    const allowed = host ? await isSiteTranslationEnabled(host) : false;
-    if (!allowed) {
-      log("site not enabled:", host);
-      return;
-    }
-    state.active = true;
-  }
+  if (!state.active || state.batchWorkerActive) return;
   if (classifyPageUrl(location.href) === "non_reader") {
     enterStandby();
     return;
   }
-  if (state.abort) state.abort.abort();
-  state.abort = new AbortController();
-  clearTimeout(state.retryTimer);
-  state.retryTimer = null;
-
-  // Clear overlays on manual Re-translate so the visible window + lookahead re-runs fresh.
-  for (const [el, entry] of state.overlays) {
-    entry.hideTooltip?.();
-    entry.layerHandle?.destroy();
-    el.removeAttribute("data-mt-owner");
-  }
-  state.overlays.clear();
-  state.chapterContext = [];
+  resetLiveTranslation();
   await pumpWindow();
 }
 
+let siteRevision = 0;
+
 async function stopAll() {
-  liveProfile.viewport.disconnect();
+  siteRevision++;
+  yomichi.stop();
+  state.available = false;
+  state.yomichi = false;
   state.active = false;
+  state.stopObserver?.();
+  state.stopObserver = null;
   state.batchWorkerActive = false;
   clearTimeout(state.batchCheckTimer);
   state.batchCheckTimer = null;
   abortActiveChapterDownload();
-  state.abort?.abort();
-  state.abort = null;
-  clearTimeout(state.retryTimer);
-  state.retryTimer = null;
-  for (const [el, entry] of state.overlays) {
-    entry.hideTooltip?.();
-    entry.layerHandle?.destroy();
-    el.removeAttribute("data-mt-owner");
-  }
-  state.overlays.clear();
-  state.inFlight.clear();
-  state.inFlightPromises.clear();
-  state.pendingCount = 0;
-  state.chapterContext = [];
-  state.badge?.hide();
+  resetLiveTranslation();
   state.drawer?.hide();
   state.batchDrawer?.hide();
 }
 
-async function startObserving() {
+function updateReaderPage() {
+  if (state.active) return pumpWindow();
+  if (!state.available || state.batchWorkerActive) return;
+  handleRouteChangeIfNeeded();
+  if (shouldTranslatePage(location.href)) {
+    ensureReaderTools();
+  } else {
+    state.drawer?.hide();
+    maybeShowBatchDrawerForCurrentPage();
+  }
+}
+
+function startObserving() {
   if (state.stopObserver) return;
   const onNavOrViewport = () => {
-    if (!state.active || state.batchWorkerActive || state.batchDrawer?.isScanning?.()) return;
-    handleRouteChangeIfNeeded();
-    pruneDetachedOverlays();
-    pumpWindow();
+    if (!state.available || state.batchWorkerActive || state.batchDrawer?.isScanning?.()) return;
+    if (state.active || normalizeChapterId(location.href) !== normalizeChapterId(state.lastHref)) updateReaderPage();
   };
-  const stopViewport = observeViewportChanges(onNavOrViewport);
+  const stopViewport = state.active ? observeViewportChanges(onNavOrViewport) : null;
   // Catch SPA history.pushState / replaceState navigations even if DOM settled before URL changed.
   const hrefPoll = setInterval(() => {
     if (
-      state.active &&
+      state.available &&
       !state.batchWorkerActive &&
       !state.batchDrawer?.isScanning?.() &&
       normalizeChapterId(location.href) !== normalizeChapterId(state.lastHref)
@@ -1629,31 +1626,82 @@ async function startObserving() {
   window.addEventListener("popstate", onNavOrViewport);
   window.addEventListener("hashchange", onNavOrViewport);
   state.stopObserver = () => {
-    stopViewport();
+    stopViewport?.();
     clearInterval(hrefPoll);
     window.removeEventListener("popstate", onNavOrViewport);
     window.removeEventListener("hashchange", onNavOrViewport);
   };
 }
 
-async function boot() {
-  const host = hostOf(location.href);
-  if (!host) return;
-  const settings = await getSettings();
-  if (!(await isSiteTranslationEnabled(host, settings))) return;
-  state.active = true;
-  await startObserving();
-  await pumpWindow();
+function applySiteFeatures(host, settings, access) {
+  const features = resolveSiteFeatures(host, settings, access);
+  if (!features.available) return stopAll();
+  if (state.batchWorkerActive) return;
+  state.settings = settings;
+  setUiLang(settings[PREFERENCE_KEY.SYSTEM_LANGUAGE]);
+  state.yomichi = features.yomichi;
+  if (state.yomichi) yomichi.start();
+  else yomichi.stop();
+  if (state.available && state.active === features.translation) return;
+  state.available = true;
+  state.active = features.translation;
+  state.stopObserver?.();
+  state.stopObserver = null;
+  if (!state.active) resetLiveTranslation();
+  state.viewMode = state.active ? "translated" : "original";
+  liveProfile.viewport.setEnabled(state.active);
+  startObserving();
+  return updateReaderPage();
 }
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+async function refreshSiteFeatures() {
+  const revision = ++siteRevision;
+  const host = hostOf(location.href);
+  if (!host) return;
+  const access = await chrome.runtime.sendMessage({ target: "background", type: MESSAGE.CHECK_SITE_ACCESS }).catch(() => false);
+  if (revision !== siteRevision) return;
+  if (!access) return stopAll();
+  const settings = await getSettings();
+  if (revision !== siteRevision) return;
+  if (!isKnownComicHost(host, settings[PREFERENCE_KEY.CUSTOM_SITES])) return stopAll();
+  return applySiteFeatures(host, settings, access);
+}
+
+function handleContentMessage(message, _sender, sendResponse) {
   if (message?.target !== "content") return false;
-  if (message.type === MESSAGE.TOGGLE_SITE) {
-    stopAll().then(() => sendResponse({ ok: true, active: false }));
+  if (message.type === MESSAGE.YOMICHI_SCAN_LIST || message.type === MESSAGE.YOMICHI_TEACH) {
+    const { url, version } = message.payload ?? {};
+    const teach = message.type === MESSAGE.YOMICHI_TEACH;
+    if (_sender.id !== chrome.runtime.id || _sender.tab || window !== window.top ||
+        chrome.extension.inIncognitoContext || !state.available || !state.yomichi ||
+        state.batchWorkerActive || state.downloader?.isDownloading() || state.batchDrawer?.isScanning?.() ||
+        url !== location.href || (teach ? _sender.url !== chrome.runtime.getURL("src/popup/popup.html") :
+          !Number.isSafeInteger(version))) {
+      sendResponse({ status: "unavailable", version });
+      return false;
+    }
+    if (teach) yomichi.teach(url, message.payload.forget).then(ok => sendResponse({ ok }), () => sendResponse({ ok: false }));
+    else yomichi.scan(url).then(scan => sendResponse({ ...scan, version }),
+      () => sendResponse({ status: "unavailable", version }));
     return true;
   }
+  if (message.type === MESSAGE.YOMICHI_CONFIRM_READING) {
+    sendResponse(yomichi.confirm(message.payload));
+    return false;
+  }
+  if (message.type === MESSAGE.YOMICHI_POSITION) {
+    sendResponse(positionTracker.verify(message.payload));
+    return false;
+  }
+  if (message.type === MESSAGE.SITE_ACCESS_CHANGED) {
+    void refreshSiteFeatures();
+    sendResponse({ ok: true });
+    return false;
+  }
   if (message.type === MESSAGE.GET_STATE) {
-    sendResponse({ ok: true, active: state.active, overlays: state.overlays.size });
+    const reading = yomichi.current();
+    sendResponse({ ok: true, active: state.active, yomichi: state.yomichi, overlays: state.overlays.size,
+      ...(reading && { reading }) });
     return false;
   }
   if (message.type === MESSAGE.CANCEL_ALL) {
@@ -1674,6 +1722,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     sendResponse({ ok: true, accepted: true });
 
     state.batchWorkerActive = true;
+    state.yomichi = false;
+    yomichi.stop();
     liveProfile.viewport.disconnect();
     state.abort?.abort();
     clearTimeout(state.retryTimer);
@@ -1762,9 +1812,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return false;
   }
   return false;
-});
+}
 
-chrome.storage.onChanged.addListener(async (changes, area) => {
+async function handleSettingsChange(changes, area) {
   if (changes[PREFERENCE_KEY.TO_LANG]) {
     if (state.batchWorkerActive) return;
     const code = changes[PREFERENCE_KEY.TO_LANG].newValue || (await getSettings())[PREFERENCE_KEY.TO_LANG];
@@ -1775,23 +1825,18 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
     }
   }
   if (area === "local") {
-    if (changes[PREFERENCE_KEY.BYOK_GLOSSARY] || changes[PREFERENCE_KEY.CUSTOM_SITES]) {
-      const fresh = await getSettings();
-      if (state.settings || changes[PREFERENCE_KEY.BYOK_GLOSSARY]) state.settings = fresh;
-      if (changes[PREFERENCE_KEY.CUSTOM_SITES]) {
-        const host = hostOf(location.href);
-        const registered = host ? await isSiteTranslationEnabled(host, fresh) : false;
-        if (!registered) {
-          await stopAll();
-          return;
-        }
-        if (!state.active) {
-          state.active = true;
-          await startObserving();
-          await pumpWindow();
-        }
-      }
+    yomichi.changed(changes);
+    if (changes[PREFERENCE_KEY.CUSTOM_SITES]) {
+      const sites = changes[PREFERENCE_KEY.CUSTOM_SITES].newValue;
+      if (!isKnownComicHost(hostOf(location.href), sites)) return stopAll();
+      return refreshSiteFeatures();
     }
+    if (changes[PREFERENCE_KEY.SITE_FEATURES] && !state.batchWorkerActive) {
+      if (!state.available) return refreshSiteFeatures();
+      state.settings[PREFERENCE_KEY.SITE_FEATURES] = changes[PREFERENCE_KEY.SITE_FEATURES].newValue;
+      void applySiteFeatures(hostOf(location.href), state.settings, true);
+    }
+    if (changes[PREFERENCE_KEY.BYOK_GLOSSARY]) state.settings = await getSettings();
     return;
   }
   if (area !== "sync") return;
@@ -1800,14 +1845,6 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
     if (state.settings) state.settings[PREFERENCE_KEY.UI_THEME] = theme;
     state.drawer?.setTheme(theme);
     state.batchDrawer?.setTheme(theme);
-  }
-  if (changes[PREFERENCE_KEY.ALLOW_LIST]) {
-    const host = hostOf(location.href);
-    const allowed = host ? await isSiteTranslationEnabled(host) : false;
-    if (!allowed && state.active) {
-      await stopAll();
-      return;
-    }
   }
   if (
     changes[PREFERENCE_KEY.TO_LANG] ||
@@ -1818,13 +1855,10 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
     changes[PREFERENCE_KEY.BYOK_TONE] ||
     changes[PREFERENCE_KEY.BUBBLES_ONLY]
   ) {
-    const host = hostOf(location.href);
-    const allowed = host ? await isSiteTranslationEnabled(host) : false;
-    state.settings = null;
-    if (!state.active || !allowed) return;
-    await stopAll();
-    state.active = true;
-    await runAll();
+    if (state.batchWorkerActive) return;
+    state.settings = await getSettings();
+    if (state.active) await runAll();
+    else state.drawer?.sync(state.settings, state.viewMode);
     return;
   }
   if (changes[PREFERENCE_KEY.BYOK_API_KEY] || changes[PREFERENCE_KEY.BYOK_BASE_URL]) {
@@ -1872,6 +1906,15 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
       }
     }
   }
-});
+}
+
+async function boot() {
+  // A site grant can coincide with Chrome injecting the registered content script.
+  if (globalThis.__komaReaderInstalled) return;
+  globalThis.__komaReaderInstalled = true;
+  chrome.runtime.onMessage.addListener(handleContentMessage);
+  chrome.storage.onChanged.addListener(handleSettingsChange);
+  await refreshSiteFeatures();
+}
 
 boot().catch((error) => log("boot failed", error));

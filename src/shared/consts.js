@@ -92,6 +92,7 @@ export const PREFERENCE_KEY = {
   BYOK_TONE: "byokTone",
   BYOK_GLOSSARY: "byokGlossary",
   CUSTOM_SITES: "customSites",
+  SITE_FEATURES: "siteFeatures",
   PINNED_SITES: "pinnedSites",
   HIDDEN_SITES: "hiddenSites",
   SHOW_SITES_SIDEBAR: "showSitesSidebar",
@@ -146,6 +147,7 @@ export const DEFAULT_VALUE = {
   [PREFERENCE_KEY.BYOK_TONE]: "casual",
   [PREFERENCE_KEY.BYOK_GLOSSARY]: "",
   [PREFERENCE_KEY.CUSTOM_SITES]: [],
+  [PREFERENCE_KEY.SITE_FEATURES]: {},
   [PREFERENCE_KEY.PINNED_SITES]: [],
   [PREFERENCE_KEY.HIDDEN_SITES]: [],
   [PREFERENCE_KEY.SHOW_SITES_SIDEBAR]: true,
@@ -207,9 +209,21 @@ export const TRANSLATION_TIMEOUT_MS = 60000;
 export const MAX_BATCH_CHARS = 900;
 export const MAX_CONTEXT_CHARS = 3200;
 export const CACHE_TTL_MS = 1000 * 60 * 60 * 24 * 7;
+export const YOMICHI_SAVE_FAILURE = "yomichiSaveFailure";
+export const YOMICHI_HISTORY_CHANGED = "koma.yomichi.historyChanged";
 
 export const MESSAGE = {
-  TOGGLE_SITE: "toggle_site",
+  SET_SITE_FEATURE: "set_site_feature",
+  CHECK_SITE_ACCESS: "check_site_access",
+  YOMICHI_ARRIVAL: "yomichi_arrival",
+  YOMICHI_FOLLOW: "yomichi_follow",
+  YOMICHI_RECORD_READING: "yomichi_record_reading",
+  YOMICHI_POSITION: "yomichi_position",
+  YOMICHI_CONFIRM_READING: "yomichi_confirm_reading",
+  YOMICHI_SCAN_LIST: "yomichi_scan_list",
+  YOMICHI_TEACH: "yomichi_teach",
+  YOMICHI_DISCOVERY: "yomichi_discovery",
+  SITE_ACCESS_CHANGED: "site_access_changed",
   TOGGLE_SITES_DRAWER: "toggle_sites_drawer",
   GET_STATE: "get_state",
   TRANSLATE_FETCH: "translate_fetch",

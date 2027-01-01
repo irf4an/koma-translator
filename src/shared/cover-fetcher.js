@@ -432,6 +432,8 @@ async function queryAniListCandidates(query, { signal } = {}) {
   `;
   const res = await fetchWithTimeout(ANILIST_GRAPHQL, {
     method: "POST",
+    credentials: "omit",
+    referrerPolicy: "no-referrer",
     signal,
     headers: {
       "Content-Type": "application/json",
@@ -439,8 +441,9 @@ async function queryAniListCandidates(query, { signal } = {}) {
     },
     body: JSON.stringify({ query: gql, variables: { search: query } }),
   });
-  if (!res.ok) return [];
+  if (!res.ok) throw new Error("AniList unavailable");
   const json = await res.json();
+  if (json.errors?.length) throw new Error("AniList unavailable");
   const rows = Array.isArray(json?.data?.Page?.media) ? json.data.Page.media : [];
   const out = [];
   for (const item of rows) {
@@ -555,12 +558,13 @@ async function queryAniListCandidates(query, { signal } = {}) {
   return out;
 }
 
-export async function searchOfficialCoverCandidates(rawTitle, { signal } = {}) {
+export async function searchOfficialCoverCandidates(rawTitle, { signal, aniListOnly = false } = {}) {
   const query = cleanTitleForCoverSearch(rawTitle);
   if (!query || query.toLowerCase() === "untitled" || query.length < 2) return [];
 
-  const aniPromise = queryAniListCandidates(query, { signal }).catch(() => []);
-  const malPromise = queryJikanMalCandidates(query, { signal, timeoutMs: 2500 }).catch(() => []);
+  const ani = queryAniListCandidates(query, { signal });
+  const aniPromise = aniListOnly ? ani : ani.catch(() => []);
+  const malPromise = aniListOnly ? [] : queryJikanMalCandidates(query, { signal, timeoutMs: 2500 }).catch(() => []);
   const [aniRes, malRes] = await Promise.all([aniPromise, malPromise]);
 
   const queryNorm = normalizeForMatch(query);

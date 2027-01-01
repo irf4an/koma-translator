@@ -10,6 +10,10 @@ const entries = [
   ["sites-rail", "src/content/sites-rail.js"],
   ["background", "src/background/main.js"],
   ["popup", "src/popup/main.js"],
+  // A separate lazy entry keeps the popup's preloaded shared chunk stable.
+  // Bun assigns both shared chunks the same popup-main.js name otherwise.
+  ["popup-yomichi", "src/popup/yomichi.js"],
+  ["popup-resume", "src/popup/yomichi-resume.js"],
   ["offscreen", "src/offscreen/ocr.js"],
   ["sidepanel", "src/sidepanel/main.js"],
   ["reader", "src/reader/main.js"],
@@ -26,7 +30,7 @@ for (const [name, entry] of entries) {
     naming: { entry: `${name}.bundle.js`, chunk: "popup-[name].js" },
     target: "browser",
     // The popup can import its settings UI on demand. Injected scripts stay self-contained.
-    format: popup ? "esm" : "iife",
+    format: name.startsWith("popup") ? "esm" : "iife",
     splitting: popup,
     minify: true,
     sourcemap: "none",

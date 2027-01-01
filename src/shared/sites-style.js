@@ -1,4 +1,4 @@
-﻿// Used in the isolated drawer shadow root and the extension side panel.
+// Used in the isolated drawer shadow root and the extension side panel.
 export const SITES_CSS = `
 *, *::before, *::after { box-sizing: border-box; }
 [hidden] { display: none !important; }
@@ -129,6 +129,12 @@ h1 { font-size: 16px; font-weight: 850; letter-spacing: -.5px; }
 .site-row[aria-current=true] { background: var(--mt-ui-selected); }
 .site-row[aria-current=true] .site-arrow { color: var(--mt-ui-accent); }
 .site-text { flex: 1; min-width: 0; }
+.site-monitor { font-size: 11px; line-height: 1.35; font-weight: 650; color: #645c61; }
+.site-monitor::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 5px;
+  border-radius: 50%; background: currentColor; vertical-align: 1px; }
+.site-monitor[data-support=automatic] { color: #12603b; }
+.site-monitor[data-support=neighbor] { color: #2457a6; }
+.site-monitor[data-support=visit] { color: #805000; }
 .site-text strong { font-size: 14px; font-weight: 750; letter-spacing: -.3px; }
 .site-text span { font-size: 11px; color: #5c5256; }
 .site-format { font-size: 11px; font-weight: 650; border: 1px solid; border-radius: 5px; padding: 2px 5px; background: var(--mt-ui-paper); }

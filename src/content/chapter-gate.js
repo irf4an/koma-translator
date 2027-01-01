@@ -56,6 +56,9 @@ export function classifyPageUrl(urlString) {
   }
 
   const rawPath = parsed.pathname || "/";
+  if (parsed.hostname === "comic.naver.com" && rawPath === "/webtoon/detail" &&
+      ["titleId", "no"].every(key => parsed.searchParams.getAll(key).length === 1 &&
+        /^\d+$/.test(parsed.searchParams.get(key)))) return "reader";
   const search = parsed.search || "";
   const strippedPath = rawPath.replace(LANG_PREFIX_RE, "") || "/";
 
