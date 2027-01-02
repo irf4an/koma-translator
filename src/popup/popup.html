@@ -27,10 +27,15 @@
 
       <p class="save-error" role="alert" data-label="popupStorageError" hidden></p>
       <main class="panel translate-panel" id="translate">
+        <button class="watch-count" type="button" hidden></button>
         <section class="languages">
           <h2>
             <span class="ico" data-icon="translate" aria-hidden="true"></span>
             <span data-label="popupTranslation">Translation</span>
+            <label class="switch">
+              <input type="checkbox" role="switch" data-feature="translation" disabled aria-label="Translate this site" />
+              <span class="slider"></span>
+            </label>
           </h2>
           <span class="sumi sumi-scan" aria-hidden="true"></span>
           <label class="field">
@@ -48,6 +53,37 @@
               <span class="engine-key" data-label="byokAddKey" hidden></span>
               <span class="ico" data-icon="sliders" aria-hidden="true"></span>
             </button>
+          </div>
+        </section>
+        <section class="yomichi">
+          <h2>
+            <span class="ico" data-icon="library" aria-hidden="true"></span>
+            Yomichi
+            <span class="local-label" data-label="historyLocal">Local</span>
+            <label class="position-setting" hidden><input type="checkbox"><span data-label="positionAuto"></span></label>
+            <label class="switch">
+              <input type="checkbox" role="switch" data-feature="yomichi" disabled aria-label="Enable Yomichi on this site" />
+              <span class="slider"></span>
+            </label>
+          </h2>
+          <span class="position-label"></span>
+          <p class="current-reading" hidden></p>
+          <div class="reading-context" aria-live="polite">
+            <button type="button" class="position-retry" data-label="positionRetry" hidden></button>
+            <strong class="reading-hint" hidden></strong>
+            <button type="button" class="resume-start" data-label="resumeStart" hidden></button>
+            <button type="button" class="teach-start resume-text" data-label="teachStart" hidden></button>
+            <button type="button" class="teach-forget resume-text" data-label="teachForget" hidden></button>
+            <span class="teach-note" role="status" hidden></span>
+            <button type="button" class="history-link">
+              <span data-label="readingHistory">Reading history</span>
+              <span aria-hidden="true">↗</span>
+            </button>
+            <p class="reading-detail" hidden>
+              <span class="reading-host"></span>
+              <span class="reading-chapter"></span>
+              <time></time>
+            </p>
           </div>
         </section>
         <button type="button" class="library-row">
@@ -70,6 +106,15 @@
           </span>
         </label>
       </main>
+      <dialog class="resume-dialog" aria-labelledby="resume-title">
+        <header>
+          <button type="button" class="resume-back" data-label="historyBack"></button>
+          <h2 id="resume-title" data-label="resumeStart"></h2>
+          <button type="button" class="resume-close" data-label="popupClose"></button>
+        </header>
+        <div class="resume-body"></div>
+        <footer><button type="button" class="resume-history" data-label="readingHistory"></button></footer>
+      </dialog>
       <nav class="tabs">
         <button type="button" class="tab is-active" data-tab="translate" aria-pressed="true">
           <span class="ico" data-icon="translate" aria-hidden="true"></span>

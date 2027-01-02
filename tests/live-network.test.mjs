@@ -9,7 +9,9 @@ let tabRemoved;
 let sent;
 const store = { get: async () => ({ byokProvider: "groq", byokApiKey: "PRIVATE", toLang: "id" }) };
 globalThis.chrome = {
+  alarms: { onAlarm: event },
   runtime: {
+    onConnect: event,
     onMessage: { addListener(fn) { dispatch = fn; } }, onStartup: event, onInstalled: event,
     getContexts: async () => [{}], getURL: path => path,
     sendMessage: async message => {

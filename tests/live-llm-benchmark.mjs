@@ -108,7 +108,7 @@ async function run(root) {
       const { injectStyles, ensureRoot } = await import("/src/content/overlay.js");
       injectStyles();
       Object.assign(state, {settings: {engineMode: "byok", fromLang: "ja", toLang: "id", aiInpainting: true},
-        active: true, root: ensureRoot(), badge: {show() {}}, drawer: {show() {}, sync() {}}});
+        available: true, active: true, root: ensureRoot(), badge: {show() {}}, drawer: {show() {}, sync() {}}});
       const imgs = [...document.querySelectorAll("main img")];
       await startObserving();
       const start = performance.now();

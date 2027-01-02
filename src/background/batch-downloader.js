@@ -114,6 +114,16 @@ export function createBatchManager({
   const closingTabIds = new Set();
   const workerKey = (id) => `koma.download.worker.${id}`;
 
+  // The tab belongs to the batch as soon as it is created, even while its
+  // document is loading. The session marker survives a service worker restart.
+  async function isWorkerTab(tabId) {
+    const owned = () => activeJob?.workerTabId === tabId || closingTabIds.has(tabId);
+    if (owned()) return true;
+    const key = workerKey(tabId);
+    const stored = await session?.get?.(key);
+    return owned() || Boolean(stored?.[key]);
+  }
+
   // The content script can outlive the MV3 service worker that opened its tab.
   async function finishWorker(tabId, payload) {
     const job = activeJob;
@@ -1100,6 +1110,7 @@ export function createBatchManager({
 
   return {
     startBatch,
+    isWorkerTab,
     cleanupOrphanWorkers,
     cancelBatch,
     getState: () => snapshotJob(activeJob),

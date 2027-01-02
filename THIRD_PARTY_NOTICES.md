@@ -3,7 +3,7 @@
 This project's own source code is licensed under `LICENSE` (PolyForm Noncommercial 1.0.0).
 The third-party models, runtimes, and fonts bundled or fetched by setup remain under their respective licenses:
 
-1. **PaddleOCR `PP-OCRv5` ONNX Models** (`vendor/models/`)
+1. **PaddleOCR `PP-OCRv5`, `PP-OCRv6 Tiny` and `PP-OCRv6 Small` ONNX Models** (`vendor/models/`)
    - Source: PaddlePaddle / `snowfluke/ppu-paddle-ocr-models`
    - License: Apache License 2.0
 

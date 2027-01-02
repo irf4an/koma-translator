@@ -174,6 +174,20 @@ export function isTargetReady(target) {
   return Boolean(target.url) && !isPlaceholderSrc(target.url);
 }
 
+// The passive reader only inspects intersecting elements. Never mark them,
+// walk the page list, request lazy images, or include Koma's own layers.
+export function isReadingPage(el) {
+  if (!el.isConnected || el.closest(".mt-root, .mt-layer, .mt-inpaint")) return false;
+  const rect = el.getBoundingClientRect();
+  if (rect.bottom <= 0 || rect.right <= 0 || rect.top >= innerHeight || rect.left >= innerWidth) return false;
+  const kind = el.tagName === "CANVAS" ? "canvas" : "img";
+  if (kind === "img" && !isVisible(el)) return false;
+  const route = classifyPageUrl(location.href);
+  if (route === "non_reader" || !isTargetReady({ kind, el })) return false;
+  return route === "reader" || hasReaderAncestor(el) ||
+    isStrongReaderRect(rect, innerWidth, { isCanvas: kind === "canvas" });
+}
+
 export function targetSignature(target) {
   if (target.kind === "img") return target.el.currentSrc || target.el.src || "";
   if (target.kind === "bg") return target.url || "";

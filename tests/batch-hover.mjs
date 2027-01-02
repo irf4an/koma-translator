@@ -24,7 +24,9 @@ try {
   await page.evaluate(async (html) => {
     window.chrome.i18n = { getUILanguage: () => "en" };
     window.chrome.runtime = { sendMessage: (_, cb) => cb({ ok: true, savedIds: [] }) };
-    window.chrome.tabs = { query: async () => [{ url: location.href }] };
+    const event = { addListener() {} };
+    window.chrome.permissions = { contains: async () => true, onAdded: event, onRemoved: event };
+    window.chrome.tabs = { query: async () => [{ url: location.href }], onActivated: event, onUpdated: event };
     const listeners = [];
     window.syncSettings = { toLang: "id" };
     window.chrome.storage = {

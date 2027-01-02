@@ -175,11 +175,18 @@ function parseInlineStyleHidden(styleText = "") {
   return /\bdisplay\s*:\s*none\b/.test(s) || /\bvisibility\s*:\s*hidden\b/.test(s);
 }
 
-function isElementHidden(el, doc) {
+export function isElementHidden(el, doc, checked) {
   let cur = el;
   const view = doc?.defaultView || (typeof window !== "undefined" ? window : null);
   let depth = 0;
   while (cur && depth < 16) {
+    // A caller may share the per-element checks within one synchronous scan.
+    // Cache only this node, not its ancestry (the traversal depth is bounded).
+    if (checked?.has(cur)) {
+      cur = cur.parentElement;
+      depth++;
+      continue;
+    }
     if (cur.hidden === true) return true;
     if (getAttr(cur, "hidden") !== "" || cur.hasAttribute?.("hidden")) return true;
     if (getAttr(cur, "aria-hidden").toLowerCase() === "true") return true;
@@ -192,6 +199,7 @@ function isElementHidden(el, doc) {
         // Ignore non-Element mocks.
       }
     }
+    checked?.add(cur);
     cur = cur.parentElement || cur.parentNode || null;
     if (cur && cur.nodeType && cur.nodeType !== 1) break;
     depth += 1;
@@ -199,10 +207,17 @@ function isElementHidden(el, doc) {
   return false;
 }
 
-function isInDecorativeOrNavContainer(el) {
+export function isInDecorativeOrNavContainer(el, stopBefore, checkedAncestors) {
   let cur = el;
   let depth = 0;
-  while (cur && depth < 14) {
+  while (cur && cur !== stopBefore && depth < 14) {
+    // Only reuse checks made in the ancestor role. The element itself
+    // has different class/id rules.
+    if (cur !== el && checkedAncestors?.has(cur)) {
+      cur = cur.parentElement;
+      depth++;
+      continue;
+    }
     const tag = String(cur.tagName || "").toUpperCase();
     if (SKIP_TAG_NAMES.has(tag)) return true;
     const role = getAttr(cur, "role").toLowerCase();
@@ -214,6 +229,7 @@ function isInDecorativeOrNavContainer(el) {
     if (cur !== el && (DECORATIVE_CONTAINER_RE.test(cls) || DECORATIVE_CONTAINER_RE.test(id))) {
       return true;
     }
+    if (cur !== el) checkedAncestors?.add(cur);
     cur = cur.parentElement || cur.parentNode || null;
     if (cur && cur.nodeType && cur.nodeType !== 1) break;
     depth += 1;

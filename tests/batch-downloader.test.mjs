@@ -873,12 +873,15 @@ for (const mode of ["translated", "original"]) {
   await original.startBatch({ sourceTabId: 12, chapters: [{ id: url, url }] });
   const final = { ...await started, final: true, ok: true, status: "complete" };
   const restarted = createBatchManager(options);
+  assert.equal(await restarted.isWorkerTab(765), true);
+  assert.equal(await restarted.isWorkerTab(12), false);
   await restarted.finishWorker(12, final);
   await restarted.finishWorker(765, { ...final, jobId: "different" });
   assert.deepEqual(removed, []);
   await restarted.finishWorker(765, final);
   await restarted.finishWorker(765, final);
   assert.deepEqual(removed, [765]);
+  assert.equal(await restarted.isWorkerTab(765), false);
   assert.deepEqual(records, {});
   original.handleTabRemoved(765);
   await original.waitForIdle();
@@ -1184,13 +1187,17 @@ for (const interveningStall of [false, true]) {
   let manager;
   let workerTabId = null;
   const updatedListeners = new Set();
+  let workerDuringLoad;
   const startedAt = Date.now();
 
   const tabsApi = {
     async create({ url }) {
       workerTabId = 901;
       // Trigger tab removal right after tab enters loading state.
-      setTimeout(() => manager.handleTabRemoved(workerTabId), 15);
+      setTimeout(async () => {
+        workerDuringLoad = await manager.isWorkerTab(workerTabId);
+        manager.handleTabRemoved(workerTabId);
+      }, 15);
       return { id: workerTabId, url, status: "loading" };
     },
     async update(id) {
@@ -1234,6 +1241,7 @@ for (const interveningStall of [false, true]) {
   const elapsedMs = Date.now() - startedAt;
 
   const st = manager.getState();
+  assert.equal(workerDuringLoad, true, "tab is a worker before BATCH_RUN_CHAPTER");
   assert.ok(elapsedMs < 1500, `Closed tab must settle immediately, took ${elapsedMs}ms`);
   assert.equal(st.status, "done");
   assert.equal(st.mode, "original");

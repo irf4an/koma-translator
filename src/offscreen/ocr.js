@@ -5,7 +5,7 @@ import { createGoogleLamaWindow } from "./google-lama-window.js";
 import { createHeadlessLookahead } from "./headless-lookahead.js";
 import { addMetric, elapsedMetric, recordOcrWork, recordRender } from "../shared/deep-profile.js";
 import { timed, splitOcr } from "../shared/batch-profile.js";
-// Offscreen document: local OCR (ONNX RT-DETR bubble detector + PaddleOCR PP-OCRv5 primary,
+// Offscreen document: local OCR (ONNX RT-DETR bubble detector + PaddleOCR primary,
 // heuristic polarity clustering & Tesseract WASM fallback).
 import { computeScaledDimensions, MESSAGE, OCR_LANG_BY_SOURCE, PREFERENCE_KEY } from "../shared/consts.js";
 import { blobToBase64 } from "../shared/chapter-db.js";
@@ -1515,7 +1515,7 @@ export async function ocrImage({
   elapsedMetric(deep, "canvas", canvasStart);
   let paddleLines = null;
   try {
-    paddleLines = await timed(timings, "lines", () => detectPageLines(canvas, width, height, deep));
+    paddleLines = await timed(timings, "lines", () => detectPageLines(canvas, width, height, { sourceLang, deep }));
   } catch {
     paddleLines = null;
   }
@@ -1617,7 +1617,8 @@ export async function ocrImage({
             lctx.drawImage(canvas, sx, sy, sw, sh, 0, 0, localDetCanvas.width, localDetCanvas.height);
             elapsedMetric(deep?.google, "crop", cropStart);
             const localLinesStart = deep && performance.now();
-            const localLines = await detectPageLines(localDetCanvas, localDetCanvas.width, localDetCanvas.height, deep, "region");
+            const localLines = await detectPageLines(localDetCanvas, localDetCanvas.width, localDetCanvas.height,
+              { sourceLang, deep, type: "region" });
             elapsedMetric(deep, "localLines", localLinesStart);
             if (localLines?.length) {
               const mappedLocal = [];
@@ -2197,7 +2198,7 @@ export async function ocrImage({
 
   // Second pass: recover any speech bubbles missed by the primary pass (e.g. narrow/small
   // 4-koma bubbles that scored below RT-DETR's 640px threshold, or irregular bubbles skipped by
-  // connected-component clustering) using unclaimed PP-OCRv5 DBNet lines (960px).
+  // connected-component clustering) using unclaimed Paddle detector lines.
   if (paddleLines?.length && claimedLines.size < paddleLines.length) {
     const fallbackClusters = buildUnclaimedPaddleClusters(
       paddleLines,

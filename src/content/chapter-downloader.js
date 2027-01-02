@@ -24,6 +24,7 @@ import { buildCbzBlob, sanitizeCbzFilename } from "../shared/cbz.js";
 import { extractPageCoverUrl } from "../shared/cover-fetcher.js";
 import { normalizeSeriesKey } from "../reader/series.js";
 import { t } from "../shared/i18n.js";
+import { readerSourceLang } from "../shared/sites.js";
 import {
   isDecorativeHref,
   isCardOrChromeMeta,
@@ -278,7 +279,7 @@ function readAttr(node, name) {
   return "";
 }
 
-function isPlaceholderImageUrl(raw) {
+export function isPlaceholderImageUrl(raw) {
   const value = String(raw || "").trim();
   if (!value || value === "#" || value === "about:blank") return true;
   if (/^javascript:/i.test(value)) return true;
@@ -1501,7 +1502,9 @@ async function createCoverThumbnailFromSource(baseSource) {
   }
 }
 
-function readPageMetadataFromDom() {
+// Read only the chapter header. The online tracker also needs the individual
+// sources so it can reject a previous chapter's title during SPA navigation.
+export function readChapterMetadataInputs() {
   const h1 = document.querySelector("h1")?.textContent || "";
   const breadcrumbs = [];
   const crumbNodes = document.querySelectorAll(
@@ -1511,12 +1514,16 @@ function readPageMetadataFromDom() {
     const text = (node.textContent || "").trim();
     if (text && breadcrumbs.length < 12) breadcrumbs.push(text);
   }
-  return extractChapterMetadata({
+  return {
     titleTag: document.title || "",
     h1Text: h1,
     breadcrumbTexts: breadcrumbs,
     url: location.href,
-  });
+  };
+}
+
+function readPageMetadataFromDom() {
+  return extractChapterMetadata(readChapterMetadataInputs());
 }
 
 function deriveDrawerOfflineState(res, { isDownloading = false, error = "", mode = "translated" } = {}) {
@@ -2069,6 +2076,7 @@ export function createChapterDownloader({
       const isOriginal = resolvedMode === "original";
       if (silentUnload && !isOriginal) profile.deep = {};
       const settings = isOriginal ? null : { ...await getSettings() };
+      if (settings) settings[PREFERENCE_KEY.FROM_LANG] = readerSourceLang(settings[PREFERENCE_KEY.FROM_LANG], location.hostname);
       if (settings && targetLanguage) settings[PREFERENCE_KEY.TO_LANG] = targetLanguage;
       const fromLang = isOriginal ? "" : settings?.[PREFERENCE_KEY.FROM_LANG] || "auto";
       const toLang = isOriginal ? "" : settings?.[PREFERENCE_KEY.TO_LANG] || "en";

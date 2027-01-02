@@ -1,6 +1,7 @@
+import { monitoringSupport } from "./yomichi-capabilities.js";
 import { MESSAGE, PREFERENCE_KEY } from "./consts.js";
 import { setSettings, hostOf } from "./storage.js";
-import { SITE_CATEGORIES, SITE_LANG_OPTIONS, buildCustomSite, filterAndSortSites, mergeSites, normalizeHostKey } from "./sites.js";
+import { SITE_CATEGORIES, SITE_LANG_OPTIONS, buildCustomSite, filterAndSortSites, matchingSiteHost, mergeSites, normalizeHostKey } from "./sites.js";
 import { t, uiLang } from "./i18n.js";
 import { createDrawerSumi } from "./sumi.js";
 import { KOMA_EMBLEM } from "./koma-emblem.js";
@@ -80,10 +81,13 @@ function formatMetaText(site) {
 export function currentComicSite(sites, host) {
   const key = normalizeHostKey(host);
   let best = null;
+  let bestLength = 0;
   for (const site of sites) {
-    const domain = normalizeHostKey(site.host);
-    if (domain && (key === domain || key.endsWith("." + domain)) &&
-        (!best || domain.length > normalizeHostKey(best.host).length)) best = site;
+    const domain = matchingSiteHost(site, key);
+    if (domain.length > bestLength) {
+      best = site;
+      bestLength = domain.length;
+    }
   }
   return best;
 }
@@ -227,6 +231,8 @@ export function createSitesHub({ root, settings, getCurrentTab, openSite, reques
   function buildSiteRow(site, current) {
     const initials = site.name.replace(/([a-z])([A-Z])/g, "$1 $2").trim().split(/\s+/)
       .map(word => Array.from(word)[0]).slice(0, 2).join("").toUpperCase();
+    const support = monitoringSupport(site.host);
+    const capability = t("watchSite_" + support);
     const link = el("a", {
       href: site.url,
       className: "site-row",
@@ -238,6 +244,8 @@ export function createSitesHub({ root, settings, getCurrentTab, openSite, reques
       el("span", { className: "site-text" }, [
         el("strong", { title: site.name }, site.name),
         el("span", { title: site.host }, site.host),
+        el("small", { className: "site-monitor", "data-support": support,
+          title: "Yomichi · " + capability + ". " + t("watchSiteHelp") }, capability),
       ]),
       el("span", { className: "site-format", "data-raw": String(Boolean(RAW_LANG_TAG[site.lang])) }, formatMetaText(site)),
       svgIcon(current ? ICON.check : ICON.open, "site-arrow"),
@@ -267,7 +275,7 @@ export function createSitesHub({ root, settings, getCurrentTab, openSite, reques
       dom.current.append(dom.currentArt);
     }
     dom.currentName.textContent = current?.name || "";
-    dom.currentHost.textContent = current?.host || "";
+    dom.currentHost.textContent = current?.aliases ? matchingSiteHost(current, normalizeHostKey(state.host)) : current?.host || "";
     dom.heading.textContent = state.query.trim() ? t("sitesResults")
       : state.filter === "all" ? t("sitesAll") : categoryLabel(state.filter);
     const count = visibleSites.length;

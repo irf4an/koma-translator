@@ -1,7 +1,8 @@
+import { ICON, el, svgIcon, chapterCountLabel, createBrowseLink, createEmblem } from "./ui.js";
+import { mountReadingHistory, openingChapter } from "./history.js";
 import { createSumi } from "../shared/sumi.js";
 import { TENTACLE } from "./tentacle.js";
 import { PREFERENCE_KEY, TARGET_LANGS } from "../shared/consts.js";
-import { getSettings } from "../shared/storage.js";
 import { setUiLang, t, uiLang } from "../shared/i18n.js";
 import { normalizeUiTheme, UI_THEME_CSS } from "../shared/ui-theme.js";
 import {
@@ -43,26 +44,6 @@ const OFFSET_STORAGE_KEY = "koma_reader_offset";
 const SWIPE_STORAGE_KEY = "koma_reader_swipe";
 const ZOOM_STORAGE_KEY = "koma_reader_zoom";
 const CHAPTER_SORT_STORAGE_KEY = "koma_reader_chapter_sort";
-
-const ICON = {
-  single: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="2" width="14" height="20" rx="2"/></svg>',
-  double: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M12 4v16"/></svg>',
-  strip: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="2" width="14" height="8" rx="1"/><rect x="5" y="14" width="14" height="8" rx="1"/></svg>`,
-  search: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7.5"/><line x1="20.5" y1="20.5" x2="16.4" y2="16.4"/></svg>`,
-  back: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>`,
-  book: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5.5A2.5 2.5 0 0 1 4.5 3H12v17.5H4.5A2.5 2.5 0 0 0 2 22z"/><path d="M22 5.5A2.5 2.5 0 0 0 19.5 3H12v17.5h7.5A2.5 2.5 0 0 1 22 22z"/></svg>`,
-  download: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`,
-  trash: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>`,
-  edit: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>`,
-  prev: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>`,
-  next: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>`,
-  sort: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 15l5 5 5-5"/><path d="M7 9l5-5 5 5"/></svg>`,
-  refresh: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>`,
-  globe: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.5"/><path d="M2.5 12h19"/><path d="M12 2.5a14 14 0 0 1 0 19"/><path d="M12 2.5a14 14 0 0 0 0 19"/></svg>`,
-  star: `<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"><polygon points="12 2.5 15.09 8.76 22 9.77 17 14.64 18.18 21.52 12 18.27 5.82 21.52 7 14.64 2 9.77 8.91 8.76 12 2.5"/></svg>`,
-  chevronDown: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`,
-  coverFallback: `<svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="10" x2="21" y2="10"/><line x1="11" y1="10" x2="11" y2="21"/></svg>`,
-};
 
 const activeObjectUrls = new Set();
 
@@ -139,27 +120,6 @@ function formatDate(timestamp) {
   }
 }
 
-function el(tag, props = {}, children = []) {
-  const node = document.createElement(tag);
-  for (const [k, v] of Object.entries(props)) {
-    if (v == null) continue;
-    if (k.includes("-")) node.setAttribute(k, v);
-    else node[k] = v;
-  }
-  for (const child of [].concat(children)) {
-    if (child != null) node.append(child);
-  }
-  return node;
-}
-
-function svgIcon(markup, className = "ico") {
-  const span = document.createElement("span");
-  span.className = className;
-  span.setAttribute("aria-hidden", "true");
-  span.innerHTML = markup;
-  return span;
-}
-
 function localizedExtra(key, param = "") {
   const isId = uiLang() === "id";
   if (key === "exportCbz") return isId ? "Ekspor .cbz" : "Export .cbz";
@@ -214,7 +174,7 @@ function localizedExtra(key, param = "") {
 const state = {
   settings: {},
   routeSeq: 0,
-  routeView: "library", // "library" | "series" | "reader"
+  routeView: "library", // "library" | "series" | "reader" | "history"
   routeChapterId: "",
   routeSeriesKey: "",
   chapters: [],
@@ -249,6 +209,7 @@ const state = {
 
 const dom = {
   root: null,
+  history: null,
   libGrid: null,
   libStats: null,
   searchInput: null,
@@ -267,6 +228,7 @@ function applyTheme(theme) {
 
 function parseRoute() {
   const hash = String(window.location.hash || "");
+  if (hash === "#history" || hash === "#history-updates") return { view: "history", chapterId: "", seriesKey: "" };
   if (hash.startsWith("#chapter=")) {
     const raw = hash.slice("#chapter=".length);
     if (raw) {
@@ -442,10 +404,6 @@ function filterSeriesList(seriesList) {
   });
 }
 
-function chapterCountLabel(count) {
-  return `${count} ${count === 1 ? "chapter" : t("readerChaptersCount")}`;
-}
-
 function updateLibraryStatsDisplay(seriesList = null) {
   const groups = seriesList || groupChaptersBySeries(state.chapters);
   if (dom.libStats) {
@@ -510,14 +468,6 @@ function buildSeriesCard(series) {
       ]),
     ],
   );
-}
-
-function createBrowseLink() {
-  return el("a", {
-    href: chrome.runtime.getURL("src/sidepanel/sidepanel.html"),
-    target: "_blank",
-    rel: "noopener",
-  }, [svgIcon(ICON.globe), t("readerBrowseSites"), el("span", { "aria-hidden": "true" }, "↗")]);
 }
 
 function createLibraryWelcome() {
@@ -766,6 +716,7 @@ function openClearAllConfirm() {
 }
 
 async function refreshLibraryData() {
+  if (state.routeView === "history") return dom.history?.refresh();
   const seq = state.routeSeq;
   const chapters = await listChapters();
   if (seq !== state.routeSeq) return;
@@ -780,10 +731,6 @@ async function refreshLibraryData() {
 function mountLibraryShell() {
   document.documentElement.lang = uiLang();
   document.title = `Koma Translator - ${t("readerLibraryTitle")}`;
-
-  const emblem = el("div", { className: "emblem", "aria-hidden": "true" }, [
-    el("div", { className: "emblem-front" }),
-  ]);
 
   const statsEl = el("span", { className: "lib-stats-text" }, "");
 
@@ -803,7 +750,7 @@ function mountLibraryShell() {
   const header = el("header", { className: "lib-header" }, [
     el("div", { className: "lib-header-inner" }, [
       el("div", { className: "lib-brand" }, [
-        emblem,
+        createEmblem(),
         el("div", { className: "lib-heading-wrap" }, [
           el("h1", { className: "lib-title" }, t("readerLibraryTitle")),
           statsEl,
@@ -2383,10 +2330,13 @@ function editionLabel(mode, target) {
   return [t("readerBadgeTranslated"), language].filter(Boolean).join(" · ");
 }
 
-async function renderRoute() {
+async function renderRoute(initialOpener) {
   const loadSeq = ++state.routeSeq;
   const route = parseRoute();
 
+  const historyView = route.view === "history" ? dom.history?.viewState() : null;
+  dom.history?.destroy();
+  dom.history = null;
   revokeTrackedUrls();
   dom.readerPageRail = null;
   state.routeView = route.view;
@@ -2400,6 +2350,10 @@ async function renderRoute() {
   state.adjacent = { series: null, prevChapter: null, nextChapter: null, index: -1, total: 0 };
   state.currentPageIndex = 0;
 
+  if (route.view === "history") {
+    dom.history = mountReadingHistory(dom.root, historyView, initialOpener);
+    return;
+  }
   if (route.view === "reader" && route.chapterId) {
     const [data, allChapters] = await Promise.all([
       getChapterWithPages(route.chapterId),
@@ -2495,6 +2449,7 @@ function handleStorageChanged(changes, areaName) {
   }
 
   if (shouldRefreshLanguage) {
+    if (state.routeView === "history") return renderRoute();
     if (state.routeView === "reader") {
       const preservedPage = state.currentPageIndex;
       const preservedScrollY = window.scrollY || 0;
@@ -2515,12 +2470,17 @@ function handleStorageChanged(changes, areaName) {
 }
 
 async function init() {
+  // Only these two preferences affect the reader shell. Avoid loading
+  // provider settings, the glossary and the site registry on every open.
+  const display = chrome.storage.sync.get([PREFERENCE_KEY.UI_THEME, PREFERENCE_KEY.SYSTEM_LANGUAGE]);
   const style = document.createElement("style");
   style.textContent = UI_THEME_CSS;
   document.head.appendChild(style);
 
   dom.root = document.getElementById("root");
-  state.settings = await getSettings();
+  const opener = location.hash === "#history" && performance.getEntriesByType("navigation")[0]?.type !== "reload"
+    ? openingChapter().catch(() => null) : null;
+  state.settings = await display;
 
   applyTheme(state.settings[PREFERENCE_KEY.UI_THEME]);
   setUiLang(state.settings[PREFERENCE_KEY.SYSTEM_LANGUAGE]);
@@ -2551,7 +2511,7 @@ async function init() {
     chrome.storage.onChanged.addListener(handleStorageChanged);
   }
 
-  await renderRoute();
+  await renderRoute(opener);
 }
 
 init().catch((error) => {

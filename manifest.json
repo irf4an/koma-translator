@@ -6,6 +6,7 @@
   "minimum_chrome_version": "116",
   "permissions": [
     "storage",
+    "alarms",
     "unlimitedStorage",
     "contextMenus",
     "activeTab",
@@ -22,6 +23,9 @@
     "*://*.mangaplus.shueisha.co.jp/*",
     "*://*.mangadex.org/*",
     "*://*.mangafire.to/*",
+    "https://s.mfcdn.nl/*",
+    "https://temp.compsci88.com/*",
+    "https://oni.ntr-files.online/*",
     "*://*.weebcentral.com/*",
     "*://*.bato.to/*",
     "*://*.webtoons.com/*",
@@ -34,6 +38,7 @@
     "*://*.colamanga.com/*",
     "*://*.comic.pixiv.net/*",
     "*://*.rawkuma.com/*",
+    "*://*.rawkuma.net/*",
     "*://*.comic-walker.com/*",
     "*://*.tokyo-cdn.com/*",
     "*://*.lastation.us/*",
@@ -59,6 +64,7 @@
     "https://openrouter.ai/*",
     "https://api.openai.com/*"
   ],
+  "optional_permissions": ["notifications"],
   "optional_host_permissions": ["<all_urls>"],
   "background": {
     "service_worker": "dist/background.bundle.js"
@@ -106,6 +112,7 @@
         "*://*.colamanga.com/*",
         "*://*.comic.pixiv.net/*",
         "*://*.rawkuma.com/*",
+        "*://*.rawkuma.net/*",
         "*://*.comic-walker.com/*"
       ],
       "js": ["dist/content.bundle.js"],

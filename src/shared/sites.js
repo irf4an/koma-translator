@@ -159,6 +159,7 @@ export const BUILTIN_SITES = [
     name: "Rawkuma",
     url: "https://rawkuma.com/",
     host: "rawkuma.com",
+    aliases: ["rawkuma.net"],
     category: "raw",
     lang: "ja",
     builtin: true,
@@ -332,7 +333,7 @@ export function filterAndSortSites(sites, { category = "all", query = "" } = {})
 
     if (q) {
       const nameMatch = String(site.name || "").toLowerCase().includes(q);
-      const hostMatch = String(site.host || "").toLowerCase().includes(q);
+      const hostMatch = siteHosts(site).some(host => String(host).toLowerCase().includes(q));
       if (!nameMatch && !hostMatch) return false;
     }
     return true;
@@ -373,6 +374,19 @@ function hostMatchesKey(hostKey, registeredKey) {
   return hostKey === registeredKey || hostKey.endsWith(`.${registeredKey}`);
 }
 
+function siteHosts(site) {
+  return [site.host || hostOf(site.url || ""), ...(site.aliases || [])].filter(Boolean);
+}
+
+export function matchingSiteHost(site, key) {
+  let best = "";
+  for (const host of siteHosts(site)) {
+    const domain = normalizeHostKey(host);
+    if (domain.length > best.length && hostMatchesKey(key, domain)) best = domain;
+  }
+  return best;
+}
+
 export function hostToMatchPattern(host) {
   const key = normalizeHostKey(host);
   if (!key || /\s/.test(key) || /[*\/]/.test(key)) return null;
@@ -385,8 +399,10 @@ export function hostToMatchPattern(host) {
 export function buildBuiltinMatchPatterns() {
   const patterns = new Set();
   for (const site of BUILTIN_SITES) {
-    const pattern = hostToMatchPattern(site.host || hostOf(site.url || ""));
-    if (pattern) patterns.add(pattern);
+    for (const host of siteHosts(site)) {
+      const pattern = hostToMatchPattern(host);
+      if (pattern) patterns.add(pattern);
+    }
   }
   return [...patterns];
 }
@@ -413,7 +429,7 @@ export function buildAllRegisteredMatchPatterns(customSites = []) {
 export function isKnownComicHost(host, customSites = []) {
   const key = normalizeHostKey(host);
   if (!key) return false;
-  if (BUILTIN_SITES.some((site) => hostMatchesKey(key, normalizeHostKey(site.host)))) return true;
+  if (BUILTIN_SITES.some(site => matchingSiteHost(site, key))) return true;
   const safeCustom = Array.isArray(customSites) ? customSites : [];
   for (const item of safeCustom) {
     if (!item || typeof item !== "object") continue;
@@ -432,6 +448,15 @@ export function isComicReaderHost(host, customSites = []) {
 
 export function resolveNextFromLang(siteLang) {
   return RAW_SOURCE_LANGS.has(siteLang) ? siteLang : null;
+}
+
+// Direct reader links bypass prepareSiteOpen. Resolve the site's raw language
+// before detection, without changing the user's preference on other tabs.
+export function readerSourceLang(from, host) {
+  if (from && from !== "auto") return from;
+  const key = normalizeHostKey(host);
+  const site = BUILTIN_SITES.find(site => matchingSiteHost(site, key));
+  return resolveNextFromLang(site?.lang) || "auto";
 }
 
 export async function prepareSiteOpen(site, deps = {}) {
