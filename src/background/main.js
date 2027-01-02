@@ -259,7 +259,7 @@ async function fetchJsonForHeadless(url, signal) {
 const headlessRunner = createHeadlessChapterRunner({
   fetchHtml: fetchHtmlForHeadless,
   fetchJson: fetchJsonForHeadless,
-  fetchImageAsDataUrl: (imageUrl, referer) => fetchImageAsDataUrl(imageUrl, referer),
+  fetchImageAsDataUrl: (imageUrl, referer, signal) => fetchImageAsDataUrl(imageUrl, referer, undefined, signal),
   parseChapterHtml: async (html, pageUrl) => {
     await ensureOffscreen();
     return chrome.runtime.sendMessage({
@@ -268,8 +268,17 @@ const headlessRunner = createHeadlessChapterRunner({
       payload: { html, pageUrl },
     });
   },
-  processOffscreenPage: async (payload) => {
+  // Speculation is only useful in the document processing the current page.
+  // Never reopen a closed document just to prepare or discard a slot.
+  prepareOffscreenPage: payload => chrome.runtime.sendMessage({
+    target: "offscreen", type: MESSAGE.OFFSCREEN_PREPARE_PAGE, payload,
+  }),
+  dropOffscreenPage: ticket => chrome.runtime.sendMessage({
+    target: "offscreen", type: MESSAGE.OFFSCREEN_DROP_PAGE, payload: { ticket },
+  }),
+  processOffscreenPage: async (payload, signal) => {
     await ensureOffscreen();
+    signal?.throwIfAborted();
     return chrome.runtime.sendMessage({
       target: "offscreen",
       type: MESSAGE.OFFSCREEN_PROCESS_PAGE,
@@ -488,7 +497,7 @@ chrome.tabs.onUpdated.addListener((_tabId, info, tab) => {
 let nextRuleId = 1000;
 const refererHosts = new Set();
 
-async function fetchWithDnrHeaders(url, host, refererValue, trace) {
+async function fetchWithDnrHeaders(url, host, refererValue, trace, signal) {
   const ruleId = nextRuleId++;
   if (nextRuleId > 9999) nextRuleId = 1000;
   await chrome.declarativeNetRequest.updateSessionRules({
@@ -513,7 +522,7 @@ async function fetchWithDnrHeaders(url, host, refererValue, trace) {
     ],
   });
   try {
-    return await measureImageStep(trace, "headers", fetch(url, { credentials: "include", cache: "no-store" }));
+    return await measureImageStep(trace, "headers", fetch(url, { credentials: "include", cache: "no-store", signal }));
   } finally {
     await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [ruleId] }).catch(() => {});
   }
@@ -524,7 +533,7 @@ function isHtmlResponse(response) {
   return ct.includes("text/html") || ct.includes("application/xhtml");
 }
 
-async function fetchWithReferer(url, referer, trace) {
+async function fetchWithReferer(url, referer, trace, signal) {
   let origin = "";
   let host = "";
   try {
@@ -533,15 +542,15 @@ async function fetchWithReferer(url, referer, trace) {
   } catch {}
 
   if (!host || !origin || !chrome.declarativeNetRequest || !refererHosts.has(host)) {
-    const direct = await measureImageStep(trace, "headers", fetch(url, { credentials: "include", cache: "force-cache" }));
+    const direct = await measureImageStep(trace, "headers", fetch(url, { credentials: "include", cache: "force-cache", signal }));
     if (direct.status === 429 || (direct.ok && !isHtmlResponse(direct)) || !origin || !host || !chrome.declarativeNetRequest) {
       return direct;
     }
   }
 
-  let response = await fetchWithDnrHeaders(url, host, origin, trace);
+  let response = await fetchWithDnrHeaders(url, host, origin, trace, signal);
   if (response.status !== 429 && (!response.ok || isHtmlResponse(response)) && referer && referer !== origin) {
-    response = await fetchWithDnrHeaders(url, host, referer, trace);
+    response = await fetchWithDnrHeaders(url, host, referer, trace, signal);
   }
   if (response.ok && !isHtmlResponse(response)) {
     refererHosts.add(host);
@@ -600,11 +609,12 @@ async function blobToDataUrl(blob, fallbackMime = "image/jpeg") {
   return `data:${mime || fallbackMime};base64,${btoa(binary)}`;
 }
 
-async function fetchImageAsDataUrl(url, referer, trace) {
+async function fetchImageAsDataUrl(url, referer, trace, signal) {
   let response;
   try {
-    response = await fetchWithReferer(url, referer, trace);
+    response = await fetchWithReferer(url, referer, trace, signal);
   } catch (err) {
+    if (signal?.aborted) throw err;
     const missing = await recordMissingPermissionIfNeeded(url);
     if (missing) throw new Error(`Permission required for ${missing}`);
     throw err;
@@ -897,6 +907,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const payload = message.payload;
     const batchCall = payload?.batchDownload === true && !payload.liveReader
       ? batchManager.beginLlmCall(sender?.tab?.id, payload.batchTrace) : null;
+    // A cancelled headless OCR pass can finish after the worker has moved on.
+    if (payload?.batchDownload && payload.batchTrace && !payload.liveReader && !sender?.tab &&
+        (!batchCall || batchCall.signal?.aborted)) {
+      sendResponse({ ok: false, error: "Headless batch no longer active" });
+      return false;
+    }
     // Reuse the BYOK timing hooks without enabling the live request policy.
     // Only the live reader gets per-request data in its response.
     const requests = payload?.liveDiagnostics || batchCall ? [] : null;

@@ -52,7 +52,11 @@ export function createLlmOcrPipeline({ profile, signal, peek, prepare }) {
   async function run(entry, refinement, window) {
     const [image] = await Promise.all([entry.result, refinement]);
     if (signal.aborted) return null;
-    if (image.error || !image.dataUrl) {
+    if (entry.valid?.() === false) {
+      window.transition.reason = "missStale";
+      return null;
+    }
+    if (image.error || !(image.canvas || image.dataUrl)) {
       window.transition.reason = "missFetch";
       return null;
     }
@@ -61,10 +65,10 @@ export function createLlmOcrPipeline({ profile, signal, peek, prepare }) {
       return null;
     }
     const timings = {};
-    const page = await prepare(image.dataUrl, entry.url, timings, () =>
-      !window.transition.late || window.end === Infinity);
+    const page = await prepare(image.canvas || image.dataUrl, entry.url, timings, () =>
+      entry.valid?.() !== false && (!window.transition.late || window.end === Infinity));
     if (!page) {
-      window.transition.reason = "missEarly";
+      window.transition.reason = entry.valid?.() === false ? "missStale" : "missEarly";
       return null;
     }
     consecutiveFailures = 0;

@@ -10,6 +10,8 @@ export const stages = {
   discovery: ["Reader scan", "Pindai reader"],
   reader: ["Reader page", "Halaman reader"],
   image: ["Image load", "Muat gambar"],
+  headlessImageWait: ["Headless image wait", "Tunggu gambar headless"],
+  headlessOcrWait: ["Headless OCR wait", "Tunggu OCR headless"],
   lines: ["Text detection", "Deteksi teks"],
   bubbles: ["Bubble detection", "Deteksi balon"],
   recognition: ["Text recognition", "Pengenalan teks"],
@@ -83,6 +85,8 @@ export function mergeProfile(target, next, previous = {}, chapter = {}) {
   mergeLlmPages(target, next, chapter);
   mergeGooglePages(target, next, chapter);
   for (const key of [...Object.keys(stages), "lama", "tabPages", "headlessPages", "prefetchRequests", "prefetchHits",
+    "headlessPrefetch", "headlessHits", "headlessImageWork", "headlessOcrStarted", "headlessOcrUsed", "headlessAheadOcr",
+    "headlessOcrFallbacks", "headlessImageRetry",
     "aheadPages", "aheadOcr", "ocrOverlap", "pipelineFailures", "readerWatches", "latePrefetch", "lateOcrUsed",
     "googlePages", "googleStarted", "googleUsed", "googleOcr", "googleOverlap", "googleFailures",
     "googleCandidates", "googleConcurrentPages", "googleLamaOverlap", "googleGateWait", "googleSerial",
@@ -132,6 +136,21 @@ export function formatProfile(profile, elapsed, id = false) {
     "",
     ...rows.map(([name, ms]) => name.padEnd(24) + seconds(ms).padStart(10)),
     "",
+    ...(profile.headlessPrefetch ? [
+      id ? "Pipeline LLM headless" : "Headless LLM pipeline",
+      (id ? "Prefetch terpakai / dimulai" : "Image prefetch used / started") + "  " +
+        (profile.headlessHits || 0) + "/" + profile.headlessPrefetch,
+      (id ? "OCR terpakai / diminta" : "Lookahead OCR used / requested") + "  " +
+        (profile.headlessOcrUsed || 0) + "/" + (profile.headlessOcrStarted || 0),
+      (id ? "OCR kembali ke serial" : "Serial OCR fallbacks") + "  " + (profile.headlessOcrFallbacks || 0),
+      ...(profile.headlessImageRetry ? [
+        (id ? "Jeda retry prefetch" : "Prefetch retry delay") + "  " + seconds(profile.headlessImageRetry),
+      ] : []),
+      (id ? "Muat gambar / OCR terpakai" : "Image fetch / reused OCR work") + "  " +
+        seconds(profile.headlessImageWork || 0) + " / " + seconds(profile.headlessAheadOcr || 0),
+      id ? "Tabel hanya menghitung sisa waktu tunggu." : "Only remaining waits count in the table.",
+      "",
+    ] : []),
     ...(profile.googlePages ? [
       id ? "Pipeline Google Translate" : "Google Translate pipeline",
       (id ? "OCR terpakai / dimulai" : "Lookahead used / started") + "  " +

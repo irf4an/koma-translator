@@ -17,12 +17,12 @@ export function createGoogleOcrPipeline({ profile, signal, peek, decode, recogni
     const imageStart = performance.now();
     const image = await entry.result;
     profile.gnAheadWait = (profile.gnAheadWait || 0) + performance.now() - imageStart;
-    if (signal.aborted || image.error || !image.dataUrl) return null;
-    const source = await decode(image.dataUrl);
+    if (signal.aborted || image.error || !(image.canvas || image.dataUrl) || entry.valid?.() === false) return null;
+    const source = image.canvas || await decode(image.dataUrl);
     // Only a tagged Google job can gate OCR on its final WebGPU submission.
     // Untagged jobs and the rest of a failed run retain the old barrier.
     if (currentRefinement && !previousId) await currentRefinement;
-    if (signal.aborted) return null;
+    if (signal.aborted || entry.valid?.() === false) return null;
     const timings = {};
     const page = await recognize(source, entry.url, timings, previousId);
     const end = performance.now();

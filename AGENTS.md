@@ -5,8 +5,8 @@ Read [docs/ocr-and-sites-notes.md](docs/ocr-and-sites-notes.md) before editing l
 ## Locate the execution path
 
 - Live translation uses `pumpWindow` and `handleTarget` in `src/content/main.js`. Both engines use `live-google-window.js` and `live-google-pipeline.js` with independent session state. Check both engines when editing these modules.
-- Tab downloads use `src/content/chapter-downloader.js`. The Google and BYOK pipelines require a numbered MangaFire batch reader. Keep their scheduling and diagnostics separate.
-- Headless downloads use `src/background/headless-downloader.js` and the offscreen page processor. Original mode preserves image bytes and bypasses OCR and translation.
+- Tab downloads use `src/content/chapter-downloader.js`. Google and BYOK can prepare one verified image ahead in translated batches using numbered MangaFire slots or discovered chapter targets. Keep their scheduling and diagnostics separate. Only numbered MangaFire batches opt into concurrent Google OCR during LaMa inference.
+- Headless downloads use `src/background/headless-downloader.js` and the offscreen page processor. Google uses two workers with ordered saves. BYOK can prefetch the next missing image and prepare its OCR in one offscreen slot after the current LaMa job settles. Keep translation and context updates sequential. Original mode preserves image bytes and bypasses OCR and translation.
 
 ## Live reader invariants
 
@@ -25,5 +25,7 @@ Read [docs/ocr-and-sites-notes.md](docs/ocr-and-sites-notes.md) before editing l
 ## Verify changes
 
 - Run `bun run build` and `npm run test:unit` for extension changes. Generated bundles live in `dist/` and are rebuilt from source.
+- For batch tab scheduling, run `node tests/batch-reader-pipeline.mjs` and `node tests/hidden-reader.mjs` for discovered and numbered reader fixtures.
+- For headless scheduling, run `node tests/headless-ocr-pipeline.mjs` to compare serial and speculative OCR, dialogue context and WebP output with local Chrome fixtures.
 - For live reader changes, run `node tests/live-google-reader.mjs` for both engines, `node tests/live-ocr-resources.mjs` for OCR parity and `node tests/reader-drawer.mjs` for report controls. The optional `npm run bench:live-llm` replay uses simulated provider replies.
 - For language or storage changes, also run `node tests/chapter-language.mjs`. Check `git diff --cached --check` before committing.

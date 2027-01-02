@@ -1,4 +1,4 @@
-// Google numbered batches only. All measurements are nested work, never
+// Google batch tab workers only. All measurements are nested work, never
 // additional wall-clock stages. Worker snapshots are cumulative.
 const counters = [
   "gnImages", "gnPrefetch", "gnReader", "gnAttempts", "gnHeaders", "gnBody",

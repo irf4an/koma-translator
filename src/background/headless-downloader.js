@@ -110,6 +110,8 @@ export function createHeadlessChapterRunner({
   fetchImageAsDataUrl,
   parseChapterHtml,
   processOffscreenPage,
+  prepareOffscreenPage,
+  dropOffscreenPage,
   getSettings,
   getSavedPageIndices,
   saveChapterStart,
@@ -288,18 +290,18 @@ export function createHeadlessChapterRunner({
     signal?.addEventListener("abort", onParentAbort, { once: true });
     if (signal?.aborted) chapterAbort.abort();
 
-    // Serialize CDN requests (including cooldowns), while the two local workers
-    // can still overlap image processing with the next download.
+    // Keep CDN requests and cooldowns serial even when processing overlaps.
     let imageQueue = Promise.resolve();
     let firstImage = true;
-    const fetchPageDataUrl = (pageUrl, pageIndex) => {
+    const fetchPageDataUrl = (pageUrl, pageIndex, timings = profile) => {
       imageQueue = imageQueue.then(async () => {
-        if (!firstImage) await timed(profile, "pace", () => sleepFn(DOWNLOAD_PACE_LOCAL_MS, runSignal));
+        if (!firstImage) await timed(timings, "pace", () => sleepFn(DOWNLOAD_PACE_LOCAL_MS, runSignal));
         firstImage = false;
         for (let attempt = 0; ; attempt += 1) {
           if (runSignal.aborted) throw abortError();
           try {
-            return await timed(profile, "image", () => raceWithAbort(fetchImageAsDataUrl(pageUrl, discovery.referer || item.url), runSignal));
+            return await timed(timings, "image", () =>
+              raceWithAbort(fetchImageAsDataUrl(pageUrl, discovery.referer || item.url, runSignal), runSignal));
           } catch (err) {
             if (err?.name === "AbortError" || runSignal.aborted) throw err;
             if (attempt >= PAGE_MAX_RETRIES || (cached && !isRateLimitError(err))) {
@@ -307,18 +309,86 @@ export function createHeadlessChapterRunner({
               failure.fallbackToTab = true;
               throw failure;
             }
-            await timed(profile, "retry", () => sleepFn((isRateLimitError(err) ? 3000 : 1000) * 2 ** attempt, runSignal));
+            await timed(timings, "retry", () => sleepFn((isRateLimitError(err) ? 3000 : 1000) * 2 ** attempt, runSignal));
           }
         }
       });
       return imageQueue;
     };
 
+    // BYOK has a single foreground translator. Only the next missing image
+    // may enter the normal CDN queue while that translator is busy.
+    let ahead;
+    const drop = async ticket => {
+      if (!ticket) return;
+      try {
+        const cleanup = dropOffscreenPage(ticket);
+        if (runSignal.aborted) await cleanup;
+        else await raceWithAbort(cleanup, runSignal);
+      } catch { /* The offscreen document closed or this chapter was cancelled. */ }
+    };
+    const stopPreparation = async entry => {
+      if (!entry?.ticket) return;
+      const ticket = entry.ticket;
+      entry.ticket = null;
+      await drop(ticket);
+    };
+    const prefetch = pos => {
+      const pageIndex = missingIndices[pos];
+      if (pageIndex == null || runSignal.aborted) return;
+      const url = pageUrls[pageIndex];
+      if (!/^https?:\/\//i.test(url)) return;
+      const timings = {};
+      const ticket = prepareOffscreenPage && dropOffscreenPage ? { id: crypto.randomUUID(), pageIndex } : null;
+      const entry = { pageIndex, url, ticket, timings };
+      profile.headlessPrefetch = (profile.headlessPrefetch || 0) + 1;
+      // Observe rejections immediately, but surface a CDN failure only at
+      // its own position, after the previous page is durably saved.
+      entry.image = fetchPageDataUrl(url, pageIndex, timings).then(
+        dataUrl => ({ dataUrl }), error => ({ error }),
+      );
+      entry.ready = entry.image.then(async ({ dataUrl }) => {
+        if (!dataUrl || !entry.ticket || runSignal.aborted || pageUrls[pageIndex] !== url) return false;
+        profile.headlessOcrStarted = (profile.headlessOcrStarted || 0) + 1;
+        const result = await prepareOffscreenPage({ ticket, dataUrl });
+        return !!result?.ok;
+      }).catch(() => false);
+      return entry;
+    };
+
+    const take = async pageIndex => {
+      const entry = ahead;
+      const image = await timed(profile, "headlessImageWait", () => raceWithAbort(entry.image, runSignal));
+      profile.headlessImageWork = (profile.headlessImageWork || 0) + (entry.timings.image || 0);
+      profile.headlessImageRetry = (profile.headlessImageRetry || 0) + (entry.timings.retry || 0);
+      if (image.error) throw image.error;
+      const ready = entry.ticket && await timed(profile, "headlessOcrWait", () => raceWithAbort(entry.ready, runSignal));
+      if (runSignal.aborted) throw abortError();
+      const matches = entry.pageIndex === pageIndex && entry.url === pageUrls[pageIndex];
+      if (matches && entry.ticket && !ready) {
+        profile.headlessOcrFallbacks = (profile.headlessOcrFallbacks || 0) + 1;
+      }
+      if (!matches || !ready) await stopPreparation(entry);
+      ahead = null;
+      if (!matches || entry.url !== pageUrls[pageIndex]) return {};
+      profile.headlessHits = (profile.headlessHits || 0) + 1;
+      return { dataUrl: image.dataUrl, preparedTicket: entry.ticket };
+    };
+
+    let lastSave = Promise.resolve();
     const runSinglePage = async (pos) => {
       if (runSignal.aborted) throw abortError();
       const pageIndex = missingIndices[pos];
+      // Two Google workers may finish out of order. Hold the second save
+      // until its predecessor commits, bounding the lead to one page.
+      const previousSave = lastSave;
+      let releaseSave;
+      if (!useLlm && !isOriginal) lastSave = new Promise(resolve => { releaseSave = resolve; });
+      const cachedPage = ahead ? await take(pageIndex) : {};
       const pageUrl = pageUrls[pageIndex];
-      const dataUrl = await fetchPageDataUrl(pageUrl, pageIndex);
+      const dataUrl = cachedPage.dataUrl ?? await fetchPageDataUrl(pageUrl, pageIndex);
+      let preparedTicket = cachedPage.preparedTicket;
+      if (useLlm) ahead = prefetch(pos + 1);
 
       let pageResult = null;
       let pageBlob = null;
@@ -328,7 +398,6 @@ export function createHeadlessChapterRunner({
       let pageErr = null;
       const pageStartedAt = Date.now();
       for (let attempt = 0; attempt <= PAGE_MAX_RETRIES; attempt += 1) {
-        if (runSignal.aborted) throw abortError();
         try {
           if (runSignal.aborted) throw abortError();
 
@@ -344,22 +413,31 @@ export function createHeadlessChapterRunner({
             fallbackCoverBlob = meta.coverBlob;
             pageResult = { usedTranslate: false, nextContext: [] };
           } else {
-            const processed = await raceWithAbort(
-              processOffscreenPage({
-                dataUrl,
-                pageIndex,
-                ...(useLlm && job.jobId && { batchTrace: { jobId: job.jobId, pageIndex } }),
-                needFallbackCover: pageIndex === 0,
-                settings,
-                previousContext: useLlm ? chapterContext : [],
-                mode: resolvedMode,
-              }),
-              runSignal,
-            );
+            const process = ticket => raceWithAbort(processOffscreenPage({
+              ...(ticket ? { preparedTicket: ticket } : { dataUrl }),
+              ...(ahead?.ticket && { nextTicket: ahead.ticket }),
+              pageIndex,
+              ...(useLlm && job.jobId && { batchTrace: { jobId: job.jobId, pageIndex } }),
+              needFallbackCover: pageIndex === 0,
+              settings,
+              previousContext: useLlm ? chapterContext : [],
+              mode: resolvedMode,
+            }, runSignal), runSignal);
+            let processed = await process(preparedTicket);
+            // Lost offscreen document or expired ticket. No translation was
+            // issued, so use the retained bytes without spending a retry.
+            if (preparedTicket && processed?.preparationMiss) {
+              profile.headlessOcrFallbacks = (profile.headlessOcrFallbacks || 0) + 1;
+              await drop(preparedTicket);
+              runSignal.throwIfAborted();
+              preparedTicket = null;
+              processed = await process(null);
+            }
             if (!processed?.ok || !processed.blobBase64) {
               throw new Error(processed?.error || "Headless page render failed");
             }
             mergeProfile(profile, processed.profile);
+            if (preparedTicket) profile.headlessOcrUsed = (profile.headlessOcrUsed || 0) + 1;
             pageResult = processed;
             pageBlob = base64ToBlob(processed.blobBase64, processed.mimeType || "image/webp");
             pageWidth = processed.width;
@@ -374,7 +452,13 @@ export function createHeadlessChapterRunner({
           pageErr = null;
           break;
         } catch (err) {
-          if (err?.name === "AbortError" || runSignal.aborted) throw err;
+          if (err?.name === "AbortError" || runSignal.aborted) {
+            if (preparedTicket) void drop(preparedTicket);
+            throw err;
+          }
+          if (preparedTicket) await drop(preparedTicket);
+          preparedTicket = null;
+          if (ahead) await stopPreparation(ahead);
           pageErr = err;
           if (attempt >= PAGE_MAX_RETRIES) break;
           const waitMs = isRateLimitError(err)
@@ -409,6 +493,8 @@ export function createHeadlessChapterRunner({
         }
       }
 
+      if (releaseSave) await raceWithAbort(previousSave, runSignal);
+      if (runSignal.aborted) throw abortError();
       const chapterRec = await timed(profile, "save", () => saveChapterPage({
         chapterId,
         pageIndex,
@@ -420,6 +506,7 @@ export function createHeadlessChapterRunner({
       }));
 
       profile.headlessPages = (profile.headlessPages || 0) + 1;
+      releaseSave?.();
       savedCount = Math.max(savedCount + 1, Number(chapterRec?.completedPages) || 0);
       onProgress({
         phase: "downloading",
@@ -484,6 +571,8 @@ export function createHeadlessChapterRunner({
       };
     } catch (err) {
       const isAbort = err?.name === "AbortError" || signal?.aborted;
+      chapterAbort.abort();
+      if (ahead) void stopPreparation(ahead);
       try {
         if (savedCount >= 1) {
           await finalizeChapter(chapterId, { status: "partial", pageCount: totalPages || savedCount });

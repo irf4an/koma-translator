@@ -219,6 +219,8 @@ export const MESSAGE = {
   OFFSCREEN_INPAINT_REFINE: "offscreen_inpaint_refine",
   OFFSCREEN_PARSE_CHAPTER_HTML: "offscreen_parse_chapter_html",
   OFFSCREEN_PROCESS_PAGE: "offscreen_process_page",
+  OFFSCREEN_PREPARE_PAGE: "offscreen_prepare_page",
+  OFFSCREEN_DROP_PAGE: "offscreen_drop_page",
   BYOK_TRANSLATE: "byok_translate",
   BYOK_TEST: "byok_test",
   CHAPTER_DB_SAVE_START: "chapter_db_save_start",

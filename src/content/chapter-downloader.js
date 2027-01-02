@@ -1243,22 +1243,79 @@ export function createPagePacer(profile, signal, now = () => performance.now(), 
   };
 }
 
-// One speculative proxy request per chapter at a time. Never click, scroll,
-// retry, or retain a virtualized DOM node on behalf of a future page.
-function createReaderPrefetch(profile, signal, pacer, isOriginal, google) {
+function numberedImage(index, currentUrl, isOriginal) {
+  const img = document.querySelector(`img.reader-page__image[alt="Page ${index + 1}"]`);
+  if (!img?.isConnected) return "missUnmounted";
+  const loaded = loadedPageUrl(img);
+  const url = loaded || extractLazyImageUrl(img, location.href);
+  if (!/^https?:\/\//i.test(url) || isPlaceholderImageUrl(url) || url === currentUrl) return "missUrl";
+  if (!isOriginal && loaded && (img.crossOrigin != null || url.startsWith(location.origin + "/"))) return "missCanvas";
+  return { url };
+}
+
+// Discovery already established chapter order. Never infer an index from
+// the current DOM order or navigate, scroll or wake a lazy page to speculate.
+export function createDiscoveredImageProbe(targets, getOverlays, getInFlightPromises) {
+  const urls = new Map();
+  const elements = new Map();
+  for (const target of targets) {
+    if (target?.url) urls.set(target.url, (urls.get(target.url) || 0) + 1);
+    if (target?.el) elements.set(target.el, (elements.get(target.el) || 0) + 1);
+  }
+  const chapter = location.href;
+  const slotSelector = "[data-page],[data-number],[data-index]";
+  const slotKey = slot => slot && ["data-page", "data-number", "data-index"]
+    .map(name => slot.getAttribute(name)).join("|");
+  return (index, currentUrl) => {
+    const target = targets[index];
+    if (!target) return "missSkipped";
+    if (target.kind !== "img") return "missCanvas";
+    const { el, url } = target;
+    if (isPlaceholderImageUrl(url) || url === currentUrl || urls.get(url) !== 1 ||
+        (el && elements.get(el) !== 1)) return "missStale";
+    // An element-free target can only come from a unique resume manifest URL.
+    const slot = el?.closest?.(slotSelector);
+    const key = slotKey(slot);
+    const loaded = loadedPageUrl(el);
+    const width = el?.naturalWidth;
+    const height = el?.naturalHeight;
+    const valid = () => {
+      if (location.href !== chapter || targets[index] !== target || target.url !== url || target.el !== el) return false;
+      if (!el) return true;
+      if (!el.isConnected || getOverlays()?.has(el) || getInFlightPromises()?.has(el) ||
+          el.closest?.(slotSelector) !== slot || slotKey(slot) !== key) return false;
+      const active = loadedPageUrl(el);
+      if (loaded && (!active || el.naturalWidth !== width || el.naturalHeight !== height)) return false;
+      return (active || extractLazyImageUrl(el, location.href)) === url;
+    };
+    if (!valid()) return "missStale";
+    // Use exactly the same pixels as foreground processing. In particular,
+    // don't refetch an origin-clean decoded image or transcode its canvas.
+    const direct = loaded && (el.crossOrigin != null || url.startsWith(location.origin + "/") ||
+      /^(blob:|data:image\/)/i.test(url));
+    if (!direct && !/^https?:\/\//i.test(url)) return "missUrl";
+    return { url, valid, direct: direct ? el : null };
+  };
+}
+
+// One speculative image per chapter, shared by the two OCR schedulers.
+function createReaderPrefetch(profile, signal, pacer, isOriginal, google, probe = numberedImage) {
   let pending = null;
   let inFlight = false;
   return {
     peek: () => pending,
     start(index, currentUrl) {
       if (pending || inFlight || index == null || signal.aborted) return "missBusy";
-      const img = document.querySelector(`img.reader-page__image[alt="Page ${index + 1}"]`);
-      if (!img?.isConnected) return "missUnmounted";
-      const loaded = loadedPageUrl(img);
-      const url = loaded || extractLazyImageUrl(img, location.href);
-      if (!/^https?:\/\//i.test(url) || isPlaceholderImageUrl(url) || url === currentUrl) return "missUrl";
-      // Translated pages can read a decoded, origin-clean image directly.
-      if (!isOriginal && loaded && (img.crossOrigin != null || url.startsWith(location.origin + "/"))) return "missCanvas";
+      const candidate = probe(index, currentUrl, isOriginal);
+      if (typeof candidate === "string") return candidate;
+      const { url, valid, direct } = candidate;
+      if (direct) {
+        const canvas = cleanPageCanvas(direct);
+        if (!canvas) return "missCanvas";
+        profile.prefetchRequests = (profile.prefetchRequests || 0) + 1;
+        pending = { index, url, valid, direct: true, result: Promise.resolve({ canvas }) };
+        return;
+      }
       if (!pacer.tryStart(DOWNLOAD_PACE_LOCAL_MS)) return "missPace";
       profile.prefetchRequests = (profile.prefetchRequests || 0) + 1;
       inFlight = true;
@@ -1266,26 +1323,26 @@ function createReaderPrefetch(profile, signal, pacer, isOriginal, google) {
       const result = sendBackgroundMessage(MESSAGE.FETCH_IMAGE, { imageUrl: url }, info)
         .then(res => ({ dataUrl: res.dataUrl }), error => ({ error }))
         .finally(() => { inFlight = false; });
-      pending = { index, url, result };
+      pending = { index, url, result, valid };
     },
     async take(index, target) {
       const entry = pending;
       pending = null;
       if (!entry) return false;
-      if (index !== entry.index || !target || liveImageUrl(target) !== entry.url) {
+      if (index !== entry.index || !target || entry.valid?.() === false || liveImageUrl(target) !== entry.url) {
         if (google) countNetwork(profile, "gnStale");
         return false;
       }
       const late = inFlight;
       const start = google && performance.now();
       const result = await timed(profile, "image", () => raceWithAbort(entry.result, signal));
-      if (google) countNetwork(profile, "gnWait", performance.now() - start);
-      if (liveImageUrl(target) !== entry.url) {
+      if (google && !entry.direct) countNetwork(profile, "gnWait", performance.now() - start);
+      if (entry.valid?.() === false || liveImageUrl(target) !== entry.url) {
         if (google) countNetwork(profile, "gnStale");
         return false;
       }
-      if (google) countNetwork(profile, result.error ? "gnPrefetchFailed" : late ? "gnLate" : "gnReady");
-      target.prefetched = { ...result, url: entry.url, profile };
+      if (google && !entry.direct) countNetwork(profile, result.error ? "gnPrefetchFailed" : late ? "gnLate" : "gnReady");
+      target.prefetched = { ...result, url: entry.url, profile, valid: entry.valid };
       return true;
     },
   };
@@ -1358,6 +1415,14 @@ export async function fetchChapterImage(target, { signal, sleepFn = sleepWithAbo
 
 async function fetchTargetBaseSource(target, options) {
   if (target.kind !== "img") return options.fetchCleanBaseImage(target);
+  if (target.prefetched?.valid?.() === false) delete target.prefetched;
+  if (target.prefetched?.canvas) {
+    const { canvas, profile } = target.prefetched;
+    delete target.prefetched;
+    profile.prefetchHits = (profile.prefetchHits || 0) + 1;
+    countNetwork(options.diagnostic?.imageInfo?.profile, "gnCanvas");
+    return canvas;
+  }
   const img = target.el;
   if (loadedPageUrl(img)) {
     const canvas = cleanPageCanvas(img);
@@ -1659,6 +1724,7 @@ export function createChapterDownloader({
   async function processSinglePage({
     batchDownload,
     batchJobId,
+    concurrentGoogleLama,
     pipeline,
     googlePipeline,
     diagnostic,
@@ -1683,6 +1749,13 @@ export function createChapterDownloader({
     }
     if (signal?.aborted) throw abortError();
 
+    // The image can change while waiting for OCR or a live overlay. Never
+    // reuse the old base canvas, OCR or LaMa output with a new source.
+    if (target.prefetched?.valid?.() === false) {
+      delete target.prefetched;
+      if (prepared) await raceWithAbort(prepared.refinePromise, signal);
+      prepared = null;
+    }
     const overlays = getOverlays();
     const existing = target.el?.isConnected ? overlays?.get(target.el) : null;
     const sig = target.el?.isConnected ? targetSignature(target) : target.url || "";
@@ -1742,6 +1815,7 @@ export function createChapterDownloader({
       if (signal.aborted) throw abortError();
       if (prepared && target.prefetched?.url === liveImageUrl(target)) {
         page = prepared;
+        if (target.prefetched.canvas) countNetwork(diagnostic?.imageInfo?.profile, "gnCanvas");
         delete target.prefetched;
         profile.prefetchHits = (profile.prefetchHits || 0) + 1;
         if (googlePipeline) profile.googleUsed = (profile.googleUsed || 0) + 1;
@@ -1752,7 +1826,8 @@ export function createChapterDownloader({
         if (signal.aborted) throw abortError();
         prefetchNext?.();
         diagnostic?.mark("ocr");
-        page = await recognizePage(rawSource, target.url, settings, signal, profile, undefined, Boolean(googlePipeline));
+        page = await recognizePage(rawSource, target.url, settings, signal, profile, undefined,
+          Boolean(googlePipeline && concurrentGoogleLama));
         splitOcr(profile, page.ocr?.timings);
       }
       if (signal.aborted) throw abortError();
@@ -2178,15 +2253,24 @@ export function createChapterDownloader({
         const imagePacer = silentUnload ? createPagePacer(profile, signal) : null;
         const translationPacer = silentUnload ? createPagePacer(profile, signal) : null;
         const google = !isOriginal && (settings?.[PREFERENCE_KEY.ENGINE_MODE] || "local") === "local";
-        const prefetch = silentUnload && numberedPages
-          ? createReaderPrefetch(profile, signal, imagePacer, isOriginal, google)
+        // The numbered Google reader has its own LaMa gate and detection
+        // canvas settings. Other readers keep the existing foreground path.
+        const concurrentGoogleLama = Boolean(numberedPages && google);
+        const discoveredProbe = silentUnload && !numberedPages && !isOriginal &&
+          missingIndices.some((index, pos) => pos > 0 && targets[index]?.kind === "img")
+          ? createDiscoveredImageProbe(targets, getOverlays, getInFlightPromises) : undefined;
+        const prefetch = silentUnload && (numberedPages || discoveredProbe)
+          ? createReaderPrefetch(profile, signal, imagePacer, isOriginal, google, discoveredProbe)
           : null;
         if (useLlm && prefetch) {
           pipeline = createLlmOcrPipeline({
             profile, signal, peek: prefetch.peek,
-            prepare: async (dataUrl, url, timings, canStartOcr) => {
-              if (!parseDataUrl(dataUrl)) throw new Error("Invalid prefetched image");
-              const source = await raceWithAbort(loadImageElement(dataUrl), signal);
+            prepare: async (input, url, timings, canStartOcr) => {
+              let source = input;
+              if (typeof input === "string") {
+                if (!parseDataUrl(input)) throw new Error("Invalid prefetched image");
+                source = await raceWithAbort(loadImageElement(input), signal);
+              }
               if (signal.aborted) throw abortError();
               if (!canStartOcr()) return null;
               const page = await recognizePage(source, url, settings, signal, timings, profile.deep);
@@ -2204,7 +2288,7 @@ export function createChapterDownloader({
               return raceWithAbort(observeImageDecode(profile, loadImageElement(dataUrl)), signal);
             },
             recognize: (source, url, timings, previousId) =>
-              recognizePage(source, url, settings, signal, timings, profile.deep, true, previousId),
+              recognizePage(source, url, settings, signal, timings, profile.deep, concurrentGoogleLama, previousId),
             refine: ocr => requestRefinement(ocr, profile),
           });
         }
@@ -2231,6 +2315,8 @@ export function createChapterDownloader({
           let target = numberedPages
             ? await timed(profile, "reader", () => loadMangaFirePage(pageIndex + 1, numberedPages, signal))
             : targets[pageIndex];
+          // Keep prefetched bytes/canvases off the chapter-long discovery list.
+          if (discoveredProbe && target) target = { ...target };
           diagnostic?.mark("image");
           let prefetched = await prefetch?.take(pageIndex, target);
           diagnostic?.mark("wait");
@@ -2306,6 +2392,7 @@ export function createChapterDownloader({
                     // All batch worker tabs, including readers without numbered slots.
                     batchDownload: silentUnload,
                     batchJobId,
+                    concurrentGoogleLama,
                     pipeline,
                     googlePipeline: attempt === 0 ? googlePipeline : null,
                     diagnostic,

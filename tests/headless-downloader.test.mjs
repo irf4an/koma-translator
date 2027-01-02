@@ -7,6 +7,8 @@ import {
   isChallengeHtml,
 } from "../src/shared/headless-chapter-parser.js";
 import { createHeadlessChapterRunner } from "../src/background/headless-downloader.js";
+import { createHeadlessLookahead } from "../src/offscreen/headless-lookahead.js";
+import { formatProfile } from "../src/shared/batch-profile.js";
 import { createBatchManager } from "../src/background/batch-downloader.js";
 import { MESSAGE } from "../src/shared/consts.js";
 
@@ -327,7 +329,8 @@ import { MESSAGE } from "../src/shared/consts.js";
         inFlight += 1;
         if (inFlight > maxInFlight) maxInFlight = inFlight;
         seenContexts.push({ pageIndex, prevLen: (previousContext || []).length });
-        await new Promise((r) => setTimeout(r, 15));
+        assert.ok(pageIndex <= saved.size + 1, "At most one page ahead of the first unsaved page");
+        await new Promise((r) => setTimeout(r, pageIndex === 0 ? 30 : 5));
         inFlight -= 1;
         return {
           ok: true,
@@ -358,6 +361,7 @@ import { MESSAGE } from "../src/shared/consts.js";
       item: { id: "https://weebcentral.com/chapters/01SPD", url: "https://weebcentral.com/chapters/01SPD", label: "Chapter 1" },
       signal: new AbortController().signal,
     });
+    assert.deepEqual([...saved], [0, 1, 2, 3]);
     return { res, maxInFlight, seenContexts, savedCount: saved.size };
   };
 
@@ -515,6 +519,110 @@ import { MESSAGE } from "../src/shared/consts.js";
   assert.equal(tapasRes.source, "reader_dom");
   assert.equal(tapasRes.fromReaderContainer, true);
   assert.equal(tapasRes.pageUrls.length, 2);
+}
+
+// Run the worker against the real one-slot offscreen gate. Page 1 is already saved.
+for (const scenario of ["normal", "lost", "failed", "changed", "retry", "cancel", "cdn"]) {
+  const nextTurn = () => new Promise(resolve => setImmediate(resolve));
+  const controller = new AbortController();
+  const profile = {};
+  const pageUrls = [0, 1, 2, 3].map(i => "https://cdn.test/" + i);
+  const images = [], prepared = [], calls = [], saved = [], delays = [];
+  const slots = createHeadlessLookahead(async (dataUrl, options, valid) => {
+    prepared.push(dataUrl);
+    if (scenario === "failed" && dataUrl === "img2") throw Error("OCR failed");
+    if (scenario === "cancel") controller.abort();
+    return valid() ? { dataUrl, ocr: {} } : null;
+  });
+  let retried = false;
+  const runner = createHeadlessChapterRunner({
+    getSavedPageIndices: async () => [1],
+    getSettings: async () => ({ engineMode: "byok" }),
+    saveChapterStart: async () => {},
+    saveChapterPage: async ({ pageIndex }) => { saved.push(pageIndex); },
+    finalizeChapter: async () => {},
+    deleteChapter: async () => {},
+    sleepFn: async ms => { delays.push(ms); },
+    fetchImageAsDataUrl: async (url, referer, signal) => {
+      assert.ok(!signal.aborted);
+      const name = url.split("/").pop();
+      images.push(name);
+      if (scenario === "cdn" && name === "2") throw Error("429");
+      return "img" + name;
+    },
+    prepareOffscreenPage: async ({ ticket, dataUrl }) => {
+      const ok = await slots.start(ticket, dataUrl);
+      if (scenario === "lost" && ticket.pageIndex === 2) await slots.discard(ticket);
+      return { ok };
+    },
+    dropOffscreenPage: ticket => slots.discard(ticket),
+    processOffscreenPage: async ({ dataUrl, pageIndex, nextTicket, preparedTicket, previousContext }) => {
+      if (preparedTicket) {
+        assert.equal(slots.take({ ...preparedTicket, id: "wrong" }, pageIndex), null);
+        assert.equal(slots.take(preparedTicket, pageIndex + 1), null);
+        const page = slots.take(preparedTicket, pageIndex);
+        if (!page) return { preparationMiss: true };
+        assert.equal(slots.take(preparedTicket, pageIndex), null);
+        dataUrl = page.dataUrl;
+      }
+      assert.equal(dataUrl, "img" + pageUrls[pageIndex].split("/").pop());
+      assert.deepEqual(previousContext.map(pair => pair.s), calls.length ? Array(6).fill(calls.at(-1)) : []);
+      const release = slots.reserve(nextTicket, {});
+      if (pageIndex === 0 && nextTicket) {
+        const lama = Promise.withResolvers();
+        release(lama.promise);
+        await nextTurn();
+        assert.equal(images[1], "2", "Prefetch skipped the saved page");
+        assert.deepEqual(prepared, [], "LaMa must settle before speculative OCR");
+        lama.resolve();
+        await nextTurn();
+        if (scenario === "changed") pageUrls[2] = "https://cdn.test/new";
+        if (scenario === "retry" && !retried) {
+          retried = true;
+          throw Error("render failed");
+        }
+      } else {
+        release?.();
+        await nextTurn();
+      }
+      if (controller.signal.aborted) return;
+      calls.push(pageIndex);
+      return { ok: true, blobBase64: "eA==", nextContext: Array(7).fill({ s: pageIndex, t: "reply" }) };
+    },
+  });
+  const result = await runner.runChapter({
+    job: { jobId: "fixture", profile },
+    item: { url: "https://example.test/reader" },
+    signal: controller.signal,
+    resumeManifest: { pageUrls },
+    expectedPageCount: pageUrls.length,
+  });
+  if (scenario === "cancel") {
+    assert.equal(result.aborted, true);
+    assert.deepEqual(saved, []);
+    assert.deepEqual(calls, []);
+    continue;
+  }
+  if (scenario === "cdn") {
+    assert.equal(result.fallbackToTab, true);
+    assert.deepEqual(saved, [0]);
+    assert.deepEqual(images, ["0", "2", "2", "2"]);
+    assert.ok(delays.includes(3000) && delays.includes(6000));
+    continue;
+  }
+  assert.ok(result.ok, result.error);
+  assert.deepEqual(calls, [0, 2, 3]);
+  assert.deepEqual(saved, calls);
+  assert.deepEqual(images, scenario === "changed" ? ["0", "2", "new", "3"] : ["0", "2", "3"]);
+  assert.deepEqual(prepared, ["img2", "img3"]);
+  assert.equal(profile.headlessOcrUsed, scenario === "normal" ? 2 : 1);
+  assert.equal(profile.headlessOcrFallbacks || 0, ["failed", "lost"].includes(scenario) ? 1 : 0);
+  assert.equal(delays.includes(1000), scenario === "retry", "Speculation failures do not spend page retries");
+  if (scenario === "normal") {
+    assert.equal(profile.headlessHits, 2);
+    assert.match(formatProfile(profile, 1000), /Lookahead OCR used \/ requested  2\/2/);
+    assert.match(formatProfile(profile, 1000, true), /Pipeline LLM headless/);
+  }
 }
 
 console.log("PASS headless-downloader unit tests (API plans, script/DOM parser, zero-tab runner, SPA tab fallback, pipeline)");

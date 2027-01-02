@@ -8,6 +8,7 @@ import {
   computeBackoffDelayMs,
   computeMissingPageIndices,
   createChapterDownloader,
+  createDiscoveredImageProbe,
   createPagePacer,
   extractChapterMetadata,
   extractLazyImageUrl,
@@ -1663,6 +1664,58 @@ const readText = (relPath) => fs.readFileSync(path.join(ROOT, relPath), "utf8");
     globalThis.chrome = prevChrome;
     globalThis.getComputedStyle = prevGetComputedStyle;
     globalThis.Node = prevNode;
+  }
+}
+
+// Non-numbered workers use the missing page index and the discovered URL.
+// Recycled slots, overlays, non-images and ambiguous sources are not safe.
+{
+  const previous = globalThis.location;
+  try {
+    globalThis.location = { href: "https://reader.test/ch/1", origin: "https://reader.test" };
+    const url = "https://reader.test/page-4.png";
+    const lazyUrl = "https://cdn.test/page-2.png";
+    const slot = { index: "3", getAttribute(name) { return name === "data-index" ? this.index : null; } };
+    const el = { complete: true, isConnected: true, naturalWidth: 800, naturalHeight: 1300,
+      currentSrc: url, closest: () => slot };
+    const lazy = { isConnected: true, getAttribute: name => name === "data-src" ? lazyUrl : null };
+    const targets = [null, { kind: "img", url: lazyUrl, el: lazy }, { kind: "canvas", el: {} }, { kind: "img", el, url }];
+    const overlays = new Map(), active = new Map();
+    const probe = (list = targets) => createDiscoveredImageProbe(list, () => overlays, () => active);
+    const select = probe();
+    assert.equal(select(0), "missSkipped");
+    assert.equal(select(2), "missCanvas");
+    assert.equal(select(3, url), "missStale");
+    assert.equal(probe([...targets, { kind: "img", url, el: null }])(3), "missStale");
+    assert.equal(probe([...targets, { kind: "img", url: url + "?new", el }])(3), "missStale");
+    const loaded = select(3, lazyUrl);
+    assert.equal(loaded.direct, el);
+    assert.equal(loaded.valid(), true);
+    for (const [obj, key, value] of [
+      [slot, "index", "1"], [el, "currentSrc", url + "?new"], [el, "isConnected", false],
+      [el, "naturalWidth", 900], [targets, 3, { ...targets[3] }], [location, "href", location.href + "/other"],
+    ]) {
+      const saved = obj[key];
+      obj[key] = value;
+      assert.equal(loaded.valid(), false, key);
+      obj[key] = saved;
+    }
+    for (const map of [overlays, active]) {
+      map.set(el, {});
+      assert.equal(loaded.valid(), false);
+      assert.equal(select(3), "missStale");
+      map.clear();
+    }
+    const pending = select(1);
+    assert.equal(pending.url, lazyUrl);
+    assert.equal(pending.direct, null);
+    assert.equal(pending.valid(), true);
+    lazy.getAttribute = () => null;
+    assert.equal(pending.valid(), false);
+    assert.equal(loaded.valid(), true);
+  } finally {
+    if (previous === undefined) delete globalThis.location;
+    else globalThis.location = previous;
   }
 }
 

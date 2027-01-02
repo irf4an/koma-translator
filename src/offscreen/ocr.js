@@ -2,6 +2,7 @@ import { groupGoogleOcr } from "../shared/google-resource-profile.js";
 import { liveResources } from "./live-google-resources.js";
 import { linkFallbackBubble, countFinalFallbacks } from "./live-recognition.js";
 import { createGoogleLamaWindow } from "./google-lama-window.js";
+import { createHeadlessLookahead } from "./headless-lookahead.js";
 import { addMetric, elapsedMetric, recordOcrWork, recordRender } from "../shared/deep-profile.js";
 import { timed, splitOcr } from "../shared/batch-profile.js";
 // Offscreen document: local OCR (ONNX RT-DETR bubble detector + PaddleOCR PP-OCRv5 primary,
@@ -2490,20 +2491,53 @@ function runOcrExclusive(fn, deep, concurrent) {
   return next;
 }
 
+async function prepareHeadlessPage(dataUrl, ocrOptions, valid) {
+  const deep = {};
+  const profile = { deep };
+  const decodeStart = performance.now();
+  const baseImg = await loadImageElementOffscreen(dataUrl);
+  elapsedMetric(deep, "decode", decodeStart);
+  if (valid && !valid()) return null;
+  const ocr = await timed(profile, "ocr", () => runOcrExclusive(() => {
+    if (valid && !valid()) return null;
+    return ocrImage({
+      dataUrl,
+      preloadedImg: baseImg,
+      headlessProfile: profile,
+      deep,
+      ...ocrOptions,
+      progressiveAiInpaint: true,
+      returnInpaintCanvas: true,
+    });
+  }, deep));
+  if (!ocr) return null;
+  recordOcrWork(deep, ocr);
+  if (valid) {
+    deep.aheadPages = 1;
+    profile.headlessAheadOcr = profile.ocr;
+    delete profile.ocr;
+  } else {
+    splitOcr(profile, ocr.timings);
+  }
+  return { baseImg, ocr, profile };
+}
+
+const headlessAhead = createHeadlessLookahead(prepareHeadlessPage);
+
 async function processHeadlessPage({
   dataUrl,
+  pageIndex,
+  preparedTicket,
+  nextTicket,
   batchTrace,
   needFallbackCover = false,
   settings = {},
   previousContext = [],
   mode = "translated",
 } = {}) {
-  if (!dataUrl) throw new Error("Missing image dataUrl");
-  const decodeStart = mode !== "original" && performance.now();
-  const baseImg = await loadImageElementOffscreen(dataUrl);
-  const deep = mode === "original" ? null : {};
-  elapsedMetric(deep, "decode", decodeStart);
+  if (!dataUrl && !preparedTicket) throw new Error("Missing image dataUrl");
   if (mode === "original") {
+    const baseImg = await loadImageElementOffscreen(dataUrl);
     const match = /^data:([^;,]+)?;base64,(.+)$/i.exec(String(dataUrl));
     if (!match) throw new Error("Invalid image dataUrl");
     const mimeType = String(match[1] || "image/png").trim().toLowerCase() || "image/png";
@@ -2531,27 +2565,20 @@ async function processHeadlessPage({
   const from = settings?.[PREFERENCE_KEY.FROM_LANG] || "auto";
   const to = settings?.[PREFERENCE_KEY.TO_LANG] || "en";
   const useLlm = (settings?.[PREFERENCE_KEY.ENGINE_MODE] || "local") === "byok";
-  const bubblesOnly = Boolean(settings?.[PREFERENCE_KEY.BUBBLES_ONLY]);
-  const aiInpainting = settings?.[PREFERENCE_KEY.AI_INPAINTING] !== false;
   const fontKey = settings?.[PREFERENCE_KEY.FONT_FAMILY] || "wild-words";
   const fontSizeOverride = settings?.[PREFERENCE_KEY.FONT_SIZE] || "auto";
 
-  const profile = { deep };
-  const ocr = await timed(profile, "ocr", () => runOcrExclusive(() =>
-    ocrImage({
-      dataUrl,
-      preloadedImg: baseImg,
-      headlessProfile: profile,
-      deep,
-      sourceLang: from,
-      bubblesOnly,
-      aiInpainting,
-      progressiveAiInpaint: true,
-      returnInpaintCanvas: true,
-    }), deep,
-  ));
-  recordOcrWork(deep, ocr);
-  splitOcr(profile, ocr.timings);
+  const prepared = preparedTicket && headlessAhead.take(preparedTicket, pageIndex);
+  if (preparedTicket && !prepared) return { preparationMiss: true };
+  const ocrOptions = {
+    sourceLang: from,
+    bubblesOnly: Boolean(settings?.[PREFERENCE_KEY.BUBBLES_ONLY]),
+    aiInpainting: settings?.[PREFERENCE_KEY.AI_INPAINTING] !== false,
+  };
+  const allowNext = useLlm && nextTicket ? headlessAhead.reserve(nextTicket, ocrOptions) : null;
+  const { baseImg, ocr, profile } = prepared || await prepareHeadlessPage(dataUrl, ocrOptions);
+  const { deep } = profile;
+  allowNext?.(ocr.inpaintRefinePromise);
 
   const sourceWidth = ocr?.sourceWidth || baseImg.naturalWidth || 1;
   const sourceHeight = ocr?.sourceHeight || baseImg.naturalHeight || 1;
@@ -2689,6 +2716,15 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       sendResponse({ ok: false, pageUrls: [], htmxUrls: [], error: String(error?.message || error) });
     }
     return false;
+  }
+  if (message.type === MESSAGE.OFFSCREEN_PREPARE_PAGE) {
+    const { ticket, dataUrl } = message.payload;
+    headlessAhead.start(ticket, dataUrl).then(ok => sendResponse({ ok }));
+    return true;
+  }
+  if (message.type === MESSAGE.OFFSCREEN_DROP_PAGE) {
+    headlessAhead.discard(message.payload.ticket).then(() => sendResponse({ ok: true }));
+    return true;
   }
   if (message.type === MESSAGE.OFFSCREEN_PROCESS_PAGE) {
     processHeadlessPage(message.payload)
